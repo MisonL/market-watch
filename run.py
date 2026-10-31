@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""launchd 入口：exec uv run，保持同进程退出码。
+
+⚠️ 启动时先对 StandardOutPath/StandardErrorPath 做 harden_logs（收紧 0600）
+与 rotate_logs（单代轮转）—— 与主系统四任务同一标准（launchd 以 umask 022
+建 644 文件且每次重启重建，仅 chmod 一次不顶用；无轮转 = agent.out 无界增长，
+自检 [状态文件权限]/[定时任务] 两项都会报）。
+"""
+import os, signal, subprocess, sys, time
+
+_agent = os.path.dirname(os.path.abspath(__file__))
+# ⚠️ 2026-10-31 主系统分层：11 个主模块搬进 `~/.market-watch/src`，
+# 主根不再是 `_agent` 的父目录。仍照旧 insert 父目录的话 `import marketlib`
+# 直接 ModuleNotFoundError —— 而它是模块级导入，整个 run.py 起不来，
+# agent 任务静默全停（与本文件顶部注释里那类故障同族）。
+sys.path.insert(0, os.path.join(os.path.dirname(_agent), "src"))
+import marketlib as M  # noqa: E402
+
+
+def _killpg(p, grace: float = 10.0) -> None:
+    """先 SIGTERM 整个进程组，grace 期内没退再 SIGKILL。
+
+    为什么要两段：`mw_agent.run()` 的 last_run 回滚挂在异常/ResultMessage
+    分支上，SIGTERM 可被 asyncio 事件循环的默认处理器转成正常退出路径；
+    直接 SIGKILL 会让当日标记留着，17:55 前的重试轮被闸门挡掉，
+    当天**静默跳过**（下一小时重试的承诺落空）。grace 后仍不退说明它
+    卡死了，SIGKILL 兜底（标记留着比进程泄漏可控 —— 超时本身就会记 ERR）。
+    """
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    _t0 = time.time()
+    while time.time() - _t0 < grace:
+        if p.poll() is not None:
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+# ⚠️ MW_DIR **原样透传，绝不补默认值**（2026-10-17 修）。
+# 外面设了 MW_DIR（测试/演练按铁律都设）→ `dict(os.environ)` 已带上，
+# 子进程落沙箱；生产（launchd env 干净）→ 不设 → 子进程按 `__file__`
+# 推导出同一个生产根。
+# 原实现多了一行 `setdefault("MW_DIR", 生产根)`，后果不是"行为不变"而是
+# **把生产翻进沙箱分支**：mw_agent 用「MW_DIR 是否设置」区分生产/沙箱，
+# 于是生产的状态写进 agent-state/、记忆写进根 memory.md，与代码注释、
+# agent/CLAUDE.md 声明的 agent/state、agent/memory.md 分叉两天
+# （10-16/10-17 两轮真实推送都落在错误位置）。
+_env_run = dict(os.environ)
+
+M.harden_logs("agent.out", "agent.err")
+M.rotate_logs("agent.out", "agent.err")
+# ⚠️ 必须带 timeout（2026-10-21 补）：原先裸 `subprocess.run(...)` 无超时，
+# 而 `uv run` 首次会装依赖（实测几十秒）、网络差时可能卡在下载。
+# 一旦卡住，launchd 每小时的下一轮会被"同一 job 不并发"挡掉 ——
+# agent 会**整天只跑那一次且永远不结束**，state/last_run.json 也不会更新。
+# 取 1800s（半小时）：正常一轮实测 5~10 分钟，留 3 倍余量；超过说明
+# 真出问题了，杀掉比挂着好（下一小时会重新触发）。
+# 超时**不抛给 launchd**：记一行 ERR 后按退出码 1 结束，
+# 让 `[定时任务]` 的 rc 分类能看到「这轮失败了」而不是「还在跑」。
+#
+# ⚠️ 子进程输出**显式接**到自己的 fd 1/2（2026-10-23 补，成本为零的保险）：
+# 不显式接时输出走的是继承 fd，正常情形下同样落进 launchd 的
+# StandardOutPath/StandardErrorPath；显式接只是把落盘路径固定下来，
+# 不依赖 uv 是否重开管道。
+#   `[实测]` 2026-10-24 复核 agent.err：10-22 17:03 那次的 traceback
+#   （`Control request timeout: initialize`）**完整落在 agent.err**（4490 B），
+#   并没有丢。所以 2026-10-23 初版注释里「uv 为子进程重开管道 → traceback
+#   只进 stdout 管道随进程退出丢弃」这个论断**未经验证、且与证据不符**，
+#   不作为本行的理由（错误的安全依据比没有依据更危险，同 runlog 顶部教训）。
+#
+# 那次的**真实缺口**是失败不可见：traceback 只有翻 agent.err 才看得到，
+# watch.log / runs.jsonl 里一个字都没有，`[定时任务]` 的 rc 分类也看不见。
+# 现在非零退出时补一行 ERR 到 watch.log（主日志 2MB 单代轮转，每小时最多
+# 一行，不会挤掉诊断日志）。runs.jsonl 仍不写：其 status 词表没有 agent
+# 专用值，硬塞 "error" 会让 [执行流水] 段的「末条状态」判据把 agent 的
+# 失败当成主链路失败。
+try:
+    # ⚠️ `start_new_session=True` + 超时后 `os.killpg`（2026-10-25 修复 P1）：
+    # `subprocess.run(timeout=)` 超时只对**直接子进程**发 SIGKILL，而这里
+    # 直接子进程是 `uv`，它下面还挂着 `python -m mw_agent` 与 `claude` CLI
+    # 整棵树。原先超时后 uv 被 kill、孙进程**全部变成孤儿继续跑** ——
+    # 它们仍持有 SDK 会话，会继续写 plan.md/sectors.json/推群，与下一小时
+    # 新起的轮次**并发**改同一批文件（且当日标记被新版覆盖，回滚失效）。
+    # 开新会话组后用 killpg 整组带走。SIGTERM 先发（给 mw_agent 的处理器
+    # 机会回滚 last_run 并落盘），等待 grace 期后 SIGKILL 兜底。
+    _p = subprocess.Popen(["/usr/local/bin/uv", "run", "--project", _agent,
+                           "python", "-m", "mw_agent"], env=_env_run,
+                          stdout=sys.stdout, stderr=sys.stderr,
+                          start_new_session=True)
+    try:
+        _rc = _p.wait(timeout=1800)
+    except subprocess.TimeoutExpired:
+        M.log("agent 超时（1800s）—— 终止整个进程组，下一小时重新触发", "ERR")
+        _killpg(_p)
+        _rc = 1
+except Exception as _e:
+    # Popen 本身失败（可执行不存在/权限）—— 与原先 subprocess.run 抛异常
+    # 的语义一致：记一行 ERR 并让 launchd 看到非零 rc。
+    M.log(f"agent 启动失败：{type(_e).__name__}: {_e}", "ERR")
+    _rc = 1
+if _rc != 0:
+    # 任务失败时 agent 内部已回滚当日标记（见 mw_agent run()），17:55 前的
+    # 下一轮 hourly 会自动重试；这里只负责让失败在 watch.log 可见。
+    M.log(f"agent 本轮失败 rc={_rc} —— 详见 agent.err"
+          f"（当日标记已回滚，下一小时重试）", "ERR")
+sys.exit(_rc)

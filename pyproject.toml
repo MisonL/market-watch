@@ -1,0 +1,12 @@
+[project]
+name = "mw-agent"
+version = "0.1.0"
+description = "market-watch 盯盘系统的市场调研 Agent（Claude Agent SDK）"
+requires-python = ">=3.12"
+dependencies = [
+    "claude-agent-sdk>=0.2.165",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
