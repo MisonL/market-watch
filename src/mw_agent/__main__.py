@@ -1049,17 +1049,15 @@ def _push_summary(text: str, tag_out=None) -> bool:
     _resp = ""
     try:
         _r = subprocess.run(_argv, capture_output=True, timeout=15, **_kw)
-        _resp = _r.stdout.decode("utf-8", "replace")[:200]
-        # ⚠️⚠️ 判据必须是**解析 errcode**，不能只看 curl 退出码
-        # （2026-10-29 修，P1）。企微对**所有**业务失败都返 HTTP 200 +
-        # 非零 errcode：key 失效 `93000`、限流 `45009`、内容超长
-        # `40058`… 而 `curl` 只看 TCP/HTTP 层，这些都 rc=0。
-        # 原实现 `_ok = _r.returncode == 0` 于是把失败记成成功：
-        # pushes.jsonl 里 ok=True、群里一条没有 —— 审计链上直接失真。
-        # 主系统 `analyze.py:785` 早在 2026-10-27 就改成
-        # `_rj.get("errcode") == 0` 了，agent 这个第二出口漏改。
+        _raw = _r.stdout.decode("utf-8", "replace")
+        # ⚠️ 截断只作用于**账目与日志**，解析必须用全文（2026-11-01 修，P4）。
+        # 原实现先截到 200 字符再 `json.loads` —— 企微响应体偶尔带额外字段
+        # （`invaliduser`/`msgid` 等），较长时截断会切在 JSON 中间 →
+        # 解析失败 → 记成 `fail_nonjson`（**标签错**，推送其实成功了）。
+        # 判据与主系统 `analyze.push` 同款：先 `json.loads(全文)`，再截断留痕。
+        _resp = _raw[:200]
         try:
-            _rj = json.loads(_resp or "")
+            _rj = json.loads(_raw or "")
             _ok = isinstance(_rj, dict) and _rj.get("errcode") == 0
             if not _ok:
                 _tag(f"fail_errcode:{( _rj.get('errcode') if isinstance(_rj, dict) else '?')}")
@@ -1071,7 +1069,7 @@ def _push_summary(text: str, tag_out=None) -> bool:
             # 与主系统同款 —— 否则"没解析出来"会被当成"成功"。
             _tag("fail_nonjson")
             print(f"❌ 推送响应非 JSON：{_resp[:120]!r}"
-                  f"（curl rc={_r.returncode}）", file=sys.stderr)
+                  f"（curl rc={_r.returncode}，长度 {len(_raw)}）", file=sys.stderr)
     except subprocess.TimeoutExpired:
         _resp = "curl 超时（15s）"
         _tag("timeout")
