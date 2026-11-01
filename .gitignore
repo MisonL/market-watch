@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# 运行态：每次唤醒都变（2026-11-01 退出跟踪）
+state/last_*.json
