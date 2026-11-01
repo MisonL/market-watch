@@ -92,12 +92,50 @@ try:
                            "python", "-m", "mw_agent"], env=_env_run,
                           stdout=sys.stdout, stderr=sys.stderr,
                           start_new_session=True)
+    # ⚠️ 本进程自己被杀时也要带走子进程组（2026-11-01 修，P4）。
+    # `start_new_session=True` 让子进程**脱离了本进程的进程组**，于是
+    # launchd bootout/unload、注销、或人工 `kill <run.py pid>` 时：
+    # 子进程组不受影响 → 变成**孤儿**继续跑，而 1800s 看门狗随本进程一起
+    # 消失（看门狗是 `_p.wait(timeout=)`，只在 run.py 活着时有效）。
+    # 后果与"超时只杀 uv"同族但更隐蔽：孤儿会继续写 plan.md/sectors.json
+    # 并推群，且**没有任何上限**。
+    # 处置：把收到的 SIGTERM/SIGINT **转发给子进程组**，然后正常退出。
+    _child = {"p": None}
+
+    def _fwd(_signum, _frame):
+        _cp = _child["p"]
+        if _cp is not None and _cp.poll() is None:
+            try:
+                os.killpg(os.getpgid(_cp.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            # 给 mw_agent 的 SIGTERM 处理器 3s 落盘（回滚标记 + last_run_result）
+            _t = time.time()
+            while time.time() - _t < 3.0:
+                if _cp.poll() is not None:
+                    break
+                time.sleep(0.2)
+            if _cp.poll() is None:
+                try:
+                    os.killpg(os.getpgid(_cp.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+        raise SystemExit(1)
+
+    for _s in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_s, _fwd)
+        except Exception:
+            pass
+    _child["p"] = _p
     try:
         _rc = _p.wait(timeout=1800)
     except subprocess.TimeoutExpired:
         M.log("agent 超时（1800s）—— 终止整个进程组，下一小时重新触发", "ERR")
         _killpg(_p)
         _rc = 1
+    finally:
+        _child["p"] = None
 except Exception as _e:
     # Popen 本身失败（可执行不存在/权限）—— 与原先 subprocess.run 抛异常
     # 的语义一致：记一行 ERR 并让 launchd 看到非零 rc。
