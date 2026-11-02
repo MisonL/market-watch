@@ -1190,17 +1190,22 @@ def _read_guard_paths():
     这里用 `PreToolUse` hook 在**运行时**判路径，比"删掉 Read"更可控 ——
     agent 确实需要读三份文件（plan.md / memory.md / -- 见 prompt 第 1 步）。
 
-    白名单 = 本系统的 conf/ state/ agent/ 三处 + 三个显式文件。
+    白名单 = agent 真正要读的**具体文件**（PLAN / MEMORY / SECTORS）+ agent
+    私有目录 + 主系统的 state/ 与 agent/ 两处。
     **不含** ~/.claude 下任何东西（SDK 配置、凭据）。
+    ⚠️ 2026-11-02 修（P2，实测）：原先放行整个 `conf/` 目录 —— 而 conf 下
+    还有 config.json（真实 webhook key）与 private-notes.md（个人持仓）——
+    等于把本钩子要挡的那个文件（webhook key）直接放行，防线形同虚设。
+    白名单只列文件、不列 `conf/` 目录，从此新增的 conf 文件默认不可读。
     """
     _paths = [
-        os.path.join(MW_DIR, "conf"),
         os.path.join(MW_DIR, "state"),
         os.path.join(MW_DIR, "agent"),
         # AGENT_DIR 与 MW_DIR/agent 在生产里是同一个；显式列出是为了让
         # **相对路径**（`Grep(path=".")`、`Read("memory.md")`）无论从哪个
         # 模板解析都落在白名单内。
         AGENT_DIR,
+        # 只列文件，不列 conf/ 目录（见 docstring 的 2026-11-02 说明）。
         PLAN, MEMORY, SECTORS,
     ]
     return [os.path.realpath(p) for p in _paths if p]
@@ -1248,9 +1253,10 @@ async def _guard_read_hook(input_data, tool_use_id, context):
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason":
-                "本 Agent 只允许读取 ~/.market-watch 下的 conf/、state/、"
-                "agent/ 与本系统的三份文档；其它路径（尤其 ~/.claude 下的"
-                "配置与凭据）一律不读。"}}
+                "本 Agent 只允许读取 ~/.market-watch 下的 conf/plan.md、"
+                "conf/sectors.json、state/、agent/ 与本系统的记忆文件；"
+                "其它路径（尤其 conf/config.json 这类含凭据的文件，以及"
+                "~/.claude 下的配置与凭据）一律不读。"}}
     except Exception as _e:
         print(f"⚠️ Read 守卫自身异常（放行）: {type(_e).__name__}: {_e}",
               file=sys.stderr)
