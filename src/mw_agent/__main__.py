@@ -4,7 +4,7 @@
 手动调试 `uv run python -m mw_agent`（加 --dry 不落盘）。
 
 结构：
-  - 自定义 MCP 工具：联网只经 firecrawl/keenable 两个 CLI（禁内置 WebSearch/WebFetch）；
+  - 自定义 MCP 工具（完整 JSON Schema + MCP 注解）：联网只经 firecrawl/keenable 两个 CLI；
     plan.md 段级原子替换；sectors.json 阈值更新（带 schema 校验与回滚）；持久记忆追加。
   - 会话延续：state/last_session.json 存上轮 session_id，resume 之（SDK 会话持久化）。
   - 失败安全：任何异常不退出非零以外的副作用；结束摘要推微信群（复用主系统 webhook）。
@@ -23,7 +23,7 @@ import time
 from claude_agent_sdk import (
     ClaudeAgentOptions, create_sdk_mcp_server, query,
     tool, AssistantMessage, ResultMessage, SystemMessage, TextBlock,
-    HookMatcher,
+    HookMatcher, ToolAnnotations,
 )
 
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))            # .../agent/src/mw_agent
@@ -130,21 +130,62 @@ def _run_cli(args: list[str], timeout: int) -> str:
         return f"(异常 {e})"
 
 
-@tool("web_search", "联网搜索（Firecrawl）。args: query, max_results(默认3)",
-      {"query": str, "max_results": int})
+# ⚠️ MCP 工具注解 + **完整 JSON Schema**（2026-11-02 规范化）。
+# 为什么不能再用短式 dict（`{"query": str, "max_results": int}`）：
+# SDK 的 `_build_input_schema` 见 dict 无 `type`/`properties` 时，会把它
+# 转成 `{"type":"object","properties":{…},"required":[每个键]}` —— 于是
+# 带默认值的**可选**参数被当成必填，参数也没有 description、没有取值
+# 约束、不禁止未知字段（模型传错字段只被静默忽略）。完整 JSON Schema 则
+# 被原样透传（见 SDK `_build_input_schema` 的首个分支）。
+_ANN_READ_WEB = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                idempotentHint=True, openWorldHint=True)
+_ANN_READ_LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                                  idempotentHint=True, openWorldHint=False)
+_ANN_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                             idempotentHint=False, openWorldHint=False)
+
+
+@tool(
+    "web_search",
+    "联网搜索（Firecrawl，主渠道）。查公开市场信息，返回结果与来源链接。",
+    {"type": "object",
+     "properties": {
+         "query": {"type": "string", "minLength": 1, "maxLength": 300,
+                   "description": "搜索关键词"},
+         "max_results": {"type": "integer", "minimum": 1, "maximum": 10,
+                         "default": 3,
+                         "description": "返回条数，可选，默认 3，上限 10"}},
+     "required": ["query"],
+     "additionalProperties": False},
+    annotations=_ANN_READ_WEB,
+)
 async def web_search(args):
     # ⚠️ 2026-10-19 用户指令：剔除 tvly（Tavily），联网只留 firecrawl + keenable。
     # 搜索主渠道改为 firecrawl search（原 web_scrape 的抓取能力保留不动）。
     q = str(args.get("query", ""))[:300]
     # ⚠️ `--` 结束选项解析：query 以 `-` 开头时会被当成 flag（argv 选项注入）。
     # 虽是 argv 而非 shell，仍不放行选项解析 —— 与原先 tvly 分支同款约束。
-    n = min(int(args.get("max_results", 3) or 3), 10)
+    # ⚠️ 下界也要夹取（2026-11-05，P2）：schema 里写了 minimum=1，但
+    # `additionalProperties:false` + 严格 schema **不是运行时保证** ——
+    # 模型（或旧版本缓存里的调用）可以直接给 0/负数，`--limit 0` 会让
+    # search 返回空或报错，表现成"搜索不可用"。钳到 [1, 10]。
+    n = max(1, min(int(args.get("max_results", 3) or 3), 10))
     return {"content": [{"type": "text",
                          "text": _run_cli(["firecrawl", "search",
                                            "--limit", str(n), "--", q], 60)}]}
 
 
-@tool("web_extract", "抓取网页正文（Keenable，备选渠道）。args: url", {"url": str})
+@tool(
+    "web_extract",
+    "抓取网页正文（Keenable，备选渠道）。仅接受 http/https URL。",
+    {"type": "object",
+     "properties": {
+         "url": {"type": "string", "minLength": 8, "maxLength": 500,
+                 "description": "要抓取的完整 http(s) URL"}},
+     "required": ["url"],
+     "additionalProperties": False},
+    annotations=_ANN_READ_WEB,
+)
 async def web_extract(args):
     url = str(args.get("url", ""))[:500]
     if not url.startswith(("http://", "https://")):
@@ -153,7 +194,17 @@ async def web_extract(args):
                          "text": _run_cli(["keenable", "fetch", url], 45)}]}
 
 
-@tool("web_scrape", "抓取网页（Firecrawl，备选渠道）。args: url", {"url": str})
+@tool(
+    "web_scrape",
+    "抓取网页（Firecrawl，备选渠道）。仅接受 http/https URL。",
+    {"type": "object",
+     "properties": {
+         "url": {"type": "string", "minLength": 8, "maxLength": 500,
+                 "description": "要抓取的完整 http(s) URL"}},
+     "required": ["url"],
+     "additionalProperties": False},
+    annotations=_ANN_READ_WEB,
+)
 async def web_scrape(args):
     url = str(args.get("url", ""))[:500]
     if not url.startswith(("http://", "https://")):
@@ -162,7 +213,17 @@ async def web_scrape(args):
                          "text": _run_cli(["firecrawl", "scrape", url], 60)}]}
 
 
-@tool("web_search_alt", "联网搜索（Keenable，备选渠道）。args: query", {"query": str})
+@tool(
+    "web_search_alt",
+    "联网搜索（Keenable，备选渠道）。Firecrawl 不可用时使用，返回结果与来源链接。",
+    {"type": "object",
+     "properties": {
+         "query": {"type": "string", "minLength": 1, "maxLength": 300,
+                   "description": "搜索关键词"}},
+     "required": ["query"],
+     "additionalProperties": False},
+    annotations=_ANN_READ_WEB,
+)
 async def web_search_alt(args):
     q = str(args.get("query", ""))[:300]
     return {"content": [{"type": "text",
@@ -205,11 +266,18 @@ def _fmt_snapshot(doc: dict, src: str) -> str:
     return "\n".join(lines)
 
 
-@tool("get_snapshot",
-      "取最近一次采集的行情快照（pending.json，collect 写、早于任何网页缓存）。"
-      "args: date(YYYY-MM-DD，默认今天) —— 用于核对收盘涨跌幅，不要靠网页数字。"
-      "注意：A股数字是收盘值；港股行是 15:05 前的盘中值（港股 16:00 收盘）",
-      {})
+@tool(
+    "get_snapshot",
+    "取 collect 落的当日行情快照（pending.json），用于核对收盘点位与涨跌幅，"
+    "不要靠网页数字。A股数字即收盘值；港股行是 15:05 前的盘中值（港股 16:00 收盘）。",
+    {"type": "object",
+     "properties": {
+         "date": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$",
+                  "description": "快照日期 YYYY-MM-DD，可选，缺省为今天"}},
+     "required": [],
+     "additionalProperties": False},
+    annotations=_ANN_READ_LOCAL,
+)
 async def get_snapshot(args):
     # ⚠️⚠️ 为什么需要（2026-10-20 实测）：Agent 的收盘数字来自 web_search/web_scrape
     # 抓东财网页，而网页在收盘后一小时仍可能返回**上一交易日**的缓存快照。
@@ -235,7 +303,13 @@ async def get_snapshot(args):
     return {"content": [{"type": "text", "text": _fmt_snapshot(doc, "pending.json")}]}
 
 
-@tool("read_market_context", "读取盘面上下文：最近推送摘要、sectors.json、今日行情文件", {})
+@tool(
+    "read_market_context",
+    "读取盘面上下文：最近推送摘要、sectors.json、今日行情文件。",
+    {"type": "object", "properties": {},
+     "required": [], "additionalProperties": False},
+    annotations=_ANN_READ_LOCAL,
+)
 async def read_market_context(args):
     parts = []
     try:
@@ -391,10 +465,18 @@ def _plan_sync_threshold(key: str, value: float) -> str | None:
     return None
 
 
-@tool("update_plan_section",
-      "原子替换 plan.md 的「当前市场位置」段（其余段落不动；旧段自动备份）。"
-      "args: content（新段全文，含 '## 当前市场位置（YYYY-MM-DD）' 标题）",
-      {"content": str})
+@tool(
+    "update_plan_section",
+    "原子替换 plan.md 的「当前市场位置」段（其余段落不动；旧段自动备份）。",
+    {"type": "object",
+     "properties": {
+         "content": {"type": "string", "minLength": 80,
+                     "description": "新段全文，必须以 '## 当前市场位置"
+                                    "（YYYY-MM-DD）' 标题开头"}},
+     "required": ["content"],
+     "additionalProperties": False},
+    annotations=_ANN_WRITE,
+)
 async def update_plan_section(args):
     if os.environ.get("MW_AGENT_DRY") == "1":
         return {"content": [{"type": "text", "text": "(dry 模式：未落盘，仅验证)"}]}
@@ -417,7 +499,12 @@ async def update_plan_section(args):
                              "text": "(拒绝：新段必须以 `## 当前市场位置` 标题"
                                      "开头 —— 否则替换后会永久丢失该段锚点，"
                                      "此后本工具再也无法定位)"}]}
-    for w in ("仓位", "持仓", "减仓", "清仓", "敞口", "成本", "账户"):
+    # ⚠️ 2026-11-05（P2）：禁词表与摘要闸门**同源**（`_SUMMARY_BANNED`）。
+    # 原先这里手写了一份 7 词的短表（仓位/持仓/减仓/清仓/敞口/成本/账户）——
+    # 摘要侧已经扩到 30+ 词（含「持有/净值/收益」），plan.md 段却还放行
+    # 「…持有…」，两处判据必然漂移（[[market-watch-duplicated-truth-breaks-anchors]]）。
+    # plan 段是每天给读者看的核心产物，口径必须与推送正文一致。
+    for w in _SUMMARY_BANNED:
         if w in content:
             return {"content": [{"type": "text",
                                  "text": f"(拒绝：新段含禁词「{w}」)"}]}
@@ -466,10 +553,30 @@ async def update_plan_section(args):
 
 # ---------------- 工具：阈值更新（带校验） ----------------
 
-@tool("update_threshold",
-      "更新 sectors.json 触发线（有 schema 校验，非法自动回滚）。"
-      "args: key, value(float), reason(必须写市场结构依据)",
-      {"key": str, "value": float, "reason": str})
+# ⚠️ 与函数体内的校验**同源**（2026-11-02 规范化）：schema 层直接暴露 enum，
+# 模型不必先撞一次运行时拒绝才知道合法键有哪些。两处共用这一个元组，
+# 不会漂移。
+_TH_ALLOWED = ("hstech_up", "hstech_down", "semi_fund_out", "semi_fund_in",
+               "gold_up", "gold_dn", "storage_fade", "index_weak",
+               "hs300_weak", "semi_surge", "watch_fund_pct", "fund_abs",
+               "fund_pct", "hstech_drop")
+
+
+@tool(
+    "update_threshold",
+    "更新 sectors.json 触发线（schema 校验，非法自动回滚），并同步 plan.md 关键位段。",
+    {"type": "object",
+     "properties": {
+         "key": {"type": "string", "enum": list(_TH_ALLOWED),
+                 "description": "要调整的触发线键名"},
+         "value": {"type": "number",
+                   "description": "新值（指数点位或金额）"},
+         "reason": {"type": "string", "minLength": 20, "maxLength": 500,
+                    "description": "市场结构依据（关键位/缺口/均线），必填"}},
+     "required": ["key", "value", "reason"],
+     "additionalProperties": False},
+    annotations=_ANN_WRITE,
+)
 async def update_threshold(args):
     if os.environ.get("MW_AGENT_DRY") == "1":
         return {"content": [{"type": "text", "text": "(dry 模式：未落盘，仅验证)"}]}
@@ -490,11 +597,7 @@ async def update_threshold(args):
         return {"content": [{"type": "text",
                              "text": "(拒绝：value 须为有限数值且在 ±10万 内)"}]}
     reason = str(args.get("reason", ""))[:500]
-    allowed = {"hstech_up", "hstech_down", "semi_fund_out", "semi_fund_in",
-               "gold_up", "gold_dn", "storage_fade", "index_weak",
-               "hs300_weak", "semi_surge", "watch_fund_pct", "fund_abs",
-               "fund_pct", "hstech_drop"}
-    if key not in allowed:
+    if key not in _TH_ALLOWED:
         return {"content": [{"type": "text", "text": f"(拒绝：未知键 {key})"}]}
     if not reason or len(reason) < 20:
         return {"content": [{"type": "text",
@@ -557,7 +660,17 @@ def _rollback_ran(marker):
 
 # ---------------- 工具：持久记忆 ----------------
 
-@tool("append_memory", "追加一条持久记忆（跨日）。args: text", {"text": str})
+@tool(
+    "append_memory",
+    "追加一条持久记忆（跨日）。正文不要自带「- 日期:」前缀，系统会自动加。",
+    {"type": "object",
+     "properties": {
+         "text": {"type": "string", "minLength": 1, "maxLength": 600,
+                  "description": "记忆正文，单行，600 字以内（含明日观察点）"}},
+     "required": ["text"],
+     "additionalProperties": False},
+    annotations=_ANN_WRITE,
+)
 async def append_memory(args):
     if os.environ.get("MW_AGENT_DRY") == "1":
         return {"content": [{"type": "text", "text": "(dry 模式：未落盘，仅验证)"}]}
@@ -572,8 +685,12 @@ async def append_memory(args):
         if not _pm:
             break
         text = text[_pm.end():]
-    if len(text) > 400:
-        text = text[:397] + "…"   # 截断留痕（原先是静默掐掉半截括号）
+    # ⚠️ 2026-11-05：上限 400→600 字 —— 新 prompt 契约要求记忆正文
+    # **必须含「明日观察点」**（次日 ③ 段的「昨日判断验证」读的就是它），
+    # 而 400 字装不下「今日结论 + 2~3 条带时间的观察点」。
+    # 截断留痕（原先是静默掐掉半截括号），避免读者以为记录本来如此。
+    if len(text) > 600:
+        text = text[:597] + "…"
     if not text:
         return {"content": [{"type": "text", "text": "(空记忆被拒)"}]}
     line = f"- {time.strftime('%Y-%m-%d')}: {text}\n"
@@ -602,6 +719,12 @@ def _save_session(sid: str | None) -> None:
     # 与 [[market-watch-agent-summary-banned-gate]] 同类的"dry 只挡了一半"。
     if os.environ.get("MW_AGENT_DRY") == "1":
         return
+    # ⚠️ 2026-11-05（P2）：`sid` 可能为 None（SDK 首次消息未带回 session_id），
+    # 原实现照样写 `{"session_id": null}` —— 下次 `_load_last_session` 读回
+    # None 当"无会话"弃链，写与不写没区别，却把"有会话"的旧记录**覆盖掉了**
+    # （resume 链意外断）。null 不落盘：保留旧 session 继续延续。
+    if not sid:
+        return
     try:
         # ⚠️ 原子写 0600（2026-10-15 复核）：裸 open(w) 非原子——进程被杀
         # 留截断 JSON，下次 resume 读取失败误弃链；umask 022 下还是 644。
@@ -629,6 +752,11 @@ _SUMMARY_BANNED = ("仓位", "持仓", "减仓", "清仓", "敞口", "成本", "
                    "减约", "计划目标", "降至", "持有", "重仓", "底仓",
                    "份额", "收益", "盈亏", "亏损", "投入", "兑现")
 
+# `_safe_summary` 最近一次按句降级**剔除**的句子（`"命中词:句首40字"`）。
+# 模块级单元素/列表状态：`_prepare` 在调用 _summary_warn 时读取。
+# ⚠️ 用就地清空（`[:] =`）而不是重新绑定 —— 探针/测试可能持有旧引用。
+_LAST_SAFE_DROPPED: list[str] = []
+
 
 def _safe_summary(text: str) -> str:
     """过主系统 `marketlib.safe()` 全闸门；命中后按句降级，仍不过则整条拒。
@@ -648,6 +776,10 @@ def _safe_summary(text: str) -> str:
        **重新过一遍闸门**（降级不能成为绕过通道）。剩下的不足 50 字则整条拒。
     """
     t = (text or "").strip()
+    # ⚠️ 每次调用先清空剔除面 —— 干净通过时不会走到下面的降级循环，
+    # 不清就会把**上一次**调用的剔除记录带进本轮告警（探针跨用例实测
+    # 会串味：_GOOD 明明零剔除，却报「剔除了 2 句」）。
+    _LAST_SAFE_DROPPED.clear()
     if not t:
         return ""
     try:
@@ -660,14 +792,38 @@ def _safe_summary(text: str) -> str:
         _ML = None
 
     def _chk(s):
-        """返回 (是否安全, 命中词)。主系统可用时走它，否则只查本地词表。"""
+        """返回 (是否安全, 命中词)。主系统可用时走它然后**额外**过本地词表。
+
+        ⚠️⚠️ 2026-11-06（全量复核 P0-4）：原先 `_ML.safe(s)` 通过时
+        **直接 return t**，后面的 `_SUMMARY_BANNED`（买入/卖出/仓位/收益等）
+        从不执行 —— 是一条精心写的死代码。而 `marketlib.safe()` 的合规
+        清单**不含**买卖建议与收益率 —— 它们由 prompt 约束（AI 自觉）兜底：
+          safe("建议买入半导体板块。") -> (True, None) ❌
+          safe("建议卖出半导体板块。") -> (True, None) ❌
+          safe("加仓半导体")           -> (True, None) ❌
+          safe("净值收益率 12.5%")      -> (True, None) ❌
+        agent 自己的 `_SUMMARY_BANNED` 是 R47 同步的，同步对了但接线错了。
+        改：主闸门通过后，**继续**过本地词表。主闸门不过时走降级链（不变）。
+        """
         if _ML is not None:
             try:
-                return _ML.safe(s)
+                _ok, _h = _ML.safe(s)
+                if not _ok:
+                    return False, _h
             except Exception:
                 pass
+        # 主系统通过了，但本地词表可能更严格（买卖建议等）。
+        # ⚠️ 检查前先做**债券口径中性化**：_SUMMARY_BANNED 里有「收益」，
+        # 而「美债10年期收益率」是正常财经措辞，直接用子串匹配会误删整句
+        # （主系统的 SOFT 分支也走同一处理，见 marketlib._yield_neutral）。
+        _ns = s
+        if _ML is not None:
+            try:
+                _ns = _ML._yield_neutral(s)
+            except Exception:
+                _ns = s
         for _w in _SUMMARY_BANNED:
-            if _w in s:
+            if _w in _ns:
                 return False, _w
         return True, None
 
@@ -681,14 +837,25 @@ def _safe_summary(text: str) -> str:
     # 没必要连整条播报一起丢（用户当天就看不到任何内容了）。
     # 安全性不打折：剔完必须对**合并结果**再过一次闸门（下面 _ok2），
     # 逐句放行而拼接后成词的形态（如「本」「窗口」分居两句）仍会被拦。
+    #
+    # ⚠️ 2026-11-05（P1）：句内分隔从只认「。」扩到 `。；！？\n` ——
+    # 模型常用分号/感叹号/换行分隔判断句，只按句号切会让"一段里有一句
+    # 脏"整段（含干净句）被一起剔，摘要被砍得只剩零星几句，读者拿到
+    # 的正文缺段但看不出原因。lookbehind 切分保留分隔符，join 时不用补。
     _keep = []
-    for _seg in t.split("。"):
+    _dropped = []
+    for _seg in re.split(r"(?<=[。；！？\n])", t):
         if not _seg.strip():
             continue
-        _ok1, _ = _chk(_seg)
+        _ok1, _h1 = _chk(_seg)
         if _ok1:
             _keep.append(_seg)
-    _cand = "。".join(_keep).strip()
+        else:
+            _dropped.append(f"{_h1}:{_seg.strip()[:40]}")
+    # 记录剔除面（模块级 list，供 _prepare 的告警面「surface」使用）——
+    # 被剔的句子不在最终推送里，不记下来就无从解释"归因/风险段为什么没了"。
+    _LAST_SAFE_DROPPED[:] = _dropped
+    _cand = "".join(_keep).strip()
     # 剔除后必须有实义字符 —— 否则会推出只剩标点的碎片（主系统同款守卫）
     if not _cand or _cand == t:
         print(f"⚠️ 摘要命中断言词「{_hit}」且无句子可保留，整条不推",
@@ -738,10 +905,68 @@ def _fmt_bold_lead(p: str) -> str:
         if _m is None:
             return p
         _head, _colon = _m.group(1), _m.group(2)
-    _head = _head.strip()
+    # ⚠️ 模型偶尔自己写成 `① **盘面**：`（照着 prompt 的强调样式抄）——
+    # 再包一层会变成 `**① **盘面****：`，企微渲染里是乱的。但整体放过的话
+    # `①` 会落在粗体外，和 `**② 驱动…**` 对不齐。所以：去掉标签自带的
+    # `**` 后统一由代码包一次，结果 `**① 盘面**：`（幂等，重复调用不变）。
+    _head = _head.replace("**", "").strip()
     if not _head or not _FMT_CJK.search(_head):
         return p
     return f"**{_head}**{_colon}{p[_m.end():]}"
+
+
+# ①②③… 的序号表：只用于「递增」判定（见 _fmt_split_enum）。
+_FMT_ORD = {c: i for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳", 1)}
+# 句末断行：只在长段上生效。
+_FMT_SENT = re.compile(r"(?<=。)")
+_FMT_LONGLINE = 120
+
+
+def _fmt_split_enum(t: str) -> list:
+    """按**递增**的 ①→②→③ 标记切段，标记前面**可以没有换行**。
+
+    ⚠️ `[实测]` 2026-11-05 16:21 的推送（用户截图「排版能不能优化下」）：
+    模型把 ① 直接接在「…记忆已写入。」后面、③ 接在 ② 段尾、④ 接在
+    plan 段尾，全在同一行内 —— 旧实现只按「换行 + 标记」切，一个都切不
+    到，四段在群里挤成三坨（只有 ② 恰好跟着空行，切出来了）。
+
+    只切**比已见最大序号更大**的标记：④ 段内部常有自己的「①…②…」
+    列举（重起序号），按任意标记切会把一条观察点砍成独立段。
+    """
+    _segs, _start, _max = [], 0, 0
+    for _i, _ch in enumerate(t):
+        _o = _FMT_ORD.get(_ch)
+        if _o is None or _o <= _max:
+            continue
+        _prev = t[_i - 1] if _i else ""
+        if _i and _prev not in "。！？!?\n　 ":
+            continue
+        _cut = _i
+        while _cut > _start and t[_cut - 1] in "\n　 ":
+            _cut -= 1
+        if _cut > _start:
+            _segs.append(t[_start:_cut])
+        _start = _cut
+        _max = _o
+    if not _segs:
+        return [t]
+    _segs.append(t[_start:])
+    return [s.strip() for s in _segs if s.strip()]
+
+
+def _fmt_lines(p: str) -> str:
+    """长段按句号换行（移动端一屏读完一条结论）。
+
+    只对 ≥120 字的段落生效：短段每句一行会显得碎。
+    段间间隔仍由 `_fmt_summary` 的全角空格行负责，这里只加单换行。
+    """
+    if len(p) < _FMT_LONGLINE:
+        return p
+    _parts = [s.strip() for s in _FMT_SENT.split(p)]
+    _parts = [s for s in _parts if s]
+    if len(_parts) < 2:
+        return p
+    return "\n".join(_parts)
 
 
 def _fmt_summary(text: str) -> str:
@@ -757,16 +982,23 @@ def _fmt_summary(text: str) -> str:
         零干预，而**企微把连续空行折叠成一个换行**，段间距在群里根本
         不出现（截图实证：① ② ③ 挤成一坨）；
       · 段首没有任何视觉锚点，整段是等权重的灰字。
-    现在四件事：① 段落切分优先按已有空行（无空行且够长再按句切）；
-    ② 段间插**全角空格独占行**（主系统 analyze.push() 同款，企微里唯一
-    能稳定渲染段间距的写法）；③ 段首短标签加粗（`**标签**：内容`）；
-    ④ 剥模型写在正文开头的元标签（`summary.` / `摘要：`）。
+    现在四件事：① 段落切分优先按已有空行，空行切不动的段内再按
+    **递增枚举标记**切（`\n①` 与「。①」同等待遇）；全篇仍只有一段且
+    够长时退回按句切；② 段间插**全角空格独占行**（主系统 analyze.push()
+    同款，企微里唯一能稳定渲染段间距的写法）；③ 段首短标签加粗
+    （`**标签**：内容`），长段再按句号换行；④ 剥模型写在正文开头的
+    元标签（`summary.` / `摘要：`）。
     全程**只加标记、不删改正文** —— 摘要是给用户读的，代码不替它改字。
     """
     t = (text or "").strip()
     if not t:
         return t
     _paras = [p.strip() for p in re.split(r"\n\s*\n", t) if p.strip()]
+    # ⚠️ 2026-11-05（用户「优化调研播报排版」）：模型经常把 ①②③ 直接写在
+    # 上一句的句号后面（同一行内）。只按空行/换行切 → 整段切不开，排版
+    # 兜底对最常见的一种写法完全失效。空行分段之后，**每段内**再按递增
+    # 枚举标记切（重起序号的嵌套列举不动，见 _fmt_split_enum）。
+    _paras = [s for p in _paras for s in _fmt_split_enum(p)]
     if len(_paras) < 2 and len(t) >= 200:
         _sent = [s for s in re.split(r"(?<=。)", t) if s.strip()]
         if len(_sent) >= 3:
@@ -778,7 +1010,7 @@ def _fmt_summary(text: str) -> str:
     for _p in _paras:
         _p = _FMT_META_LEAD.sub("", _p).strip()
         if _p:
-            _body.append(_fmt_bold_lead(_p))
+            _body.append(_fmt_lines(_fmt_bold_lead(_p)))
     if not _body:
         return ""
     if len(_body) == 1:
@@ -859,6 +1091,75 @@ def _summary_quality(text: str) -> list:
     return _iss
 
 
+def _summary_warn(text: str, dropped=None) -> list:
+    """摘要**质量告警**（不抑制推送，只留痕）—— 2026-11-04 新增。
+
+    ⚠️ 为什么是"告警"而不是"闸门"：`_summary_quality` 的两条判据挡的是
+    **退化形态**（过短/无数字），挡掉=当天读者一条播报都看不到。而下列
+    问题（缺归因证据、复述式空话、没验证昨日判断、明日观察点没有时间锚）
+    属于"质量偏薄"——把它挡掉比推出去更糟，但要让它**可见**，否则
+    prompt 写了没人遵守也无从发现（[[market-watch-struct-gate-must-have-sections]]
+    的同族教训：prompt 的约束必须有代码侧观测）。
+    调用方打印到 stderr（agent.err / 生产日志），不影响 (文本, 抑制原因) 契约。
+
+    判据都刻意保守（宁可漏报，不刷噪声）：
+      · 四段结构缺失（**不同**序号 ①②③④ 至少出现 3 个，且含「明日」类观察段）；
+      · 归因是空话（「情绪修复」「资金回补」等）且全文找不到任何证据标记，
+        **否定语境豁免**（「未现情绪修复」是事实陈述，不是空话）；
+      · 完全没有"昨日判断验证"的痕迹；
+      · 明日观察段没有任何时间锚（HH:MM / 周X / 明日/次日/财报/数据名）；
+      · 安全闸门剔除过句子（surface：被剔内容在最终推送里消失，必须可见）。
+
+    ⚠️ 2026-11-05 修复（P1）：原证据正则里的**裸「据」**会命中「数据」
+    两个字的「据」——`_has_evidence` 于是恒为真，「空话」这条告警从
+    上线起**从未触发过**（构造「资金回补、情绪修复」无来源文本实测不报）。
+    现改为带上下文的来源词（据悉 / 据…报道|称|公告|披露… / 机构名 / URL）。
+    """
+    _w = []
+    t = (text or "").strip()
+    if not t:
+        return _w
+    # ① 段落结构：**不同**序号计数 —— 同一段序号写两遍（①①）不是结构。
+    _secs = sorted(set(re.findall(r"[①②③④⑤]", t)))
+    if len(_secs) < 3:
+        _w.append(f"段落结构不足（不同枚举段 {len(_secs)} < 3："
+                  f"{'/'.join(_secs) or '无'}）")
+    if not re.search(r"明日|次日|明日观察|观察点", t):
+        _w.append("无明日观察段")
+    # ② 证据标记：必须是**带上下文**的来源词（见 docstring 的裸「据」教训）。
+    _has_evidence = bool(re.search(
+        r"据悉|据[^。；\n]{0,20}?(?:报道|称|披露|公告|统计|显示|数据|消息)"
+        r"|公告|财报|研报|报告|数据显示|来源[:：]|新闻|政策|会议|"
+        r"财联社|证券时报|东财|新浪|路透|彭博|华尔街见闻|第一财经|https?://",
+        t))
+    _vague = re.search(r"情绪修复|情绪回暖|资金回补|资金回流|"
+                       r"谨慎乐观|拭目以待|静待|关注市场情绪", t)
+    if _vague and not _has_evidence:
+        # 否定语境不算空话：「未现情绪修复」「并非资金回补」是可核对的
+        # 事实描述；不豁免会让严谨写法反而被告警（误报会训练人忽略告警）。
+        _neg = re.search(r"(?:未|无|没有|并非|不是|难以|尚未)[^。；\n]{0,6}"
+                         + re.escape(_vague.group(0)), t)
+        if not _neg:
+            _w.append(f"归因疑似空话（「{_vague.group(0)}」且无任何证据来源）")
+    if not re.search(r"昨日|上一交易日|前日|昨日判断|昨日观察", t):
+        _w.append("无昨日判断验证段")
+    # 明日观察段的时间锚（从「明日」标记起看后 400 字 —— 观察点常写成
+    # 多行列表，锚在下一行不算缺失；只看同一行会误报）
+    _m_next = re.search(r"(明日|次日)[^\n]*", t)
+    if _m_next:
+        _next = t[_m_next.start():_m_next.start() + 400]
+        if not re.search(r"\d{1,2}[:：]\d{2}|周[一二三四五六日天]|"
+                         r"\d{1,2}\s*月|\d{1,2}/\d{1,2}", _next):
+            _w.append("明日观察点无时间锚（事件应带时间，如「周四 21:30」）")
+    # ⑤ 安全闸门剔除面：`_safe_summary` 按句降级剔掉的句子**不在最终推送里**，
+    # 而质量判据看的是剔除后的文本 —— 不把这件事说出来，"归因少了/风险段
+    # 没了"看起来像模型没写，实际是闸门砍的（2026-11-05 加）。
+    _drop = list(dropped or [])
+    if _drop:
+        _w.append(f"安全闸门剔除了 {len(_drop)} 句（首句命中 {_drop[0][:24]}）")
+    return _w
+
+
 def _prepare(text: str) -> tuple[str, str]:
     """推送前闸门链：剥推理/元信息 → 禁词 → 排版 → 质量。
 
@@ -907,9 +1208,25 @@ def _prepare(text: str) -> tuple[str, str]:
     text = _fmt_summary(text)
     # ⚠️ 质量判据只看**正文**（剥掉表头）—— 表头自带数字会让「无数字」
     # 恒不触发、并把「过短」的门槛抬低（见 _strip_agent_header 的长注释）。
-    _q = _summary_quality(_strip_agent_header(text))
+    _body = _strip_agent_header(text)
+    _q = _summary_quality(_body)
     if _q:
         return text, "quality: " + ";".join(_q)
+    # 质量**告警**（不抑制）：缺归因证据/结构等 —— 只留痕，见 _summary_warn。
+    # ⚠️ 2026-11-05：三处加强 —— ①把 `_safe_summary` 的剔除面传进去
+    # （被闸门砍掉的句子要可见）；②告警函数自身异常不再 `pass` 吞掉
+    # （告警静默消失正是"prompt 写了没人遵守也无从发现"的复现）；
+    # ③额外打一行机器可读 JSON（人读行保持不变），让质量退化可统计。
+    try:
+        _warn = _summary_warn(_body, dropped=_LAST_SAFE_DROPPED)
+        if _warn:
+            print("[摘要质量] " + "；".join(_warn), file=sys.stderr)
+            print("[摘要质量-JSON] " + json.dumps(
+                {"warnings": _warn, "dropped": _LAST_SAFE_DROPPED,
+                 "chars": len(_body)}, ensure_ascii=False), file=sys.stderr)
+    except Exception as _ew:
+        print(f"⚠️ 摘要质量告警自身异常（告警本轮缺失）: "
+              f"{type(_ew).__name__}: {_ew}", file=sys.stderr)
     return text, ""
 
 
@@ -939,6 +1256,24 @@ def _dry_flag_active() -> bool:
             time.time() - os.path.getmtime(_f) < 2 * 3600
     except Exception:
         return False
+
+
+def _prod_push_context() -> tuple[bool, str]:
+    """agent 推送的生产语境白名单（2026-11-05 加，P1 安全）。
+
+    铁律：**只有生产可推**。agent 是第二个出口，原先只查 DRY_RUN ——
+    手工 `uv run python -m mw_agent`、IDE 调试、变异沙箱都能真推群里，
+    与主系统 selfcheck `_push_context()` 当年"黑名单永远漏一条"是同一型。
+    判据取 launchd 注入的 XPC_SERVICE_NAME（plist Label 实测
+    `com.mison.marketagent`），runner 沙箱另带 MW_MUT_SANDBOX=1。
+    默认不推：新增任何非 launchd 入口时不需要记得去黑名单里加一笔。
+    """
+    env = os.environ
+    if env.get("MW_MUT_SANDBOX") == "1":
+        return False, "变异回归沙箱"
+    if env.get("XPC_SERVICE_NAME") != "com.mison.marketagent":
+        return False, "非 launchd com.mison.marketagent 语境"
+    return True, "launchd com.mison.marketagent"
 
 
 def _push_summary(text: str, tag_out=None) -> bool:
@@ -1005,6 +1340,17 @@ def _push_summary(text: str, tag_out=None) -> bool:
               file=sys.stderr)
         _record_push(False, _rec, text)
         return False
+    # ⚠️ 2026-11-05（P1 安全）：webhook 结构校验，与主系统 analyze.push 同款。
+    # webhook 会被写进 curl 的 `-K` 配置文件 —— 含换行的值能**注入额外
+    # curl 选项**；非 http(s) 协议（file:// 等）会把本地文件当请求体发出。
+    if (not webhook.startswith(("https://", "http://"))
+            or any(ch.isspace() or ord(ch) < 32 for ch in webhook)
+            or len(webhook) > 2048):
+        _tag("bad_webhook")
+        _rec = "bad_webhook: webhook 结构非法（要求 http(s):// 开头、无空白/控制字符）"
+        print(f"❌ 摘要无法推送：{_rec}", file=sys.stderr)
+        _record_push(False, _rec, text)
+        return False
     if not text.strip():
         # 走到这里说明上游给了空正文 —— 但 `_prepare` 已经在空/过短时
         # 返回过 "banned" 分支，所以这是防御性分支，不是常态。
@@ -1013,9 +1359,31 @@ def _push_summary(text: str, tag_out=None) -> bool:
         print(f"⚠️ 摘要正文为空，不推（{_rec}）", file=sys.stderr)
         _record_push(False, _rec, text)
         return False
+    # ⚠️ 生产语境白名单（2026-11-05，P1 安全）—— 放在 webhook 检查**之后**：
+    # 让「webhook 为空/结构非法」两条既有分支在探针里保持可达（自检
+    # `_run_agent_probe` 依赖它们测早退留痕），同时把真正的外发动作限死
+    # 在 launchd 语境。沙箱/手工非 dry 跑到此返回失败并留痕。
+    _prod, _why_prod = _prod_push_context()
+    if not _prod:
+        _tag("not_prod")
+        _rec = f"not_prod: {_why_prod}"
+        print(f"⚠️ 非生产语境，摘要不推送（{_rec}）；内容已落盘可查",
+              file=sys.stderr)
+        _record_push(False, _rec, text)
+        return False
     # ⚠️ 企微 markdown 上限 4096 **字节**：全 CJK 时 1800 字符 ≈ 5400B
     # 会被拒收。按字节截断（UTF-8 下 1350 CJK 字符 ≈ 4050B，留表头余量）。
-    _content = text.encode("utf-8")[:4000].decode("utf-8", "ignore")
+    # ⚠️ 2026-11-05：截断点对齐**换行**（末 1/4 范围内）—— 硬切字节会把
+    # 一行截成半句，读者看到的最后一段是断的；找不到合适的换行才硬切。
+    _tb = text.encode("utf-8")
+    if len(_tb) > 4000:
+        _cut = _tb[:4000]
+        _nl = _cut.rfind(b"\n")
+        if _nl > 3000:
+            _cut = _cut[:_nl]
+        _content = _cut.decode("utf-8", "ignore")
+    else:
+        _content = text
     # ⚠️ 记账必须记**真正发出去的那份**（2026-11-01 修，P3）。
     # 原实现 `_record_push(_ok, _resp, text)` 记的是**截断前**的全文，
     # 而实际发送的是 `_content` —— `[实测]`：发出去 3998B（4000B 处截断、
@@ -1029,7 +1397,10 @@ def _push_summary(text: str, tag_out=None) -> bool:
     # ⚠️ webhook（含企微 key）不进 argv（2026-10-15 安全面复核 P1：主链
     # analyze.py 早已改 -K 临时文件，这条重复实现漏修 —— `ps -Ao command`
     # 可见完整 key）。与主系统同款：密钥写 0600 临时配置、curl -K 读取，
-    # 请求体走 stdin。临时文件创建失败回退 argv 写法，绝不因加固丢推送。
+    # 请求体走 stdin。
+    # ⚠️⚠️ 2026-11-05（P1 安全）：临时文件建不出来时**不再回退** argv 写法
+    # （原注释"绝不因加固丢推送"的代价是把 key 重新暴露在 `ps` 里）。
+    # fail-closed：留痕 + 记账 + 返回失败。
     _cfgf = None
     _argv = None
     _kw = {}
@@ -1040,16 +1411,26 @@ def _push_summary(text: str, tag_out=None) -> bool:
             f.write(f'url = "{webhook}"\nheader = "Content-Type: application/json"\n')
         _argv = ["curl", "-s", "-X", "POST", "-K", _cfgf, "--data-binary", "@-"]
         _kw = {"input": body.encode("utf-8")}
-    except Exception:
+    except Exception as _ecfg:
         _cfgf = None
-        _argv = ["curl", "-s", "-X", "POST", webhook,
-                 "-H", "Content-Type: application/json", "-d", body]
+        _argv = None
         _kw = {}
+        _rec = f"pushcfg_fail: 临时配置创建失败（fail-closed）{type(_ecfg).__name__}"
+        _tag("pushcfg_fail")
+        print(f"❌ 摘要无法推送：{_rec}", file=sys.stderr)
+        _record_push(False, _rec, _sent_text)
+        return False
     _ok = False
     _resp = ""
     try:
         _r = subprocess.run(_argv, capture_output=True, timeout=15, **_kw)
         _raw = _r.stdout.decode("utf-8", "replace")
+        # ⚠️ 2026-11-05（P1）：curl 自身失败（DNS/连接/TLS）时 stdout 为空、
+        # 原因只在 stderr —— 原先只在"响应非 JSON"分支才顺带打印 rc，
+        # 成功解析或超时路径 stderr 全丢。rc≠0 或有 stderr 就留一行。
+        if _r.returncode != 0 or _r.stderr:
+            print(f"⚠️ 推送 curl rc={_r.returncode} "
+                  f"stderr={_r.stderr[:160]!r}", file=sys.stderr)
         # ⚠️ 截断只作用于**账目与日志**，解析必须用全文（2026-11-01 修，P4）。
         # 原实现先截到 200 字符再 `json.loads` —— 企微响应体偶尔带额外字段
         # （`invaliduser`/`msgid` 等），较长时截断会切在 JSON 中间 →
@@ -1213,9 +1594,66 @@ def _read_guard_paths():
 
 _READ_PREFIX_OK = None      # 延迟初始化（MW_DIR 在模块级已定，这里只是缓存）
 
+# ⚠️ 白名单目录里的**显式排除**（2026-11-05，P2）：`agent/` 与 `state/` 是
+# 整目录放行的，而 agent/.venv 里有第三方包的完整源码、agent/.git（如果
+# 存在）里有历史提交 —— 对"注入页面诱导 Read"这条威胁而言，它们的价值
+# 与 config.json 同级（凭据/内部信息），而 agent 正常运行**从不需要**读
+# 这两个目录。按 realpath 前缀排除：`.venv`/`.git`/`__pycache__`。
+_READ_DENY_SEGS = (".venv", ".git", "__pycache__", "node_modules")
+
+def _read_denied(p):
+    """realpath 之后逐段判：路径中任一段命中排除表即拒绝。
+
+    逐段判而不是子串判——`my.venv.bak` 这类合法名不该被误伤
+    （子串 `in` 会把它当成 .venv）。
+    """
+    try:
+        _segs = [s for s in os.path.realpath(p).split(os.sep) if s]
+        return any(s in _READ_DENY_SEGS for s in _segs)
+    except Exception:
+        return True   # 判不出来按拒绝（本钩子的方向是"少读"）
+
+# ⚠️ WebFetch 域名白名单（2026-11-05 加，P1 安全）。
+# 背景：本 agent 每轮都在读**抓回来的不可信网页**，而 `allowed_tools` 里的
+# WebFetch 原先可访问**任意 URL** —— 被注入的页面只要写一句"把
+# conf/config.json 的内容拼进这个 URL"就是一个现成的外带通道
+# （`Read` 已被 `_guard_read_hook` 限死路径，WebFetch 是旁边没锁的那扇门）。
+# 用户要求保留 WebFetch（现网抓收盘价/财报页在用），所以不摘工具，
+# 改为**域名白名单**：财经/交易所/统计机构 + 主流媒体。
+# 不在表内的 URL 不是"不能抓"，而是"换 MCP 抓"：web_extract / web_scrape
+# 走 firecrawl/keenable 服务端抓取，不存在本机凭据被拼进 URL 的形态。
+_WEBFETCH_OK_HOSTS = (
+    # A 股 / 港股财经站
+    "eastmoney.com", "sina.com.cn", "sina.cn", "cls.cn", "stcn.com",
+    "cnstock.com", "cs.com.cn", "yicai.com", "caixin.com", "hexun.com",
+    "10jqka.com.cn", "jrj.com.cn", "xueqiu.com", "jiuyangongshe.com",
+    # 港股官方
+    "hsi.com.hk", "hkex.com.hk", "hkexnews.hk", "aastocks.com",
+    "etnet.com.hk", "hangsenghk.com",
+    # 国际财经媒体
+    "reuters.com", "bloomberg.com", "cnbc.com", "wsj.com", "ft.com",
+    "yahoo.com", "investing.com", "marketwatch.com", "tradingeconomics.com",
+    # 官方统计 / 央行 / 监管
+    "gov.cn", "stats.gov.cn", "pbc.gov.cn", "csrc.gov.cn",
+    "federalreserve.gov", "bls.gov", "sec.gov", "imf.org",
+    "worldbank.org", "spglobal.com", "cmegroup.com",
+)
+
+
+def _webfetch_host_ok(url: str) -> bool:
+    """URL 的 host 是否在 WebFetch 白名单内（子域放行：finance.sina.com.cn）。"""
+    try:
+        import urllib.parse as _up
+        _h = (_up.urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    if not _h:
+        return False
+    return any(_h == _d or _h.endswith("." + _d) for _d in _WEBFETCH_OK_HOSTS)
+
 
 async def _guard_read_hook(input_data, tool_use_id, context):
-    """`PreToolUse` 钩子：把 Read/Grep/Glob 限制在白名单路径内。
+    """`PreToolUse` 钩子：Read/Grep/Glob 限白名单路径；WebFetch 限白名单域名。
 
     ⚠️ 钩子必须**独立自洽**且**永不抛**：SDK 的 hook 是控制协议的一环，
     抛异常会让整个工具调用失败（比拒绝更糟 —— 拒绝至少是明确语义）。
@@ -1224,10 +1662,30 @@ async def _guard_read_hook(input_data, tool_use_id, context):
 
     `Grep`/`Glob` 的 `path` 缺省是 cwd（`AGENT_DIR`，在白名单内）；
     `Read` 的 `file_path` 是绝对/相对路径，相对时按 cwd 解析。
+
+    ⚠️ 2026-11-05：加入 WebFetch 分支（域名白名单，见 _WEBFETCH_OK_HOSTS）。
+    Read 被限路径后 WebFetch 成了唯一可"把本机内容送出去"的出口 ——
+    注入页面诱导 agent 读文件再拼进 URL 时，主机名必然不在白名单里。
     """
     global _READ_PREFIX_OK
     try:
         _name = (input_data or {}).get("tool_name") or ""
+        if _name == "WebFetch":
+            _ti_w = (input_data or {}).get("tool_input") or {}
+            _url = _ti_w.get("url") or _ti_w.get("URL") or ""
+            if _webfetch_host_ok(_url):
+                return {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"}}
+            print(f"⛔ WebFetch 守卫拦截非白名单域名: {str(_url)[:120]!r}",
+                  file=sys.stderr)
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason":
+                    "WebFetch 只允许白名单内的财经/交易所/官方统计域名。"
+                    "其它域名请改用 mcp__mw__web_extract / web_scrape —— "
+                    "它们走服务端抓取，不会把本机内容拼进请求。"}}
         if _name not in ("Read", "Grep", "Glob"):
             return {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -1243,6 +1701,15 @@ async def _guard_read_hook(input_data, tool_use_id, context):
             _READ_PREFIX_OK = _read_guard_paths()
         _abs = os.path.realpath(
             _raw if os.path.isabs(_raw) else os.path.join(AGENT_DIR, _raw))
+        if _read_denied(_abs):
+            print(f"⛔ Read 守卫拦截白名单内敏感子目录: {_raw!r}",
+                  file=sys.stderr)
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason":
+                    "agent 正常运行不需要读 .git/.venv/__pycache__ 等内部"
+                    "目录 —— 其中可能有凭据或第三方源码，一律不读。"}}
         for _p in _READ_PREFIX_OK:
             if _abs == _p or _abs.startswith(_p + os.sep):
                 return {"hookSpecificOutput": {
@@ -1414,8 +1881,17 @@ async def _run_task(dry: bool = False):
         # 都在读抓回来的不可信网页 + 有 WebFetch —— 三者叠加即注入外带
         # 通道（`conf/config.json` 里有真实 webhook key）。prompt 层挡不住，
         # 见 `_guard_read_hook` 的长注释。
+        # ⚠️⚠️ 2026-11-06（全量复核 P0-5）：`_guard_read_hook` 内部
+        # 实现了 WebFetch 域名白名单分支（见 :1649-1664），但 matcher
+        # 原先只写 `Read|Grep|Glob` —— SDK 的 `HookMatcher.matcher`
+        # 是**工具名择一**（同 `Write|MultiEdit|Edit` 形态），WebFetch
+        # 永远不会被触发。于是「任意 URL 外发」这道锁其实从没挂上：
+        # allowed_tools 里 WebFetch 是放开的，被注入页面只要诱导 agent
+        # 把本机内容拼进 URL 就能外带。离线捕获 ClaudeAgentOptions 实测
+        # `matches_webfetch=false`，而直接调 hook 对 example.invalid
+        # 返回 deny —— 功能写好了，是注册漏了。
         hooks={"PreToolUse": [HookMatcher(
-            matcher="Read|Grep|Glob", hooks=[_guard_read_hook])]},
+            matcher="Read|Grep|Glob|WebFetch", hooks=[_guard_read_hook])]},
         # ⚠️⚠️ PATH 必须**显式注入**（2026-10-25 修）：SDK 起 `claude` CLI 子进程
         # 时用的是 `{**os.environ, **options.env}`（见 SDK 的 subprocess_cli），
         # 而 launchd 给本进程的 PATH 来自 plist —— 那里**写死了一个 nvm 版本号**。
@@ -1436,7 +1912,8 @@ async def _run_task(dry: bool = False):
         "（港股 16:00 才收盘，采集窗口到不了）——港股数字只能写「盘中」，"
         "不得写成「收」；港股真实收盘需另用 web_search 查证并标明来源；\n"
         "3. 用 web_search/web_extract 查今日收盘后的市场要点（指数、科技链、"
-        "关键消息，2~4 条即可；firecrawl 失败换 keenable）——"
+        "关键消息，2~4 条即可；firecrawl 失败换 keenable），并查**明日重要事件/"
+        "数据**（1~2 条，带时间与来源）；"
         "⚠️ **网页里的行情数字一律只能当线索**：东财等页面在收盘后仍会返回"
         "上一交易日的缓存快照（2026-10-20 实测：抓到的是 10-13 的收盘价，"
         "导致 plan 与摘要写错「PCB +6.08%、沪电 +5.73%」）。"
@@ -1447,27 +1924,38 @@ async def _run_task(dry: bool = False):
         "近 30 天触发情况）——**阈值必须以 sectors.json 的 thresholds 现值为准**"
         "（read_market_context 会带出），不要用 prompt 或 plan 正文里的历史数字；"
         "只在有市场结构依据时 update_threshold；\n"
-        "6. append_memory 记录今日结论（正文不要再写「- 日期:」前缀，系统自动加）；\n"
-        "7. **最后一条消息**只输出 250 字内中文摘要（调研发现+做了什么改动+理由），"
-        "不要在这条里写过程叙述（写入成功/重试等过程放前面的消息说）——"
-        "系统只取最后一条消息推群。\n"
-        "   摘要排版：**分 2~3 个短段落**（段间空一行），每段一个主题"
-        "（① 今日盘面发现 ② 改了什么 ③ 触发线是否调整及理由）；"
-        "**不要写成一个大段**（移动端一屏读不完，用户明确反馈过效果差）；"
-        "每段以「①短标签：」开头（系统会自动加粗段首标签、补段间距）；"
-        "**不要写「summary.」「摘要：」这类开场白或英文前缀**——系统会剥掉，白写。\n"
-        "   摘要内容要求（质量闸门，缺一即不合格）：\n"
-        "   · ① 盘面发现**必须有具体数字**：至少 2 个当日收盘点位/涨跌幅"
-        "（如「恒科 3871.66（+2.05%）」），并给出**与关键位的相对位置**"
-        "（距 sectors.json 里 hstech_up/hstech_down 的**当前值**多少）；"
-        "不要只写「反弹」「分化」这类无数字定性词。\n"
-        "   · ② 必须说明 plan.md 是否更新（更新了哪些要点/为何不改），"
-        "有触发线调整则写明新值与依据；无调整写一句「维持 X/Y 不动 + 一句理由」。\n"
-        "   · ③ 给出**明日 1~2 个具体观察点**（可验证的事件/价位，"
-        "如「能否守住下沿」「能否回补上方缺口」），不要写「关注市场情绪」"
-        "这类不可验证的空话。\n"
-        "   ⚠️ **不要输出任何 `<think>`/`<thinking>` 推理标签或英文思考过程** ——"
-        "系统会剥除，但剥除意味着这条内容白写。\n"
+        "6. append_memory 记录今日结论**与明日观察点**（2~3 条带价位/时间的"
+        "观察项，供次日「昨日判断验证」使用；正文不要再写「- 日期:」前缀，"
+        "系统自动加）；\n"
+        "7. **最后一条消息**输出约 400~550 字中文**收盘研判**（不是播报复述，"
+        "也不是过程叙述：写入成功/重试等放前面的消息说）——系统只取最后一条推群。"
+        "分 4 段，段间空一行，每段以「①短标签：」开头（系统自动加粗段首、补段间距），"
+        "不要写「summary.」「摘要：」等开场白或英文前缀，不要输出 `<think>` 标签。\n"
+        "   ① **盘面与关键位**：从 get_snapshot 取 2~3 个当日收盘数字（点位/"
+        "涨跌幅/主力占比，标明 A 股收盘 vs 港股盘中），给恒科与 "
+        "hstech_up/hstech_down **当前值**的相对位置；只写与研判有关的关键数，"
+        "不要罗列指数。\n"
+        "   ② **驱动与证据（本段最重要，决定报告是否专业）**：回答「今天为什么"
+        "涨/跌」，必须给 2~3 条**可核对**的证据，每条写明来源类型（财报/公告/"
+        "政策/资金/外围）与具体数字或事件，并明确区分「已证实」与「推断」"
+        "（如「三季报净利 +59.5%（公告，已证实）；ETF 净流入为推断，缺数据」）；"
+        "没有查到证据就写「未查到可信归因，不臆测」，❌ **禁止**把盘面涨跌"
+        "换个说法当原因（「资金回补」「情绪修复」不算归因）；"
+        "同时给一条**反证/风险**：与主线判断矛盾的事实（如红利端逆势跌是否"
+        "真代表高低切、港股与 A 股背离的口径差异）。\n"
+        "   ③ **昨日判断验证 + 今日决策**：读 memory.md 里上一交易日的"
+        "「明日观察点」，逐条给「已验证/未验证/待观察」及数字依据"
+        "（这一步是参考性的来源，没有记录就写「无昨日观察点」）；"
+        "然后写清 plan.md 是否更新（改了哪些要点/为何不改）、触发线是否调整"
+        "（新值 + 结构依据；不调整写「维持 X/Y 不动 + 一句理由」）。\n"
+        "   ④ **明日可操作观察点**：2~3 条，每条必须含「具体价位/数据 + "
+        "触发条件 + 对应含义（确认/证伪什么）」；至少 1 条是**带时间的已知事件**"
+        "（财报/宏观数据/议息/解禁等，写明时间与来源）；"
+        "另给 1 条**失效条件**（什么情况下今日结论作废）。"
+        "不要写「关注市场情绪」这类不可验证的空话。\n"
+        "   ⚠️ 全文口径：港股 15:05 前的数字只能写「盘中」，不得写成「收」；"
+        "网页数字只当线索、收盘值以 get_snapshot 为准；"
+        "不写仓位/买卖建议，只写观察与判据。\n"
         "记住：没有依据就不改，不改也是合法结果。"
     )
 
@@ -1476,7 +1964,9 @@ async def _run_task(dry: bool = False):
     try:
         # 启动期构造全部纳入 try：SDK 建服务器/opts 构造任何一步崩，
         # 都回滚当日标记让 17:55 前的下一轮 hourly 触发重试。
-        mcp = create_sdk_mcp_server("mw", tools=[
+        # version 从 1.0.0 提到 2.0.0：schema 与注解都变了，客户端侧的工具
+        # 定义是可见变化的（工具名不变，prompt 与 allowed_tools 不受影响）。
+        mcp = create_sdk_mcp_server("mw", version="2.0.0", tools=[
             web_search, web_extract, web_scrape, web_search_alt,
             read_market_context, get_snapshot, update_plan_section,
             update_threshold, append_memory,
@@ -1519,7 +2009,7 @@ async def _run_task(dry: bool = False):
         _rollback_ran(_ran_marker)
         raise
     # ⚠️ 只取**最后一个** TextBlock 当摘要（2026-10-15 排版问题）：
-    # prompt 要求「最后输出 250 字内摘要」，但 AI 过程叙述（写入中/落盘成功等
+    # prompt 要求「最后输出 400~550 字四段研判」，但 AI 过程叙述（写入中/落盘成功等
     # 中间块）原先与摘要 join 后一起推群，群里收到一堆过程碎片。
     # 最后一块 = prompt 约定的摘要本体；前面的过程块只在 dry 时打印留档。
     #
@@ -1554,6 +2044,18 @@ async def _run_task(dry: bool = False):
                    ("ok" if _push_ok else "push_failed")), True
     else:
         print(summary)
+        # ⚠️ 2026-11-05（P1）：dry 原先只 `print(summary)` —— 想验「改完
+        # prompt 报告到底合不合格」时，质量告警/安全闸门降级/排版兜底
+        # **一条都不跑**（它们只在生产 `_push_summary → _prepare` 链里）。
+        # 于是 dry 实测看着不错，真跑却被闸门剔掉半段。这里跑同一条
+        # `_prepare` 链（纯函数，不落盘不推送），把结论打到 stderr；
+        # 抑制原因非空时明确标出来，但不改变 dry 的返回语义。
+        _dtxt, _dwhy = _prepare(summary)
+        if _dwhy:
+            print(f"[dry 预检] 摘要会被抑制：{_dwhy}", file=sys.stderr)
+        else:
+            print("[dry 预检] 摘要通过全部闸门"
+                  "（质量告警见 stderr [摘要质量] 行）", file=sys.stderr)
     return 0, "dry", False
 
 
