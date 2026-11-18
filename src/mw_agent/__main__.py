@@ -529,10 +529,60 @@ async def update_plan_section(args):
     # 摘要侧已经扩到 30+ 词（含「持有/净值/收益」），plan.md 段却还放行
     # 「…持有…」，两处判据必然漂移（[[market-watch-duplicated-truth-breaks-anchors]]）。
     # plan 段是每天给读者看的核心产物，口径必须与推送正文一致。
+    # ⚠️⚠️ 2026-11-18（P1，生产已发生 2 次）：判定前必须做**口径中性化**，
+    # 并把命中的**原句**回给模型。
+    #
+    # 事故：今天 16:47 与 16:53 两次被拒，模型每次都要重写整段
+    # （`[实测]` 254s + 153s），30 分钟的看门狗被吃掉约 7 分钟，
+    # 最终在 17:00 超时、当天 plan 更新与推送全丢。
+    #
+    # 而两次命中的**都是纯市场语境**：
+    #   「Rubin 爬坡成本压力或压制硬件链估值弹性」→ 命中「成本」
+    #   「媒体归因美元与美债收益率高位、加息预期升温」→ 命中「收益率」
+    # 前者是 SOFT 级软词（主系统 `analyze.push()` 只**按句剔除**，
+    # 不会整条拒），后者主系统 `_yield_neutral()` 早就把它换成「利率」放行了
+    # —— 只有这里，裸子串、零中性化，成了全链最严的一处。
+    #
+    # 两处修正：
+    #   ① `_SUMMARY_MKT_CTX` 那套中性化在这里也走一遍（与 `_safe_summary`
+    #      的 `_chk` 同源）；「成本」再加一层市场搭配识别（成本压力/下降/端…），
+    #      而「成本价 / 成本 12.5 元 / 我的成本」仍然照拦。
+    #   ② 拒绝时**回原句**。模型拿到「哪一句、哪个词」才能定点改一句，
+    #      而不是盲猜后重写全文 —— 后者正是那 7 分钟的来源。
+    _ns_c = content
+    try:
+        _ns_c = _ML_yield_neutral(content)
+    except Exception:
+        pass
+    try:
+        _ns_c = _mkt_neutral(_ns_c)
+    except Exception:
+        pass
+    try:
+        _ns_c = _cost_neutral(_ns_c)
+    except Exception:
+        pass
     for w in _SUMMARY_BANNED:
-        if w in content:
+        if w in _ns_c:
+            # 找出**命中原句**（按句切分，第一句含该词的）
+            _hit_seg = ""
+            for _seg in re.split(r"(?<=[。；！？\n])", content):
+                if not _seg.strip():
+                    continue
+                _t = _seg
+                for _fn in (_ML_yield_neutral, _mkt_neutral, _cost_neutral):
+                    try:
+                        _t = _fn(_t)
+                    except Exception:
+                        pass
+                if w in _t:
+                    _hit_seg = _seg.strip()[:80]
+                    break
+            _hint = (f"命中句：{_hit_seg}\n"
+                     f"（只改这一句的措辞，**其余原样返回**，不要重写整段）"
+                     if _hit_seg else "")
             return {"content": [{"type": "text",
-                                 "text": f"(拒绝：新段含禁词「{w}」)"}]}
+                                 "text": f"(拒绝：新段含禁词「{w}」) {_hint}"}]}
     try:
         old = open(PLAN, encoding="utf-8").read()
     except Exception as e:
@@ -690,8 +740,27 @@ def _rollback_ran(marker):
     "追加一条持久记忆（跨日）。正文不要自带「- 日期:」前缀，系统会自动加。",
     {"type": "object",
      "properties": {
-         "text": {"type": "string", "minLength": 1, "maxLength": 600,
-                  "description": "记忆正文，单行，600 字以内（含明日观察点）"}},
+         # ⚠️⚠️ 2026-11-19 修（P1，长期丢数据）：上限 600 → 1200。
+         #
+         # 原上限 600，而函数体里写着 `if len(text) > 600: text = text[:597]+"…"`
+         # —— 一个**永远执行不到的死分支**：schema 校验在进入函数体之前
+         # 就把超长输入拒了。
+         #
+         # `[实测]` 这不是偶发，是**长期**在丢记忆。翻 7 次历史会话：
+         #   688→拒  614→拒  640→拒  706→拒  762→拒、609→拒  938→拒、642→拒  926→拒
+         # 每次模型都先写长了、被拒、再写一条短的，短的那条里往往
+         # **丢了「明日观察点」**（prompt 第 6 步强制要求的那部分）。
+         # 2026-11-18 更直接：重写没来得及发出，30 分钟看门狗到点，
+         # `memory.md` 至今缺 11-18 一整天 —— 次日「昨日判断验证」段
+         # 读不到它。
+         #
+         # 为什么取 1200 而不是无限：
+         #   · 实测有效正文 496~938 字（32 条历史里最长 938）
+         #   · 1200 给足余量，同时仍能挡住"整段贴进去"的失控输入
+         #   · 真正的兜底在函数体里（超长就截断并留痕），不在 schema 层 ——
+         #     schema 应该挡"畸形"，不该挡"内容偏长"，后者截断即可
+         "text": {"type": "string", "minLength": 1, "maxLength": 1200,
+                  "description": "记忆正文，单行，1200 字以内（含明日观察点）"}},
      "required": ["text"],
      "additionalProperties": False},
     annotations=_ANN_WRITE,
@@ -714,8 +783,17 @@ async def append_memory(args):
     # **必须含「明日观察点」**（次日 ③ 段的「昨日判断验证」读的就是它），
     # 而 400 字装不下「今日结论 + 2~3 条带时间的观察点」。
     # 截断留痕（原先是静默掐掉半截括号），避免读者以为记录本来如此。
-    if len(text) > 600:
-        text = text[:597] + "…"
+    #
+    # ⚠️⚠️ 2026-11-19（P1）：门槛必须与 schema 的 maxLength **同步**，
+    # 且**比它小**才能生效。
+    # 原先是 600/600 —— schema 校验在进入函数体之前就把超长输入拒了，
+    # 下面这行是**永远执行不到的死代码**。于是"超长"只有一种结局：整条被拒、
+    # 模型重写、重写完通常又偏短（丢掉「明日观察点」）。
+    # `[实测]` 7 次历史会话里 9 次提交超 600，全部被拒。
+    # 现在 schema 放宽到 1200、这里守 1150：真正超长的走"截断并留痕"，
+    # 而不是"整条丢弃重来" —— 前者只损失尾巴，后者损失整轮。
+    if len(text) > 1150:
+        text = text[:1146] + "…"
     if not text:
         return {"content": [{"type": "text", "text": "(空记忆被拒)"}]}
     line = f"- {time.strftime('%Y-%m-%d')}: {text}\n"
@@ -801,6 +879,44 @@ _SUMMARY_MKT_CTX = ("资金", "北向", "南向", "主力", "机构", "游资", 
                     "融资", "融券", "成交", "板块", "行业", "指数")
 _SUMMARY_MKT_MAP = (("买入", "流入"), ("卖出", "流出"),
                     ("减仓", "减持"))
+
+
+def _ML_yield_neutral(s: str) -> str:
+    """调用主系统的债券/研报口径中性化；不可用时原样返回。
+
+    单独包一层是为了「主系统 import 失败也不能让 plan 写入链断掉」——
+    与 `_safe_summary` 里对 `_ML` 的容错同一策略。
+    """
+    try:
+        import marketlib as _ML_yn
+        return _ML_yn._yield_neutral(s)
+    except Exception:
+        return s
+
+
+# 「成本」的市场搭配。只在**后面紧跟市场词**时中性化。
+#
+# ⚠️ 为什么不能整词放行「成本」：`_SUMMARY_BANNED` 里它是拦"个人持仓成本"
+# 的核心词（「成本价 8.2」「我的成本 12.5」）。但它在研报/盘面语境里同样是
+# 高频词（成本压力、成本下降、成本端、降成本），`[实测]` 2026-11-18 就因为
+# 「Rubin 爬坡成本压力」被整段拒、白重写 254s。
+#
+# 判据刻意**只认后接市场词的固定搭配** —— 后面跟数字或「价」的一律不中性化，
+# 于是「成本 12.5 元」「成本价 8.2」仍被拦。
+_COST_MKT_RE = re.compile(
+    r"成本(?=压力|下降|上升|抬升|回落|端|优势|控制|转嫁|改善|恶化|"
+    r"竞争|曲线|结构|占比|推动|驱动|传导|挤压|支撑|上行|成效|节约)")
+
+
+def _cost_neutral(s: str) -> str:
+    """把**市场口径**的「成本」换成「费用」，专供禁词匹配。
+
+    只改判定用的副本，**不改输出** —— 读者看到的仍是原句
+    （与 `_mkt_neutral` / `_yield_neutral` 同一手法）。
+    """
+    if not s:
+        return s
+    return _COST_MKT_RE.sub("费用", s)
 
 
 def _mkt_neutral(s: str) -> str:
