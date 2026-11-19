@@ -73,6 +73,35 @@ PUSHES = os.path.join(MW_DIR, "state", "history", "pushes.jsonl")
 os.makedirs(STATE_DIR, exist_ok=True)
 os.makedirs(DRAFT_DIR, exist_ok=True)
 
+# —— 持久记忆自举（2026-11-19）——
+#
+# ⚠️ `memory.md` 是**运行时状态 + 这台机器的历史**，已移出版本库（见
+# .gitignore）。移出后立刻暴露一个缺陷：**没有任何代码创建它**。
+#
+# 唯一会创建它的是 `append_memory` 里的
+#     os.open(MEMORY, O_WRONLY|O_CREAT|O_APPEND, 0o600)
+# 而 prompt 第 1 步就要求 agent「用 Read 读 {PLAN} 与 {MEMORY}」——
+# 新克隆的环境里那个文件不存在 → Read 直接失败 →「昨日判断验证」段
+# 无从写起。这不是偶发少一段，是**每一天的 ③ 段都缺**。
+#
+# 所以放在模块级：任何入口（launchd / `uv run python -m mw_agent` /
+# 自检探针 / 测试）import 到本模块就完成自举，不依赖 prompt 顺序。
+#
+# 三条不变量：
+#   · **只创建、不覆盖** —— 已存在就原样返回，历史记录一个字节不动
+#   · 权限 0600（与 append_memory 的 0o600 同口径）
+#   · 内容与 `memory.example.md` 一致（一份模板两处用，不手工维护两遍）
+_MEMORY_HEADER = """# 调研 Agent 持久记忆
+
+> 由 Agent 通过 append_memory 工具维护。格式：每条一行 `- YYYY-MM-DD: 内容`。
+> 最新的在最下面。历史结论供后续调研对照（阈值为何是现在的值、市场状态如何演变）。
+
+"""
+if not os.path.exists(MEMORY):
+    _fd_boot = os.open(MEMORY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(_fd_boot, "w", encoding="utf-8") as _f_boot:
+        _f_boot.write(_MEMORY_HEADER)
+
 # —— 环境隔离：SDK 子进程的 PATH 需含三个搜索 CLI 与 claude 本体 ——
 #
 # ⚠️⚠️ 这里**绝不能写死 nvm 版本号**。2026-10-23 排查坐实：
