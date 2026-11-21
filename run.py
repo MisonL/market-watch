@@ -6,7 +6,7 @@
 建 644 文件且每次重启重建，仅 chmod 一次不顶用；无轮转 = agent.out 无界增长，
 自检 [状态文件权限]/[定时任务] 两项都会报）。
 """
-import os, signal, subprocess, sys, time
+import os, shutil, signal, subprocess, sys, time
 
 _agent = os.path.dirname(os.path.abspath(__file__))
 # ⚠️ 2026-10-31 主系统分层：11 个主模块搬进 `~/.market-watch/src`，
@@ -31,14 +31,25 @@ def _killpg(p, grace: float = 10.0) -> None:
     except (ProcessLookupError, PermissionError, OSError):
         return
     _t0 = time.time()
+    # ⚠️⚠️2026-11-21（P2）：**leader退出不等于整组退出**。
+    #原写法 leader一退就 return，于是组里那些"忽略SIGTERM"的孙进程
+    #（claude CLI/子 agent）**永远收不到 SIGKILL**，变成孤儿继续写
+    #plan.md/sectors.json并推群 ——与下面 _fwd注释里描述的事故同型，
+    #只是触发路径不同。`[实测]` leader在 grace内退出后，
+    # descendant仍存活（ALIVE_AFTER_HELPER）。
+    #改法：leader退出只**提前结束等待**，SIGKILL仍要发给整个组。
+    _leader_gone = False
     while time.time() - _t0 < grace:
         if p.poll() is not None:
-            return
+            _leader_gone = True
+            break
         time.sleep(0.2)
+    #无论 leader是否已退，都对**整组**补一刀；组不存在时忽略 ESRCH。
     try:
         os.killpg(os.getpgid(p.pid), signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+    _ = _leader_gone #仅用于说明 leader早退是正常路径，不参与判断
 
 
 # ⚠️ MW_DIR **原样透传，绝不补默认值**（2026-10-17 修）。
@@ -88,7 +99,25 @@ try:
     # 新起的轮次**并发**改同一批文件（且当日标记被新版覆盖，回滚失效）。
     # 开新会话组后用 killpg 整组带走。SIGTERM 先发（给 mw_agent 的处理器
     # 机会回滚 last_run 并落盘），等待 grace 期后 SIGKILL 兜底。
-    _p = subprocess.Popen(["/usr/local/bin/uv", "run", "--project", _agent,
+    # ⚠️⚠️2026-11-21（P2）：uv**不能硬编码路径**。
+    #`[实测]`原写法写死 /usr/local/bin/uv ——容器镜像里没有这个路径
+    #（Dockerfile不装 uv、也不 COPY agent/），于是调度器每小时只打一行
+    #「agent/run.py不存在，跳过」/或 FileNotFoundError rc=1，调研永不发生。
+    #现在按 MW_UV环境变量 -> PATH查找 ->常见安装位置依次解析；
+    #全找不到时给出**可操作**的错误（而不是一个裸 FileNotFoundError）。
+    _uv = os.environ.get("MW_UV") or shutil.which("uv")
+    if not _uv:
+        for _cand in ("/usr/local/bin/uv", "/opt/homebrew/bin/uv",
+            os.path.expanduser("~/.local/bin/uv"),
+            os.path.expanduser("~/.cargo/bin/uv")):
+            if os.path.exists(_cand):
+                _uv = _cand
+                break
+    if not _uv:
+        print("找不到 uv可执行文件 ——请安装 uv，或用 MW_UV指定路径",
+            file=sys.stderr)
+        raise SystemExit(2)
+    _p = subprocess.Popen([_uv, "run", "--project", _agent,
                            "python", "-m", "mw_agent"], env=_env_run,
                           stdout=sys.stdout, stderr=sys.stderr,
                           start_new_session=True)

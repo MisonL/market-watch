@@ -788,8 +788,13 @@ def _rollback_ran(marker):
          #   · 1200 给足余量，同时仍能挡住"整段贴进去"的失控输入
          #   · 真正的兜底在函数体里（超长就截断并留痕），不在 schema 层 ——
          #     schema 应该挡"畸形"，不该挡"内容偏长"，后者截断即可
-         "text": {"type": "string", "minLength": 1, "maxLength": 1200,
-                  "description": "记忆正文，单行，1200 字以内（含明日观察点）"}},
+#2026-11-21（P1修正）：maxLength从1200抬到4000。
+#原配置让「超长走截断」成为空话：schema在校验层（handler之前）就拒掉 >1200，
+#而截断阈值是1150 ——实际只有1151~1200这50字窗口会走截断；
+#1201字以上**整条被拒**，模型要么重写（通常变短、丢掉「明日观察点」），
+#要么这一轮记忆直接缺失。schema该挡畸形，不该挡偏长。
+         "text": {"type": "string", "minLength": 1, "maxLength": 4000,
+                  "description": "记忆正文，单行（超长自动截断并留痕）"}},
      "required": ["text"],
      "additionalProperties": False},
     annotations=_ANN_WRITE,
