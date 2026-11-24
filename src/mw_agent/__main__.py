@@ -18,6 +18,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from claude_agent_sdk import (
@@ -101,6 +102,30 @@ if not os.path.exists(MEMORY):
     _fd_boot = os.open(MEMORY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(_fd_boot, "w", encoding="utf-8") as _f_boot:
         _f_boot.write(_MEMORY_HEADER)
+
+# —— SDK 的 initialize 超时：**必须显式给足**，不能吃默认的 60s ——
+#
+# `[实测]` 2026-11-23 17:53 生产失败：
+#     Exception: Control request timeout: initialize
+# 这是 SDK 在等 CLI 回应 initialize 控制请求时超时。超时值来自
+# `claude_agent_sdk/client.py`：
+#     initialize_timeout_ms = int(os.environ.get("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "60000"))
+#     initialize_timeout    = max(initialize_timeout_ms / 1000.0, 60.0)
+# 即**默认 60 秒、且不允许配得更短**。本仓库从未设置这个变量，于是一直是 60s。
+#
+# 而 60s 在本机是**不够的**：同一台机器实测正常 initialize 只需 1.5~4.6s，
+# 但这里是收盘后 17:50 的复盘轮，机上有十几个 claude 会话在跑
+# （`[实测]` 当时 27 个进程、单个 200~600MB、swap 4.9G/6G），
+# node CLI 冷启动被拖到分钟级完全可能。60s 一超，整轮直接报废。
+#
+# 给到 180s：是正常值的 40 倍余量，仍远小于 run.py 的 1800s 总超时，
+# 不会把"真卡死"拖成全窗口报废（另配硬上界，见 `_arm_hard_cap`）。
+#
+# ⚠️ 用 `setdefault` 而不是直接赋值：允许运维用环境变量临时调大/调小，
+# 但**默认值由代码给足** —— 生产是 launchd 起的，环境里本来就没有这个键，
+# 靠"记得去 plist 加一行"是不可靠的（本仓库反复栽在这上面）。
+os.environ.setdefault("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "180000")
+
 
 # —— 环境隔离：SDK 子进程的 PATH 需含三个搜索 CLI 与 claude 本体 ——
 #
@@ -2278,6 +2303,82 @@ async def _run_task(dry: bool = False):
     return 0, "dry", False
 
 
+# ⚠️⚠️ 硬上界（2026-11-24，P1）：SDK 卡住时**必须有人把它踢死**。
+#
+# `[实测]` 2026-11-23 的生产时间线：
+#     17:50  launchd 触发本轮
+#     17:53  initialize 超时，`_mark_run` 记下 rc=1 / "Control request timeout"
+#     18:20  run.py 的 1800s 超时**才**把它杀掉
+# 也就是说：异常已经抛出来了、状态也已经落盘了，进程却**又活了 26 分钟**。
+# 这 26 分钟是纯浪费 —— 收盘后窗口只有 16:05~17:55，一轮报废就少一次机会。
+#
+# 为什么异常没能让它退出：`run()` 里 `raise` 之后确实没有代码了，但
+# `asyncio.run()` 的收尾要等事件循环把 SDK 的 transport/子进程/后台任务
+# 全部取消干净。SDK 那边（`_internal/query.py`、`subprocess_cli.py`）在
+# 初始化失败时**没有**保证杀掉它起的 `claude` 子进程，于是收尾可能挂住。
+# 这是第三方库的内部行为，我们改不了，也不该去改（升级即失效）。
+#
+# 所以由**我们自己**提供一个有界兜底：开一条 daemon 线程，到点直接
+# `os._exit(1)`。daemon 线程在进程还活着时一直在跑，正好覆盖"主线程挂在
+# 收尾里"这种形态 —— 普通的 `asyncio.wait_for` 在收尾阶段是拦不住的。
+#
+# 取值 1500s（25 分钟）：
+#   · 必须**小于** run.py 的 1800s —— 否则又回到"由 run.py 来杀"，
+#     而 run.py 只会记一行「agent 超时」，不知道卡在哪个阶段。
+#   · 正常一轮实测 5~10 分钟，25 分钟给足 2.5 倍余量；超了基本可以断定
+#     是卡住而不是慢。
+#
+# ⚠️ 代价说清楚：`os._exit` 不做任何清理，若卡住时正在写 plan.md，
+# 可能留下半截文件。这是**刻意的取舍** —— 与"整轮报废 + 窗口被吃掉"相比，
+# 半截文件是更小的损失（且下次运行会整段覆盖）。真要避免，得让写盘工具
+# 全部走原子替换，那是另一个议题。
+AGENT_HARD_CAP = 1500
+
+
+def _arm_hard_cap(limit: float = AGENT_HARD_CAP,
+                  _mark=None, dry: bool | None = None) -> None:
+    """装一条硬上界看门狗。到点先落盘状态、再 `os._exit(1)`。
+
+    `_mark` 允许调用方注入（测试用）；默认用模块里的 `_mark_run`。
+    抽成独立函数是为了能被**单测直接调用**，不必真等 25 分钟。
+
+    ⚠️ `dry` 必须传（2026-11-24 补）：`_mark_run` 的契约是"记一次**真跑**
+    的结果，仅 `gate == run` 时调用"。`--dry` 是人工演练，它**不写**
+    `last_run_result.json` —— 若这里不区分，一次手动 dry 卡住就会把
+    rc=1 写进那个文件，而自检据此判定「今天收盘后那轮调研失败了」。
+    那是在编造一次**从未发生过的**生产失败（本仓库最忌讳的形态）。
+    默认 `None` 时按 `sys.argv` 现判，与 `__main__` 的调用口径一致。
+    """
+    if dry is None:
+        dry = "--dry" in sys.argv
+    if dry and _mark is None:
+        def _mark(*_a, **_k):      # dry 下只留 stderr 痕迹，不碰状态文件
+            return
+    _t0 = time.monotonic()
+
+    def _wd():
+        while True:
+            time.sleep(1.0)
+            _el = time.monotonic() - _t0
+            if _el <= limit:
+                continue
+            _msg = (f"硬上界 {limit:.0f}s 触发 —— 本轮已运行 {_el:.0f}s 仍未结束"
+                    f"（SDK 卡在 connect/initialize/收尾 之一）。"
+                    f"强制退出，让下一小时的重试轮有机会跑")
+            try:
+                print(f"⚠️ {_msg}", file=sys.stderr, flush=True)
+                (_mark or _mark_run)(
+                    1, "hard_cap",
+                    f"硬上界 {limit:.0f}s 触发，已运行 {_el:.0f}s")
+            finally:
+                # ⚠️ 必须在 finally 里退：上面任何一步抛异常都不能让
+                # 看门狗自己先死掉，否则又回到"没人管"的状态。
+                os._exit(1)
+
+    _th = threading.Thread(target=_wd, daemon=True, name="mw-agent-hard-cap")
+    _th.start()
+
+
 async def run(dry: bool = False) -> int:
     """对外入口（launchd / 探针）。包住 `_run_task` 并落盘运行结果。
 
@@ -2304,4 +2405,7 @@ async def run(dry: bool = False) -> int:
 
 
 if __name__ == "__main__":
+    # ⚠️ 先装看门狗再进 asyncio —— 卡在 connect/initialize 时主线程根本
+    # 走不到任何自己的代码，只有线程能在旁边数时间。
+    _arm_hard_cap()
     sys.exit(asyncio.run(run(dry="--dry" in sys.argv)))
