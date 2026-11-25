@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import os
@@ -519,6 +520,89 @@ def _plan_sync_threshold(key: str, value: float) -> str | None:
     return None
 
 
+# 阈值在**库里另有 4 份副本**，本工具必须一并同步：
+#   · marketlib.TH 表（`"hstech_down": 3367.15,`）
+#   · marketlib._HSTECH_UP_LAST_RESORT（仅 hstech_up）
+#   · 调用点字面默认值 `threshold("k", N)` / `T("k", N)`（analyze / collect）
+# ⚠️⚠️ 为什么必须做（2026-11-25，第三次复发）：
+# 这三个副本原先**只能靠人手工同步**，marketlib 的注释自己都写着
+# 「靠人记住是不行的」，然后 11-20、11-23、11-25 连着漏了三次 ——
+# 每次都是 `[阈值兜底一致性]` 报 ❌ 才发现，而那时配置已经生效、
+# 兜底还停在旧数：**配置缺键那一刻**触发线会静默退回一个几十点外的旧值。
+# 今天的实例：16:53 把 hstech_down 调成 3367.15，4 处兜底仍写着 3395.38。
+# 与其继续靠自觉，不如让"改阈值"这个动作本身把它们一起改掉。
+_CODE_SYNC_PATS = (
+    # TH 表：行首缩进 + "key": <num>,   （只认行尾是逗号或行尾，避免误伤注释）
+    (re.compile(r'^(\s*"{}":\s*)(-?\d+(?:\.\d+)?)(\s*,?\s*)$', re.M), 2),
+    # 调用点：threshold("key", <num>) / T('key', <num>)
+    (re.compile(r'((?:threshold|T)\(\s*["\']{}["\']\s*,\s*)'
+                r'(-?\d+(?:\.\d+)?)(\s*\))'), 2),
+)
+
+
+def _code_sync_threshold(key: str, value: float) -> str | None:
+    """把阈值的新值同步到库里那 4 份兜底副本（marketlib / analyze / collect）。
+
+    返回 None = 无需改或全部改成功；返回字符串 = 有文件没同步成功，
+    字符串是给 `update_threshold` 拼进返回值的说明（不抛异常 —— 配置已经
+    写进 sectors.json 生效了，同步失败只该提示，不该让工具调用失败）。
+
+    ⚠️ 逐文件**先 ast.parse 再落盘**：这是改源码，语法坏了会让整套系统
+    起不来（比"兜底数字旧一点"严重得多）。解析不过就**不写**，返回说明。
+    ⚠️ 只改**能找到**的副本：沙箱里可能没有 src/ 树（agent 测试走 MW_DIR
+    沙箱），此时静默跳过 —— 不是错误。
+    """
+    _num = f"{value:g}"
+    _notes = []
+    _done = []
+    for _rel in ("marketlib.py", "analyze.py", "collect.py"):
+        _fp = os.path.join(_MW_SRC, _rel)
+        if not os.path.isfile(_fp):
+            continue          # 沙箱无源码树：不是错误
+        try:
+            _old = open(_fp, encoding="utf-8").read()
+        except OSError as e:
+            _notes.append(f"{_rel} 读取失败（{e}）")
+            continue
+        _new = _old
+        _n = 0
+        for _pat, _grp in _CODE_SYNC_PATS:
+            _rx = re.compile(_pat.pattern.replace("{}", re.escape(key)),
+                             _pat.flags)
+            _new, _k = _rx.subn(
+                lambda m: m.group(1) + _num + (m.group(3) or ""), _new)
+            _n += _k
+        # hstech_up 的末路常量
+        if key == "hstech_up":
+            _new, _k = re.subn(
+                r"^(\s*_HSTECH_UP_LAST_RESORT\s*=\s*)(-?\d+(?:\.\d+)?)",
+                lambda m: m.group(1) + _num, _new, flags=re.M)
+            _n += _k
+        if not _n or _new == _old:
+            continue
+        try:
+            ast.parse(_new)
+        except SyntaxError as e:
+            _notes.append(f"{_rel} 改写后语法错误（{e}）—— 未落盘")
+            continue
+        _tmp = _fp + ".tmp-thsync"
+        try:
+            _fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(_fd, "w", encoding="utf-8") as f:
+                f.write(_new)
+            os.replace(_tmp, _fp)
+            _done.append(f"{_rel}×{_n}")
+        except OSError as e:
+            try:
+                os.unlink(_tmp)
+            except OSError:
+                pass
+            _notes.append(f"{_rel} 写入失败（{e}）")
+    if _notes:
+        return "；".join(_notes) + "（代码兜底值可能仍是旧数，需人工核对）"
+    return None
+
+
 @tool(
     "update_plan_section",
     "原子替换 plan.md 的「当前市场位置」段（其余段落不动；旧段自动备份）。",
@@ -763,9 +847,15 @@ async def update_threshold(args):
     # 同步失败**不回滚配置**（配置是判定真值，必须先生效），只在返回值里
     # 明说"需人工同步"—— 让 AI 当场知道，而不是等几小时后自检报红。
     _sync_note = _plan_sync_threshold(key, value)
+    # ⚠️ 代码里的兜底副本**必须一起改**：只改配置会让「配置缺键」那一刻
+    # 退回几十点外的旧触发线，且 `[阈值兜底一致性]` 要到下次自检才报。
+    # 见 `_code_sync_threshold` 的注释（11-20/11-23/11-25 连漏三次）。
+    _code_note = _code_sync_threshold(key, value)
     _msg = f"(已更新 {key}: {old_v} -> {value})"
     if _sync_note:
         _msg += f"；⚠️ plan.md 关键位未同步：{_sync_note}"
+    if _code_note:
+        _msg += f"；⚠️ 代码兜底未同步：{_code_note}"
     return {"content": [{"type": "text", "text": _msg}]}
 
 
