@@ -30,3 +30,6 @@ memory.md
 # 历史补丁副本（2026-11-19）：__main__.py.bak-<主题>-<时间戳>，是修 bug 时
 # 留的手工备份。代码已在 git 里，这些副本只增不减、且会被打包进 wheel。
 *.bak-*
+
+# Added by ggshield
+.cache_ggshield
