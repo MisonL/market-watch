@@ -37,7 +37,7 @@ _ok = 0
 def check(cond, msg):
     global _ok
     if not cond:
-        raise SystemExit("  ❌ " + msg)
+        raise SystemExit("FAIL: " + msg)
     _ok += 1
 
 
@@ -97,7 +97,7 @@ def main():
         try:
             r = webui.feed_health()
         except Exception as e:
-            raise SystemExit(f"  ❌ 坏数据 {case!r} 让 feed_health 抛了 {e!r}")
+            raise SystemExit(f"FAIL: 坏数据 {case!r} 让 feed_health 抛了 {e!r}")
         check(isinstance(r, dict) and "degraded" in r,
               f"坏数据 {case!r} 也要返回完整形状")
         check(all(isinstance(x, str) for x in r["degraded"]),
@@ -108,7 +108,7 @@ def main():
     try:
         r = webui.feed_health()
     except Exception as e:
-        raise SystemExit(f"  ❌ 半截 JSON 让 feed_health 抛了 {e!r}")
+        raise SystemExit(f"FAIL: 半截 JSON 让 feed_health 抛了 {e!r}")
     check(r["status"] is None, "半截 JSON 应按缺省处理")
 
     # ⑦ 采集侧的写盘助手：正常写、写失败不抛
@@ -157,7 +157,7 @@ def main():
         try:
             r = webui.feed_health()
         except Exception as e:
-            raise SystemExit(f"  ❌ ts={bad_ts!r} 让 feed_health 抛了 {e!r}")
+            raise SystemExit(f"FAIL: ts={bad_ts!r} 让 feed_health 抛了 {e!r}")
         check(r["age_s"] is None, f"ts={bad_ts!r} 时 age_s 应为空")
         check(r["status"] == "ok", f"ts={bad_ts!r} 时其他字段仍要返回")
 
@@ -247,7 +247,7 @@ def main():
     check("watch_items" in _sig.parameters,
           f"evaluate 必须接收 watch_items，实际签名 {_sig}")
 
-    print(f"  ✅ {_ok} 项全部通过")
+    print(f"PASS: {_ok} checks")
 
 
 if __name__ == "__main__":

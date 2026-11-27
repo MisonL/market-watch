@@ -34,7 +34,7 @@ for _node in _tree.body:
         _fn = _node
         break
 if _fn is None:
-    raise SystemExit("  ❌ 源码里找不到 _run_with_retry")
+    raise SystemExit("FAIL: 源码里找不到 _run_with_retry")
 _ns = {}
 exec(compile(ast.Module(body=[_fn], type_ignores=[]), _MAIN, "exec"), _ns)
 _run_with_retry = _ns["_run_with_retry"]
@@ -45,7 +45,7 @@ _ok = 0
 def check(cond, msg):
     global _ok
     if not cond:
-        raise SystemExit("  ❌ " + msg)
+        raise SystemExit("FAIL: " + msg)
     _ok += 1
 
 
@@ -55,13 +55,13 @@ def check(cond, msg):
 _fn_ir = next((n for n in _tree.body
                if isinstance(n, ast.FunctionDef) and n.name == "_is_retryable"), None)
 if _fn_ir is None:
-    raise SystemExit("  ❌ 源码里找不到 _is_retryable")
+    raise SystemExit("FAIL: 源码里找不到 _is_retryable")
 _markers = next((n for n in _tree.body
                  if isinstance(n, ast.Assign)
                  and any(getattr(t, "id", "") == "_RETRYABLE_MARKERS"
                          for t in n.targets)), None)
 if _markers is None:
-    raise SystemExit("  ❌ 源码里找不到 _RETRYABLE_MARKERS")
+    raise SystemExit("FAIL: 源码里找不到 _RETRYABLE_MARKERS")
 _ns2 = {}
 exec(compile(ast.Module(body=[_markers, _fn_ir], type_ignores=[]), _MAIN, "exec"), _ns2)
 retryable = _ns2["_is_retryable"]
@@ -93,7 +93,7 @@ def main():
 
     try:
         run(_run_with_retry(once_always, 2, retryable))
-        raise SystemExit("  ❌ 一直失败时必须抛异常")
+        raise SystemExit("FAIL: 一直失败时必须抛异常")
     except Exception as e:
         check("Control request timeout" in str(e), "应抛出原始异常")
     check(len(calls2) == 2, f"最多重试到上限（2 次），实际 {len(calls2)}")
@@ -107,7 +107,7 @@ def main():
 
     try:
         run(_run_with_retry(once_auth, 2, retryable))
-        raise SystemExit("  ❌ 鉴权失败不该跑通")
+        raise SystemExit("FAIL: 鉴权失败不该跑通")
     except ValueError:
         pass
     check(len(calls3) == 1, f"不可重试的错误只该试 1 次，实际 {len(calls3)}")
@@ -150,7 +150,7 @@ def main():
     for bad in (0, -1, True, "2"):
         try:
             run(_run_with_retry(once_biz, bad, retryable))
-            raise SystemExit(f"  ❌ attempts={bad!r} 应报错")
+            raise SystemExit(f"FAIL: attempts={bad!r} 应报错")
         except ValueError:
             pass
 
@@ -167,7 +167,7 @@ def main():
     check("_RETRYABLE_MARKERS" in _ns2,
           "测试必须用生产那份 marker 表（自带副本会漂移）")
 
-    print(f"  ✅ {_ok} 项全部通过")
+    print(f"PASS: {_ok} checks")
 
 
 if __name__ == "__main__":

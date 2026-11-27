@@ -40,7 +40,7 @@ _ok = 0
 def check(cond, msg):
     global _ok
     if not cond:
-        raise SystemExit("  ❌ " + msg)
+        raise SystemExit("FAIL: " + msg)
     _ok += 1
 
 
@@ -138,7 +138,7 @@ def main():
         try:
             A._guard_rank_consistency(v)
         except Exception as e:
-            raise SystemExit(f"  ❌ 守卫对 {v!r} 抛了异常：{e!r}")
+            raise SystemExit(f"FAIL: 守卫对 {v!r} 抛了异常：{e!r}")
 
     # ---- 以下是四轮 Codex 评审指出的「误伤」形态，全部必须原样放行 ------
     # 每一条都是"看着像榜单条目、其实不是"，都曾让守卫删掉正确内容。
@@ -327,7 +327,7 @@ AI 应用 -1.10%
     check(A._rank_conflict(bold_first) is not None,
           "段首的加粗条目必须被解析（否则漏掉同名冲突）")
 
-    print(f"  ✅ {_ok} 项全部通过")
+    print(f"PASS: {_ok} checks")
 
 
 if __name__ == "__main__":

@@ -35,7 +35,7 @@ _tree = ast.parse(_src)
 _fn = next((n for n in _tree.body
             if isinstance(n, ast.FunctionDef) and n.name == "_dropped_note"), None)
 if _fn is None:
-    raise SystemExit("  ❌ 源码里找不到 _dropped_note")
+    raise SystemExit("FAIL: 源码里找不到 _dropped_note")
 _ns = {}
 exec(compile(ast.Module(body=[_fn], type_ignores=[]), _MAIN, "exec"), _ns)
 note = _ns["_dropped_note"]
@@ -46,7 +46,7 @@ _ok = 0
 def check(cond, msg):
     global _ok
     if not cond:
-        raise SystemExit("  ❌ " + msg)
+        raise SystemExit("FAIL: " + msg)
     _ok += 1
 
 
@@ -89,7 +89,7 @@ def main():
     try:
         note([None, 123, "正常:内容"])
     except Exception as e:
-        raise SystemExit(f"  ❌ 脏条目让 _dropped_note 抛了 {e!r}")
+        raise SystemExit(f"FAIL: 脏条目让 _dropped_note 抛了 {e!r}")
 
     # 生产接线：_prepare 必须把注记拼进正文
     check("_dropped_note(_LAST_SAFE_DROPPED)" in _src,
@@ -100,7 +100,7 @@ def main():
           "注记必须真的拼进返回正文（`if _note:` + 赋值缺一不可；"
           "只打印到 stderr 读者看不到）")
 
-    print(f"  ✅ {_ok} 项全部通过")
+    print(f"PASS: {_ok} checks")
 
 
 if __name__ == "__main__":

@@ -6069,9 +6069,15 @@ def _sid(code):
 # 改错一个字段不该让整个盯盘系统瘫掉，应该跳过那一项、记一条日志、继续跑。
 # 统一的取值口径：缺 code/key 的项直接跳过（没它无法定位标的），
 # 缺 name 的项保留但名字退化成代码本身（仍能监控，只是显示得难看）。
-def _cfg_items(*sections):
-    """按顺序取配置里的若干段落，逐项过滤掉结构不完整的元素。"""
-    c = config()
+def _cfg_items(*sections, cfg=None):
+    """按顺序取配置里的若干段落，逐项过滤掉结构不完整的元素。
+
+    ⚠️ `cfg` 用于传入**已经取好的那一份**配置（Codex 2026-11-27 P2）。
+    `config()` 是按 mtime 重载的，两次调用之间文件一变就会拿到不同版本：
+    调用方若先读名单、再读阈值，两样可能来自不同版本的 sectors.json。
+    需要"同一轮用同一份配置"时，先 `config()` 一次再把结果传进来。
+    """
+    c = config() if cfg is None else cfg
     out = []
     for _seg in sections:
         _lst = c.get(_seg)
@@ -6116,7 +6122,7 @@ def hk_secids():
     return [_c for _seg, x in _cfg_items("hk_stocks")
             if (_c := _cfg_id(x, "code", "key"))]
 
-def _thresholds_cfg() -> dict:
+def _thresholds_cfg(cfg=None) -> dict:
     """sectors.json 的 thresholds 段，**形状容错**。
 
     ⚠️ 2026-10-08 数据契约审查实测：`"thresholds": []`（一个笔误）时
@@ -6127,7 +6133,7 @@ def _thresholds_cfg() -> dict:
     （`_cfg_items` 注释："改错一个字段不该让整个盯盘系统瘫掉"）直接冲突。
     非法形状记一条 CFG 日志（每次进程首次读到才记，避免刷屏），退回空表。
     """
-    _c = config().get("thresholds")
+    _c = (config() if cfg is None else cfg).get("thresholds")
     if isinstance(_c, dict):
         return _c
     if _c is not None:
@@ -6137,7 +6143,7 @@ def _thresholds_cfg() -> dict:
     return {}
 
 
-def threshold(key: str, default: float | None = None) -> float:
+def threshold(key: str, default: float | None = None, cfg=None) -> float:
     """读阈值（优先 sectors.json，其次 marketlib.TH）。
 
     ⚠️ 返回类型标注成 float 而非 `float | None`，依据是**调用约定**：
@@ -6164,7 +6170,7 @@ def threshold(key: str, default: float | None = None) -> float:
     "可能对 None 做运算"（实测 3 条 reportOperatorIssue / reportOptionalOperand），
     把真信号淹在假警报里。真出现 None 的情况由 selfcheck 拦截。
     """
-    v = _thresholds_cfg().get(key)
+    v = _thresholds_cfg(cfg).get(key)
     if isnum(v): return v
     if v is not None:
         # 形状容错（2026-10-08 数据契约审查）：原先 `if v is not None: return v`

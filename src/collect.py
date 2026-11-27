@@ -91,7 +91,8 @@ try:
                            trend as _trend, news as _news, log as _log,
                            in_guard,
                            hstech_up_threshold, watch_secids,
-                           index_secids, hk_secids, threshold, _cfg_items)
+                           index_secids, hk_secids, threshold, _cfg_items,
+                           config)
     import marketlib as M   # 原子读写助手 _atomic_write_json / _load_json
     import runlog as _rl    # 执行流水埋点（history/runs.jsonl）
 except Exception as _imp_e:
@@ -672,8 +673,13 @@ def _main():
     #   · `evaluate()` 里 `_cfg_items("watch")`（读第 3 次）
     # 取数期间热更新 `sectors.json`，三份就会不一致：分母按旧名单 12/12
     # 「完整」，判断按新名单 → 新板块全部因缺行情被跳过，面板却显示正常。
-    _watch_items = _cfg_items("watch")
-    _fund_pct = threshold("watch_fund_pct", 8.0)   # 与名单同一时刻读
+    # ⚠️ 名单与阈值必须从**同一个配置对象**派生（Codex 2026-11-27 P2）。
+    # `config()` 按 mtime 重载，`_cfg_items(...)` 与 `threshold(...)` 各调
+    # 一次就有两次读盘：两次之间若「移出 BK1036 + 阈值 8%→4%」，本轮仍会把
+    # BK1036 的 +6% 写成异动（即使取数结束前配置又恢复原样）。
+    _cfg_snap = config()
+    _watch_items = _cfg_items("watch", cfg=_cfg_snap)
+    _fund_pct = threshold("watch_fund_pct", 8.0, cfg=_cfg_snap)
     _idx_ids = index_secids() + hk_secids()
     _sec_ids = watch_secids(_watch_items)
     _req = _idx_ids + _sec_ids
