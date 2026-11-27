@@ -54,13 +54,16 @@ def main():
             # f184 = 主力净占比，板块资金判定的唯一依据；缺了它
             # evaluate() 会直接 continue，一个事件都产不出来。
             #
-            # 关键取值：+6.0%。它**低于旧阈值 8%、高于新阈值 4%** ——
-            # 用旧阈值不触发，用新阈值才触发。夹具若取 9.0（同时高于两版），
-            # 阈值取自哪一版都触发，这条断言就什么也区分不了
-            # （Codex 2026-11-27 实测：移除 cfg= 传参仍 PASS）。
+            # 两个板块给**不同**的占比，用来做正反例断言：
+            #   BK0001 = 6.0%  -> 低于旧阈值 7.0，不触发
+            #   BK0002 = 7.5%  -> 高于旧阈值 7.0、低于代码兜底 8.0，触发
+            # 为什么旧阈值取 7.0 而不是 8.0：8.0 恰好等于 `threshold()` 的
+            # **代码兜底**，那样"读到了配置"和"退回兜底"结果一样，区分不了。
+            # 取 7.0 + 7.5% 后：真用配置才会触发，退回兜底(8.0)则一条都不触发。
             "collect._quotes = lambda req: {s: {'f2': 100.0, 'f3': 1.0,\n"
-            "                                 'f14': s, 'f184': 6.0,\n"
-            "                                 'f62': 1.2e9} for s in req}\n"
+            "                                 'f14': s, 'f62': 1.2e9,\n"
+            "                                 'f184': (6.0 if s.endswith('BK0001') else 7.5)}\n"
+            "                                for s in req}\n"
             "collect._trend = lambda s: None\n"
             "collect._news = lambda *a, **k: []\n"
             "collect._log = lambda *a, **k: None\n"
@@ -74,7 +77,7 @@ def main():
             "def _mk(v):\n"
             "    return {'watch': ([{'code': '90.BK0001'}, {'code': '90.BK0002'}]\n"
             "                      if v == 1 else [{'code': '90.BK0099'}]),\n"
-            "            'thresholds': {'watch_fund_pct': 8.0 if v == 1 else 4.0}}\n"
+            "            'thresholds': {'watch_fund_pct': 7.0 if v == 1 else 4.0}}\n"
             "def _config(reload=False):\n"
             "    _n['cfg'] += 1\n"
             "    return _mk(1 if _n['cfg'] == 1 else 2)\n"
@@ -128,9 +131,13 @@ def main():
     # 这条断言直接区分"阈值取自哪一版"，而不只是看读了几次配置。
     _ev = got.get("events") or []
     _evk = " ".join(str(e.get("k", "")) for e in _ev if isinstance(e, dict))
-    check("fund_" not in _evk,
-          f"6% 达不到旧阈值 8%，不该有资金异动；"
-          f"出现说明阈值被重读成新值(4%)：{_ev!r}")
+    # 正反例：BK0002(7.5%) 越过旧阈值 7.0 必须落盘；BK0001(6.0%) 不许落盘。
+    # 同时排除两种"看起来对"的错误：退回代码兜底 8.0（两条都不触发）、
+    # 或用上新阈值 4.0（两条都触发）。
+    check("BK0002" in _evk,
+          f"7.5% 应越过旧阈值 7.0 并落盘；没有说明阈值退回了兜底 8.0：{_ev!r}")
+    check("BK0001" not in _evk,
+          f"6.0% 不该越过旧阈值 7.0；出现说明用了新阈值 4.0：{_ev!r}")
     check("BK0099" not in _evk,
           f"事件里不许出现热更新后的新板块，实际 {_ev!r}")
 

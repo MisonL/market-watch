@@ -1423,6 +1423,20 @@ MUTANTS = [
      'threshold("watch_fund_pct", 9.0)',
      "阈值 watch_fund_pct 三处默认值不统一（8.0 vs 9.0）"),
 
+    # --- [阈值默认值一致性] 带 cfg= 的调用点漂移（同上，应抓）---
+    # 真缺陷形态（Codex 2026-11-27 指出）：collect 里"名单与阈值共用同一份
+    # 配置"的写法是 `threshold("watch_fund_pct", 8.0, cfg=_cfg_snap)`。
+    # 自检与 agent 同步器的正则原先都要求默认值后**紧跟右括号**，
+    # 于是这个调用点两边都漏查 —— 改阈值时它不被同步，兜底停在旧数，
+    # 而配置一缺键采集就退回旧兜底（6% 的异动被漏记）。
+    # 上面那一条只覆盖 `analyze.py` 里**不带** cfg= 的写法，
+    # 回退本次正则时它照样能抓到，所以覆盖不到这次的缺陷形态。
+    ("threshold-default-drift-cfg-kwarg",
+     "collect.py",
+     'threshold("watch_fund_pct", 8.0, cfg=_cfg_snap)',
+     'threshold("watch_fund_pct", 9.0, cfg=_cfg_snap)',
+     "阈值 watch_fund_pct 三处默认值不统一（带 cfg= 的调用点也必须被扫到）"),
+
     # --- [序列化回归] news.time 非字符串（[序列化回归] 应抓）---
     # 真缺陷形态：pending.json 的 news 条目 time 存成数字而非字符串 ——
     # datetime 那类 bug 曾让 pending.json 永远写不出（json.dumps 抛
