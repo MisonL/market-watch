@@ -1262,6 +1262,111 @@ def _advice_lines(txt, slot):
     return "\n".join(_out)
 
 
+# ---- 涨跌榜自相矛盾守卫（2026-11-27 实推缺陷）---------------------------
+# 背景：15:02 那条播报发出的是
+#     **今日涨幅 TOP3**
+#     公交 +5.56%
+#     **今日跌幅 TOP3**
+#     公交 +5.56%
+# —— 同一个**正数**同时出现在涨幅榜和跌幅榜里。而当天科创50 +15.07%、
+# 创业板指 +11.61%、半导体 +15.00%，是科技链普涨的大行情。
+#
+# 成因：那一刻 firecrawl 网关持续 5xx，所有 `clist(b:BK*)` 板块请求
+# **0 条**返回（日志：`完全取不到（0 条）`）。AI 拿到残缺数据后仍然
+# 按模板生成了榜单，把唯一取到的「公交 +5.56%」同时塞进两个榜。
+#
+# 危害等级高于"缺失"：缺失读者知道没数据；**矛盾数据读者会信**。
+# 真实行情是半导体 +15%，播报却说"今日涨幅第一是公交 +5.56%"。
+#
+# 判据（任一不满足即整份榜单不可信）：
+#   ① 涨幅榜每条的百分比必须 > 0
+#   ② 跌幅榜每条的百分比必须 < 0
+#   ③ 两榜不得有同名板块
+# 不满足时**两段一起**换成「（本轮板块源不可用，榜单已略去）」，
+# 而不是只删错的条目 —— 因为错的那条说明整份榜单的输入是坏的。
+_RANK_HDR_UP = "**今日涨幅 TOP3**"
+_RANK_HDR_DOWN = "**今日跌幅 TOP3**"
+_RANK_HDRS = (_RANK_HDR_UP, _RANK_HDR_DOWN)
+_RANK_UNAVAILABLE = "（本轮板块源不可用，榜单已略去）"
+# 条目行：`公交 +5.56%` / `半导体 +15.00%（+236.1 亿）` / `白酒 -4.6 亿`
+_RANK_ITEM_RE = re.compile(r"^\s*(?P<name>[^\s（(]+)\s+(?P<pct>[+-]?\d+(?:\.\d+)?)\s*%")
+
+
+def _rank_parse(txt):
+    """解析出 {段头: [(名字, 百分比)]}；段头下面的非条目行忽略。"""
+    out = {}
+    cur = None
+    for line in txt.split("\n"):
+        st = line.strip()
+        if st in _RANK_HDRS:
+            cur = st
+            out.setdefault(cur, [])
+            continue
+        if not st:
+            cur = None if cur else None
+            continue
+        if st.startswith("**"):
+            cur = None
+            continue
+        if cur is not None:
+            m = _RANK_ITEM_RE.match(st)
+            if m:
+                out[cur].append((m.group("name"), float(m.group("pct"))))
+    return out
+
+
+def _rank_conflict(txt):
+    """返回矛盾原因（字符串）；没有矛盾返回 None。"""
+    parsed = _rank_parse(txt)
+    if not parsed:
+        return None
+    up = parsed.get(_RANK_HDR_UP) or []
+    down = parsed.get(_RANK_HDR_DOWN) or []
+    if not up and not down:
+        return None
+    for name, pct in up:
+        if pct <= 0:
+            return f"涨幅榜里「{name}」是 {pct:+.2f}%（应为正）"
+    for name, pct in down:
+        if pct >= 0:
+            return f"跌幅榜里「{name}」是 {pct:+.2f}%（应为负）"
+    both = {n for n, _ in up} & {n for n, _ in down}
+    if both:
+        return "同一个板块同时出现在涨幅榜与跌幅榜：" + "、".join(sorted(both))
+    return None
+
+
+def _guard_rank_consistency(txt):
+    """涨跌榜自相矛盾时，把两段都换成「不可用」。"""
+    if not isinstance(txt, str) or not txt:
+        return txt
+    why = _rank_conflict(txt)
+    if not why:
+        return txt
+    _log(f"涨跌榜自相矛盾，已略去两段：{why}", "ERR")
+    out = []
+    for line in txt.split("\n"):
+        out.append(line)
+        # 段头后紧跟的条目全部丢弃，直到下一个段头/空行之外的内容
+    # 重建：把两个段头之后、下一个 `**` 段头之前的内容替换成一句说明
+    lines = txt.split("\n")
+    res = []
+    i = 0
+    while i < len(lines):
+        st = lines[i].strip()
+        if st in _RANK_HDRS:
+            res.append(lines[i])
+            res.append(_RANK_UNAVAILABLE)
+            i += 1
+            # 吃掉本段剩余内容（直到下一个 `**` 段头或文末）
+            while i < len(lines) and not lines[i].strip().startswith("**"):
+                i += 1
+            continue
+        res.append(lines[i])
+        i += 1
+    return "\n".join(res)
+
+
 def push(t, slot=None, kind="push"):
     # ⚠️ 2026-11-09（P0）：状态写盘已经失败就不推。
     # 推了也记不下来，下一轮会把同一条再发一遍。fail-closed：宁可少一条。
@@ -1273,6 +1378,11 @@ def push(t, slot=None, kind="push"):
         _log(f"DRY(flag) 未推送 :: {t[:60]!r}")
         _rl.push(slot, "dry", t, False, note="DRY_FLAG 存在")
         return False
+    # 涨跌榜自相矛盾（同一正数同时在涨幅榜和跌幅榜）→ 两段略去再走闸门
+    try:
+        t = _guard_rank_consistency(t)
+    except Exception as _e:      # 守卫本身不许阻断推送
+        _log(f"涨跌榜守卫异常（已跳过）：{_e!r}", "ERR")
     ok,h = _safe(t)
     if not ok:
         # 降级而非丢弃：逐层剔除**含命中词的句子**再试。
