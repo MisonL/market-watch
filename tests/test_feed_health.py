@@ -131,6 +131,61 @@ def main():
                           encoding="utf-8").read())
     check(raw["degraded"] == [], "正常轮 degraded 应为空")
 
+    # ---- Codex 2026-11-27 指出的两处，逐条锁死 --------------------------
+
+    # ⑧ 部分取全（6/12）**不许显示成"完整"**。
+    #    采集侧 `_valid*2 < len(_den)` 才早退，6/12 正好过门槛 -> 照常放行；
+    #    但缺的 6 个板块确实没参与异动判断。面板用的是**另一套判据**。
+    collect._write_feed_health("ok", 15, 21, 9, 9, 6, 12)
+    raw = json.loads(open(paths.p_state("feed_health.json"),
+                          encoding="utf-8").read())
+    check(raw["states"]["sector"] == "partial",
+          f"6/12 应判为 partial（不是 ok），实际 {raw['states']['sector']!r}")
+    check("sector" in raw["degraded"], "partial 的源必须列进 degraded")
+    check(raw["states"]["index"] == "ok", "9/9 应判为 ok")
+    check("partial" in raw["states"].values(), "states 要保留三档")
+    # 采集门槛没被改坏：6/12 仍然足够放行（这是采集侧的事，别混为一谈）
+    check(collect._src_state(6, 12) == "partial", "_src_state(6,12) 应为 partial")
+    check(collect._src_state(5, 12) == "failed", "_src_state(5,12) 应为 failed")
+    check(collect._src_state(9, 9) == "ok", "_src_state(9,9) 应为 ok")
+    check(collect._src_state(0, 0) == "unknown", "分母为 0 应视为 unknown")
+
+    # ⑨ 时间戳是 inf / 超大值 → 只让 age_s 为空，不许让 /api/health 500
+    for bad_ts in ("1e400", "Infinity", 1e308 * 10):
+        open(paths.p_state("feed_health.json"), "w", encoding="utf-8").write(
+            json.dumps({"ts": bad_ts, "status": "ok"}))
+        try:
+            r = webui.feed_health()
+        except Exception as e:
+            raise SystemExit(f"  ❌ ts={bad_ts!r} 让 feed_health 抛了 {e!r}")
+        check(r["age_s"] is None, f"ts={bad_ts!r} 时 age_s 应为空")
+        check(r["status"] == "ok", f"ts={bad_ts!r} 时其他字段仍要返回")
+
+    # ⑩ 未来时间戳（时钟跳变）也不许算出负年龄
+    open(paths.p_state("feed_health.json"), "w", encoding="utf-8").write(
+        json.dumps({"ts": int(time.time()) + 999999, "status": "ok"}))
+    r = webui.feed_health()
+    check(r["age_s"] is None, "未来时间戳应视为非法（否则年龄是负数）")
+
+    # ⑪ 写盘失败必须留痕（否则面板一直显示上一轮状态，日志里什么都没有 ——
+    #    "状态没更新"看起来和"状态一直很好"一模一样）
+    _logs = []
+    _orig_w = collect.M._atomic_write_json
+    _orig_log = collect._log
+    try:
+        collect.M._atomic_write_json = lambda *a, **k: False
+        collect._log = lambda msg, *a, **k: _logs.append(str(msg))
+        collect._write_feed_health("ok", 15, 21, 9, 9, 12, 12)
+    finally:
+        collect.M._atomic_write_json = _orig_w
+        collect._log = _orig_log
+    check(any("feed_health.json 写入失败" in x for x in _logs),
+          f"写盘失败必须记日志，实际 {_logs!r}")
+    check(any("面板会停留在上一轮状态" in x for x in _logs),
+          "日志要说清后果（否则看不出为什么面板没变）")
+    check(any("12/12" in x or "9/9" in x for x in _logs),
+          f"日志要带上本轮的计数，实际 {_logs!r}")
+
     print(f"  ✅ {_ok} 项全部通过")
 
 

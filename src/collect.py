@@ -661,6 +661,14 @@ def _main():
         return "out_of_window"
 
     _req = index_secids() + watch_secids() + hk_secids()
+    # ⚠️ 必须在**发请求前**把三组标的各存一份（Codex 2026-11-27 P3）。
+    # 取数后、写盘前若 `sectors.json` 被热更新，分组统计会用**新列表**
+    # 去比**旧请求**的结果：本轮实际拿到旧列表 12 个板里的 6 个，
+    # 完整度却按新列表算成 0/6。分子分母必须来自同一份快照。
+    _idx_ids = index_secids() + hk_secids()
+    _sec_ids = watch_secids()
+    _idx_den = {i.split(".")[-1] for i in _idx_ids}
+    _sec_den = {i.split(".")[-1] for i in _sec_ids}
     q = _quotes(_req)
     sg = _trend("90.BK1137")
     # ⚠️ 全源失效时必须**早退**，不能照写空快照。
@@ -701,8 +709,6 @@ def _main():
         # 见上方 ①②③ —— `_quotes_from_snapshot` 只要拿到非空 dict 就会
         # 复用它，一份没有 sec 的快照会让 analyze **整轮丢失板块数据**
         # （比"沿用 5 分钟前的完整快照"更糟）。故保持早退，只把归因写清楚。
-        _idx_den = {i.split(".")[-1] for i in index_secids() + hk_secids()}
-        _sec_den = {i.split(".")[-1] for i in watch_secids()}
         _idx_ok = len(_uniq & _idx_den)
         _sec_ok = len(_uniq & _sec_den)
         _write_feed_health("no_data", _valid, len(_den),
@@ -996,20 +1002,42 @@ def _main():
     # 原子写：analyze.py 每 5 分钟并行读此文件，非原子写会让它读到半截 JSON
     # （read_history 的 try/except 会吞掉异常，导致【盘中变化】段静默消失）
     _wok = M._atomic_write_json(OUT, snap, indent=1)
+    # ⚠️ 完整度必须写在**释放锁之前**（Codex 2026-11-27 P3）。
+    # 手动采集与定时采集重叠时，旧轮若在放锁**之后**才写完整度，会把新轮
+    # 刚写好的 12/12 覆盖回 3/12 —— 面板显示的是**更早**那一轮的状态，
+    # 而且看起来完全合理，无从发现。
+    # 成功轮也必须写：否则面板会永远停在最后一次失败的状态上。
+    _write_feed_health("ok", _valid, len(_den),
+                       len(_uniq & _idx_den), len(_idx_den),
+                       len(_uniq & _sec_den), len(_sec_den))
     _pending_unlock(_pnd_lk)
     if not _wok:
         _log("pending.json 写入失败")
         return "error"
     if ev: _log_events_once(ev)
-    # 成功轮也要落盘：否则面板会永远停在最后一次失败的状态上。
-    _idx_den2 = {i.split(".")[-1] for i in index_secids() + hk_secids()}
-    _sec_den2 = {i.split(".")[-1] for i in watch_secids()}
-    _write_feed_health("ok", _valid, len(_den),
-                       len(_uniq & _idx_den2), len(_idx_den2),
-                       len(_uniq & _sec_den2), len(_sec_den2))
     return "ok"
 
 FEED_HEALTH = p_state("feed_health.json")
+
+
+def _src_state(ok, den):
+    """单个数据源的状态：ok / partial / failed / unknown。
+
+    ⚠️ **必须与采集的"半数放行"门槛分开**（Codex 2026-11-27 指出的 P2）。
+    采集侧 `_valid * 2 < len(_den)` 才早退，那个门槛的目的是"别让残缺快照
+    覆盖掉上一轮的完整快照"；而面板要回答的是另一个问题——
+    **读者能不能相信这次'无异动'**。
+    指数 9/9、板块 6/12 时采集照常放行（6*2 >= 12），但缺的那 6 个板块
+    确实没参与异动判断。用同一个门槛会让面板显示"完整"，把"缺一半"
+    说成"没问题"。
+    """
+    if not den:
+        return "unknown"
+    if ok >= den:
+        return "ok"
+    if ok * 2 >= den:
+        return "partial"      # 够采集用，但没取全 —— 面板必须说出来
+    return "failed"
 
 
 def _write_feed_health(status, valid, den, idx_ok, idx_den, sec_ok, sec_den, which=""):
@@ -1032,23 +1060,30 @@ def _write_feed_health(status, valid, den, idx_ok, idx_den, sec_ok, sec_den, whi
     写盘失败一律吞掉：这个文件是**观测**用的，不许成为采集链路的新故障点。
     """
     try:
-        _degraded = []
-        if idx_den and idx_ok * 2 < idx_den:
-            _degraded.append("index")
-        if sec_den and sec_ok * 2 < sec_den:
-            _degraded.append("sector")
-        M._atomic_write_json(FEED_HEALTH, {
+        _states = {"index": _src_state(idx_ok, idx_den),
+                   "sector": _src_state(sec_ok, sec_den)}
+        # 只要**没取全**就列进来（含 partial）：读者需要知道"缺了一部分"，
+        # 不只是"彻底挂了"。
+        _degraded = [k for k, v in _states.items() if v in ("partial", "failed")]
+        _ok_w = M._atomic_write_json(FEED_HEALTH, {
             "ts": int(time.time()),
             "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             "status": status,
             "valid": valid, "den": den,
             "index": {"ok": idx_ok, "den": idx_den},
             "sector": {"ok": sec_ok, "den": sec_den},
+            "states": _states,
             "degraded": _degraded,
             "which": which,
         }, indent=1)
-    except Exception:
-        pass
+        # ⚠️ 写失败必须留痕：否则面板会**一直显示上一轮的状态**，
+        # 而日志里什么也没有——"状态没更新"看起来和"状态一直很好"一样。
+        if not _ok_w:
+            _log(f"feed_health.json 写入失败（status={status}，"
+                 f"index {idx_ok}/{idx_den}、sector {sec_ok}/{sec_den}）"
+                 f"—— 面板会停留在上一轮状态")
+    except Exception as _e_fh:
+        _log(f"feed_health 记录异常（面板状态本轮未更新）：{_e_fh!r}")
 
 
 def _maybe_stall_alert():

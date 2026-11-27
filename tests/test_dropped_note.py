@@ -19,6 +19,15 @@ import os, sys, ast
 
 _MAIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "..", "agent", "src", "mw_agent", "__main__.py")
+# ⚠️ `agent/` 是**独立仓库**，不在主仓库版本库里（见 .gitignore）。
+# CI 只 checkout 主仓库，那里根本没有这个文件——直接 open() 会把整条 CI
+# 打红（2026-11-24 在 test_agent_hard_cap.py 上已经踩过一次）。
+# 显式跳过并说清楚：**本项在 CI 上从未真正验证过**，真正跑它的是生产机。
+if not os.path.exists(_MAIN):
+    print("SKIP（agent/ 不在本 checkout 里 —— 独立仓库、CI 只拿主仓库。"
+          "本项在**生产机**上验证，CI 上未验证）")
+    sys.exit(0)
+
 _src = open(_MAIN, encoding="utf-8").read()
 
 # 只摘出 _dropped_note 单独编译执行（整份 __main__ 依赖 SDK）

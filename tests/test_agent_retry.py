@@ -14,6 +14,15 @@ import os, sys, asyncio, re, ast
 
 _ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 _MAIN = os.path.join(_ROOT, "agent", "src", "mw_agent", "__main__.py")
+# ⚠️ `agent/` 是**独立仓库**，不在主仓库版本库里（见 .gitignore）。
+# CI 只 checkout 主仓库，那里根本没有这个文件——直接 open() 会把整条 CI
+# 打红（2026-11-24 在 test_agent_hard_cap.py 上已经踩过一次）。
+# 显式跳过并说清楚：**本项在 CI 上从未真正验证过**，真正跑它的是生产机。
+if not os.path.exists(_MAIN):
+    print("SKIP（agent/ 不在本 checkout 里 —— 独立仓库、CI 只拿主仓库。"
+          "本项在**生产机**上验证，CI 上未验证）")
+    sys.exit(0)
+
 _src = open(_MAIN, encoding="utf-8").read()
 
 # 只取 _run_with_retry 这个函数体来执行：整个 __main__ 依赖 SDK，
@@ -40,12 +49,23 @@ def check(cond, msg):
     _ok += 1
 
 
-def retryable(e):
-    """与主流程同一份判据（从源码里取，避免测试自带一份漂移）。"""
-    m = f"{type(e).__name__}: {e}".lower()
-    return any(k in m for k in (
-        "control request timeout", "initialize", "connection reset",
-        "connection aborted", "broken pipe", "timed out", "timeout"))
+# ⚠️ 用**生产的那份** _is_retryable，不许测试自带副本
+# （Codex 2026-11-27 P3：把生产判据改成恒 False，自带副本的测试仍然全过）。
+# 它已从闭包提升到模块级，可以同法 AST 摘出来。
+_fn_ir = next((n for n in _tree.body
+               if isinstance(n, ast.FunctionDef) and n.name == "_is_retryable"), None)
+if _fn_ir is None:
+    raise SystemExit("  ❌ 源码里找不到 _is_retryable")
+_markers = next((n for n in _tree.body
+                 if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", "") == "_RETRYABLE_MARKERS"
+                         for t in n.targets)), None)
+if _markers is None:
+    raise SystemExit("  ❌ 源码里找不到 _RETRYABLE_MARKERS")
+_ns2 = {}
+exec(compile(ast.Module(body=[_markers, _fn_ir], type_ignores=[]), _MAIN, "exec"), _ns2)
+retryable = _ns2["_is_retryable"]
+
 
 
 def main():
@@ -133,6 +153,19 @@ def main():
             raise SystemExit(f"  ❌ attempts={bad!r} 应报错")
         except ValueError:
             pass
+
+    # 生产判据本身的行为（这几条直接打在生产函数上）
+    check(retryable(Exception("Control request timeout: initialize")),
+          "17:31 那次的异常必须判为可重试")
+    check(retryable(TimeoutError("handshake timeout")), "TimeoutError 可重试")
+    check(retryable(ConnectionResetError("Connection reset by peer")),
+          "连接重置可重试")
+    check(not retryable(ValueError("invalid api key")),
+          "鉴权失败不可重试")
+    check(not retryable(ValueError("bad config")), "配置错误不可重试")
+    # 判据必须来自生产变量，不是测试里硬编码的元组
+    check("_RETRYABLE_MARKERS" in _ns2,
+          "测试必须用生产那份 marker 表（自带副本会漂移）")
 
     print(f"  ✅ {_ok} 项全部通过")
 

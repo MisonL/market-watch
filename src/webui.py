@@ -913,10 +913,12 @@ def feed_health():
     TypeError 就让整个面板 500 全白（同 /api/boards 的教训）。
     """
     import time as _t_fh
+    import math as _math_fh
     _raw = read_json(FEED_HEALTH_PATH, None)
     _out = {"status": None, "time": None, "age_s": None,
             "index": {"ok": None, "den": None},
             "sector": {"ok": None, "den": None},
+            "states": {"index": None, "sector": None},
             "degraded": [], "which": None}
     if not isinstance(_raw, dict):
         return _out
@@ -924,7 +926,11 @@ def feed_health():
         _v = _raw.get(_k)
         _out[_k] = _v if isinstance(_v, str) else None
     _ts = _raw.get("ts")
-    if isinstance(_ts, (int, float)) and not isinstance(_ts, bool):
+    # ⚠️ 必须 `isfinite`：`json` 里写 `1e400` 会解析成 `inf`，
+    # `int(now - inf)` 抛 OverflowError → /api/health 整个 500，
+    # 连心跳和配额一起拿不到（面板白屏）。非法值只让 age_s 为空。
+    if (isinstance(_ts, (int, float)) and not isinstance(_ts, bool)
+            and _math_fh.isfinite(_ts) and 0 <= _ts <= _t_fh.time() + 86400):
         _out["age_s"] = max(0, int(_t_fh.time() - _ts))
     for _src in ("index", "sector"):
         _d = _raw.get(_src)
@@ -934,6 +940,12 @@ def feed_health():
             _v = _d.get(_f)
             if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0:
                 _out[_src][_f] = _v
+    _st = _raw.get("states")
+    if isinstance(_st, dict):
+        for _k in ("index", "sector"):
+            _v = _st.get(_k)
+            if isinstance(_v, str) and _v in ("ok", "partial", "failed", "unknown"):
+                _out["states"][_k] = _v
     _dg = _raw.get("degraded")
     if isinstance(_dg, list):
         _out["degraded"] = [x for x in _dg if isinstance(x, str)][:4]
@@ -2443,16 +2455,28 @@ async function render(){
   {
     const fd = (health && health.feed) || {};
     const deg = Array.isArray(fd.degraded) ? fd.degraded : [];
+    const st = fd.states || {};
     const stale = typeof fd.age_s === "number" && fd.age_s > 900;
-    const bad = deg.length > 0 || fd.status === "no_data";
+    /* 三档而不是两档：
+         ok      —— 取全了
+         partial —— 够采集放行（过半），但**没取全**，缺的那部分没参与判断
+         failed  —— 没过半，这一维基本是瞎的
+       只分"完整/不完整"会把 6/12 说成没问题。 */
+    const stVals = Object.values(st).filter(v=>v);
+    const anyFail = stVals.includes("failed") || fd.status === "no_data";
+    const anyPartial = stVals.includes("partial");
+    const bad = anyFail || anyPartial || deg.length > 0;
+    const head = anyFail ? "失效" : (anyPartial ? "部分缺失" : (bad ? "不完整" : "完整"));
     const lbl = {index:"指数/港股", sector:"板块"};
     const parts = deg.map(k=>{
       const d = fd[k] || {};
-      return `${lbl[k]||k} ${d.ok==null?"?":d.ok}/${d.den==null?"?":d.den} 失效`;
+      const s2 = st[k];
+      const tag = s2 === "partial" ? "未取全" : "失效";
+      return `${lbl[k]||k} ${d.ok==null?"?":d.ok}/${d.den==null?"?":d.den} ${tag}`;
     });
     h += `<div class="kv">数据源完整度
         <b class="${bad?"err":""}">${
-          fd.status==null ? "—" : (bad? "不完整" : "完整")}</b>
+          fd.status==null && !bad ? "—" : head}</b>
         <span style="font-size:11px">${
           fd.time ? esc(fd.time)+(fd.age_s!=null? ` · ${Math.round(fd.age_s/60)} 分钟前`:"") : "无记录"
         }${stale? " · 记录已过期":""}</span></div>`;
