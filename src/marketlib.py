@@ -6094,9 +6094,18 @@ def _cfg_id(item, *keys):
             return _v.strip()
     return None
 
-def watch_secids():
-    """固定监控的板块 secid 列表（含 90. 前缀）"""
-    return [_sid(_c) for _seg, x in _cfg_items("watch")
+def watch_secids(items=None):
+    """固定监控的板块 secid 列表（含 90. 前缀）。
+
+    ⚠️ `items` 用于传入**已经读过的那一份**配置条目（Codex 2026-11-27 P2）。
+    原先 collect 里 `watch_secids()`（决定请求什么）与 `evaluate()` 里的
+    `_cfg_items("watch")`（决定判哪些异动）是**两次独立读盘**。
+    取数期间热更新 `sectors.json` 时，两次读会拿到不同名单：分母按旧名单
+    算出 12/12「完整」，而异动判断按新名单 —— 新增的板块全部因为没行情
+    被跳过，面板却显示一切正常。把同一份条目传进去即可消除这个窗口。
+    """
+    _src = _cfg_items("watch") if items is None else items
+    return [_sid(_c) for _seg, x in _src
             if (_c := _cfg_id(x, "code"))]
 
 def index_secids():

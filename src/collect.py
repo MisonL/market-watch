@@ -310,7 +310,7 @@ class Snap(TypedDict, total=False):
     news: list[dict[str, Any]]
 
 
-def evaluate(q, sg, now):
+def evaluate(q, sg, now, watch_items=None):
     ev = []
     # 原先这里还有 `hm = now.hour*60 + now.minute`，但函数体里从未使用
     # （窗口判定在 _main 里，用的是另一个局部 hm）。删掉。
@@ -426,7 +426,8 @@ def evaluate(q, sg, now):
     # 走 _cfg_items 而不是直接迭代 config().get("watch")：sectors.json 是
     # 用户可编辑的，段落里混进非 dict 项时 item.get() 会 AttributeError，
     # 被外层吞成一条无信息的 "error"（整轮采集报废）。实测 2026-09-26。
-    for _seg, item in _cfg_items("watch"):
+    # 用**取数时那一份**条目，不再重读配置（见 _main 里的说明）
+    for _seg, item in (_cfg_items("watch") if watch_items is None else watch_items):
         # 同 analyze.detect()：取值必须走 _sid() 补齐前缀，否则短码写法下
         # q.get("BK1036") 永远 None -> fund_* 事件**整类静默消失**
         # 配置项字段一律 .get()：sectors.json 是用户可编辑的，漏写字段
@@ -660,13 +661,17 @@ def _main():
     if not (_s0 <= hm <= _s1):
         return "out_of_window"
 
-    _req = index_secids() + watch_secids() + hk_secids()
-    # ⚠️ 必须在**发请求前**把三组标的各存一份（Codex 2026-11-27 P3）。
-    # 取数后、写盘前若 `sectors.json` 被热更新，分组统计会用**新列表**
-    # 去比**旧请求**的结果：本轮实际拿到旧列表 12 个板里的 6 个，
-    # 完整度却按新列表算成 0/6。分子分母必须来自同一份快照。
+    # ⚠️ 配置**只读一次**，随后请求、分母、异动判断全部用这一份
+    # （Codex 2026-11-27 P2/P3）。原先这三处各读一次盘：
+    #   · 请求用 `watch_secids()`（读第 1 次）
+    #   · 分母用 `watch_secids()`（读第 2 次）
+    #   · `evaluate()` 里 `_cfg_items("watch")`（读第 3 次）
+    # 取数期间热更新 `sectors.json`，三份就会不一致：分母按旧名单 12/12
+    # 「完整」，判断按新名单 → 新板块全部因缺行情被跳过，面板却显示正常。
+    _watch_items = _cfg_items("watch")
     _idx_ids = index_secids() + hk_secids()
-    _sec_ids = watch_secids()
+    _sec_ids = watch_secids(_watch_items)
+    _req = _idx_ids + _sec_ids
     _idx_den = {i.split(".")[-1] for i in _idx_ids}
     _sec_den = {i.split(".")[-1] for i in _sec_ids}
     q = _quotes(_req)
@@ -722,7 +727,7 @@ def _main():
              f"本轮跳过，保留上一轮快照")
         return "no_data"
 
-    ev = evaluate(q, sg, now)
+    ev = evaluate(q, sg, now, _watch_items)
     # snap 的三个容器键在**构造时**就确定了类型（idx/sec 是 dict、ev 是 list），
     # 所以这里的 dict 字面量可以直接标注成 Snap —— 不是"给动态数据硬套"，
     # 而是如实描述本行刚构造出来的东西。不标注的话类型检查器把 snap 当
@@ -1006,10 +1011,19 @@ def _main():
     # 手动采集与定时采集重叠时，旧轮若在放锁**之后**才写完整度，会把新轮
     # 刚写好的 12/12 覆盖回 3/12 —— 面板显示的是**更早**那一轮的状态，
     # 而且看起来完全合理，无从发现。
-    # 成功轮也必须写：否则面板会永远停在最后一次失败的状态上。
-    _write_feed_health("ok", _valid, len(_den),
-                       len(_uniq & _idx_den), len(_idx_den),
-                       len(_uniq & _sec_den), len(_sec_den))
+    #
+    # ⚠️ 而且**只有快照写成功才发布 ok**：`pending.json` 写失败时本轮数据
+    # 根本没落地（快照与异动事件都停在上轮），此时若照样写 `ok`，面板会
+    # 显示「完整」，而看到的其实是上一轮的内容 —— 比不显示更糟。
+    if _wok:
+        _write_feed_health("ok", _valid, len(_den),
+                           len(_uniq & _idx_den), len(_idx_den),
+                           len(_uniq & _sec_den), len(_sec_den))
+    else:
+        _write_feed_health("error", _valid, len(_den),
+                           len(_uniq & _idx_den), len(_idx_den),
+                           len(_uniq & _sec_den), len(_sec_den),
+                           which="快照写入失败，面板数据仍是上一轮")
     _pending_unlock(_pnd_lk)
     if not _wok:
         _log("pending.json 写入失败")

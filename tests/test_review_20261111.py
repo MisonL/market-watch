@@ -706,7 +706,11 @@ def t_pending_readmodify_locked():
             "    'datetime': _FDT, 'date': _dt.date, 'timedelta': _dt.timedelta})()\n"
             "collect.HOLIDAYS = set()\n"
             "collect.index_secids = lambda: ['1.000001']\n"
-            "collect.watch_secids = lambda: ['90.BK1036']\n"
+            # ⚠️ 用 `*a, **k` 而不是零参数：生产侧的 `watch_secids()`
+            # 2026-11-27 起接受一个可选的 `items` 参数（配置只读一次，
+            # 避免取数与异动判断用两份名单）。零参数 stub 会因 TypeError
+            # 让整个采集崩掉，hist 一条都写不出来。
+            "collect.watch_secids = lambda *a, **k: ['90.BK1036']\n"
             "collect.hk_secids = lambda: []\n"
             "collect._quotes = lambda req: {s: {'f2': 100.0, 'f3': 1.0,\n"
             "                                 'f14': s} for s in req}\n"

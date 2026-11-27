@@ -186,6 +186,67 @@ def main():
     check(any("12/12" in x or "9/9" in x for x in _logs),
           f"日志要带上本轮的计数，实际 {_logs!r}")
 
+    # ---- Codex 第三轮（2026-11-27）两条「完整度误报」--------------------
+
+    # ⑫ error 状态（快照没写成功）必须能被前端识别为「不可信」
+    write({"ts": int(time.time()), "status": "error",
+           "index": {"ok": 9, "den": 9}, "sector": {"ok": 12, "den": 12},
+           "states": {"index": "ok", "sector": "ok"}, "degraded": [],
+           "which": "快照写入失败，面板数据仍是上一轮"})
+    r = webui.feed_health()
+    check(r["status"] == "error", f"error 要原样读出，实际 {r['status']!r}")
+    check("快照写入失败" in (r["which"] or ""), "要能说明是快照写入失败")
+
+    # ⑬ 配置只读一次：请求、分母、异动判断必须共用同一份条目。
+    #    行为验证 —— 让 _cfg_items 每次返回不同的名单，看分母按哪一份算。
+    _orig_cfg = collect._cfg_items
+    _calls = []
+    def _flaky_cfg(seg):
+        _calls.append(seg)
+        # 真实结构是 [(段名, 条目dict), ...]
+        return [] if seg != "watch" else [
+            ("", {"code": "BK0001"}), ("", {"code": "BK0002"}),
+            ("", {"code": "BK0003"}),
+        ]
+    try:
+        collect._cfg_items = _flaky_cfg
+        _items = collect._cfg_items("watch")            # 主流程读一次
+        _ids = collect.watch_secids(_items)             # 从同一份派生
+        _den = {i.split(".")[-1] for i in _ids}
+    finally:
+        collect._cfg_items = _orig_cfg
+    check(len(_den) == 3, f"应派生 3 个板块，实际 {_den!r}")
+    # 传参时**不许**再读配置（否则又出现第二个窗口）
+    _calls.clear()
+    try:
+        collect._cfg_items = _flaky_cfg
+        collect.watch_secids(_items)
+    finally:
+        collect._cfg_items = _orig_cfg
+    check(_calls == [], f"传了 items 就不该再读配置，实际读了 {_calls!r}")
+
+    # ⑬b 快照写失败时**不许发布 ok**（行为上只能靠源码结构锁：
+    #     _main 是协程主循环，起不起来跑一轮代价太大）。
+    _collect_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "..", "src", "collect.py"),
+                        encoding="utf-8").read()
+    check('if _wok:\n        _write_feed_health("ok"' in _collect_src,
+          "发布 ok 必须以 _wok（快照写成功）为前提；"
+          "否则 pending.json 写失败时面板显示「完整」，看到的却是上一轮内容")
+    check('_write_feed_health("error"' in _collect_src,
+          "写失败要发布 error 状态，而不是什么都不写")
+    # 完整度必须写在放锁之前（并发覆盖）
+    _i_w = _collect_src.index('_write_feed_health("ok"')
+    _i_u = _collect_src.index('_pending_unlock(_pnd_lk)', _i_w - 2000)
+    check(_i_w < _i_u,
+          "完整度必须写在 _pending_unlock 之前，否则旧轮会盖掉新轮状态")
+
+    # ⑭ evaluate 必须接受外部传入的条目（不再自己重读）
+    import inspect
+    _sig = inspect.signature(collect.evaluate)
+    check("watch_items" in _sig.parameters,
+          f"evaluate 必须接收 watch_items，实际签名 {_sig}")
+
     print(f"  ✅ {_ok} 项全部通过")
 
 

@@ -2463,7 +2463,8 @@ async function render(){
          failed  —— 没过半，这一维基本是瞎的
        只分"完整/不完整"会把 6/12 说成没问题。 */
     const stVals = Object.values(st).filter(v=>v);
-    const anyFail = stVals.includes("failed") || fd.status === "no_data";
+    const anyFail = stVals.includes("failed")
+      || fd.status === "no_data" || fd.status === "error";
     const anyPartial = stVals.includes("partial");
     const bad = anyFail || anyPartial || deg.length > 0;
     const head = anyFail ? "失效" : (anyPartial ? "部分缺失" : (bad ? "不完整" : "完整"));
