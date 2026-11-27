@@ -1293,8 +1293,16 @@ _RANK_UNAVAILABLE = "（本轮板块源不可用，榜单已略去）"
 # ⚠ 名称必须用**非贪婪 + 回溯到「空白+数字+%」**的写法。
 # 早先写 `[^\s（(]+` 会在第一个空格处截断：`AI 应用 +5.56%` 只匹配到 `AI`，
 # 整行匹配失败 → 该条目被当作"不是条目"跳过 → 它在跌幅榜里也照发不误。
+#
+# ⚠ 符号与数字之间可能有空格（`白酒 － 2.93 ％` 归一后是 `白酒 - 2.93 %`）。
+# 早先 `[+-]?\d` 要求符号紧贴数字，正则于是回溯成「名字 = `白酒 -`、
+# 数值 = 正 2.93」——**跌的条目被读成涨的**，守卫反而放行。
+# 所以符号后面的空白必须并进 pct 字段。
+#
+# ⚠ 百分比可能被 Markdown 加粗（`银行 **+1.10%**`）。不加 `\*{0,2}` 这条
+# 就解析不出来 → 它不在删除集合里 → 「榜单已略去」下面仍留着一行上涨数字。
 _RANK_ITEM_RE = re.compile(
-    r"^(?P<name>.+?)\s+(?P<pct>[+-]?\d[\d,]*(?:\.\d+)?)\s*%")
+    r"^(?P<name>.+?)\s+\*{0,2}(?P<pct>(?:[+-]\s*)?\d[\d,]*(?:\.\d+)?)\s*%\*{0,2}")
 
 
 def _rank_norm(line):
@@ -1337,13 +1345,20 @@ def _rank_sections(lines):
         st = _rank_norm(line).strip()
         if not st:
             continue                      # 段内空行：跳过，不结束本段
-        if st.startswith("**"):
-            cur = None                    # 下一个非榜单段头：本段结束
+        if st.startswith("**") or st.startswith(">") or st.startswith("#"):
+            # 下一个段头，或模型在榜单后接的引用块（`> 风险 指数 +1.20% 后波动加大。`）
+            # ——**本段到此为止**。不这样挡的话，那句风险提示会被 `.+? + 数字%`
+            # 认成一条「涨幅 +1.20%」的条目录进跌幅榜，于是把两份**正常**榜单
+            # 判成矛盾、连带把风险提示一起删掉（Codex 2026-11-27 离线对照复现）。
+            cur = None
+            continue
+        if any(ch in st for ch in "。；;：:"):
+            # 带句读的是句子不是条目，同样不收（防止长句被误认成板块行）
             continue
         m = _RANK_ITEM_RE.match(st)
         if m:
-            cur["items"].append(
-                (i, m.group("name").strip(), float(m.group("pct").replace(",", ""))))
+            _pct_txt = m.group("pct").replace(" ", "").replace(",", "")
+            cur["items"].append((i, m.group("name").strip(), float(_pct_txt)))
     return out
 
 

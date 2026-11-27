@@ -204,14 +204,85 @@ AI 应用 +5.56%
 """
     check(A._rank_conflict(fullwidth) is not None, "全角符号也要能解析")
 
-    # ⑭ 千分位逗号
+    # ⑭ 千分位逗号 —— **含逗号的条目必须是唯一的错向来源**，
+    #    否则它压根没被解析也照样触发矛盾，这条测不到任何东西
+    #    （Codex 2026-11-27：原夹具里 `白酒 +2.93%` 自己就能触发）。
     thousand = """**今日涨幅 TOP3**
-半导体 +1,234.50%
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+白酒 +1,234.50%
+"""
+    check(A._rank_conflict(thousand) is not None, "千分位逗号也要能解析")
+    _secs = A._rank_sections(thousand.split("\n"))
+    _nums = [pct for s in _secs for (_, _, pct) in s["items"]]
+    check(1234.5 in _nums, f"含逗号的数值要解析成 1234.5，实际解析出 {_nums}")
+
+    # ---- Codex 第二轮（2026-11-27）指出的三处误伤，逐条锁死 --------------
+
+    # ⑮ 榜单后接的**引用块**不许被当成条目。
+    #    否则 `> 风险 指数 +1.20% 后波动加大。` 会被认成「涨幅 +1.20%」,
+    #    把两份正常榜单判成矛盾，还连带删掉风险提示。
+    with_quote = """**今日涨幅 TOP3**
+半导体 +15.00%
+存储芯片 +13.55%
+
+**今日跌幅 TOP3**
+白酒 -2.93%
+银行 -1.10%
+
+> 风险 指数 +1.20% 后波动加大。
+"""
+    check(A._rank_conflict(with_quote) is None,
+          "榜单后的引用块（含百分比）不许被当成条目")
+    check(A._guard_rank_consistency(with_quote) == with_quote,
+          "带引用块的正常播报必须逐字原样返回")
+
+    # ⑮b 引用块**不带句读**时也必须挡住。
+    #     上面那条其实是被「含句读的行业不是条目」挡下的（双层防护），
+    #     所以它验证不到 `>` 边界本身。这条去掉标点，只留 `>` 这一道。
+    quote_nodot = """**今日涨幅 TOP3**
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+白酒 -2.93%
+
+> 指数 +1.20%
+"""
+    check(A._rank_conflict(quote_nodot) is None,
+          "无标点的引用块（> 指数 +1.20%）也不许被当成条目")
+    check(A._guard_rank_consistency(quote_nodot) == quote_nodot,
+          "无标点引用块时也必须原样返回")
+
+    # ⑯ 符号与数字之间有空格的负数：`白酒 － 2.93 ％`
+    #    早先会被读成「名字=白酒 -、数值=+2.93」，跌的变成涨的。
+    spaced_minus = """**今日涨幅 TOP3**
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+白酒 － 2.93 ％
+"""
+    check(A._rank_conflict(spaced_minus) is None,
+          "「白酒 － 2.93 ％」是正常的跌幅条目，不许判成矛盾")
+    _s2 = A._rank_sections(spaced_minus.split("\n"))
+    _down = [(n, p) for s in _s2 if s["text"] == A._RANK_HDR_DOWN for (_, n, p) in s["items"]]
+    check(_down == [("白酒", -2.93)], f"应解析出「白酒 -2.93」，实际 {_down}")
+
+    # ⑰ Markdown 加粗的条目：`银行 **+1.10%**` 必须既参与判定也被删除，
+    #    否则「榜单已略去」下面还留着一行上涨数字。
+    bold = """**今日涨幅 TOP3**
+半导体 +15.00%
 
 **今日跌幅 TOP3**
 白酒 +2.93%
+银行 **+1.10%**
 """
-    check(A._rank_conflict(thousand) is not None, "千分位逗号也要能解析")
+    check(A._rank_conflict(bold) is not None, "加粗条目也要参与矛盾判定")
+    _fb = A._guard_rank_consistency(bold)
+    _dn_tail = _fb.split("**今日跌幅 TOP3**")[1]
+    check("1.10" not in _dn_tail, f"加粗条目也必须被删掉，实际：{_dn_tail!r}")
+    check("2.93" not in _dn_tail, f"普通条目也要删掉，实际：{_dn_tail!r}")
+    check(_fb.count(A._RANK_UNAVAILABLE) == 2, "两榜都要标不可用")
 
     print(f"  ✅ {_ok} 项全部通过")
 
