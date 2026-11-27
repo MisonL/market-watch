@@ -15834,7 +15834,12 @@ def _main(ok_all):
     try:
         import re as _re3
         _base3 = os.path.dirname(os.path.abspath(__file__))
-        _pat = _re3.compile(r'(?:threshold|T)\(\s*"([a-z_0-9]+)"\s*,\s*(-?[0-9.]+)\s*\)')
+        # 也认带关键字参数的写法（collect 里 2026-11-27 起传 cfg=）：
+        # 原先要求默认值后紧跟右括号，带 cfg= 的调用点会被漏查 ——
+        # 那正是"兜底与配置漂移"最需要被看见的地方。
+        _pat = _re3.compile(
+            r'(?:threshold|T)\(\s*"([a-z_0-9]+)"\s*,\s*(-?[0-9.]+)'
+            r'(?:\s*,\s*\w+\s*=\s*[^)]*)?\s*\)')
         _pat2 = _re3.compile(r'(?:threshold|T)\(\s*"([a-z_0-9]+)"\s*,\s*(TH\[[^\]]+\])')
 
         def _strip_comments(_t):

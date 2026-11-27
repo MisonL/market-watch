@@ -53,31 +53,48 @@ def main():
             "collect.hk_secids = lambda: []\n"
             # f184 = 主力净占比，板块资金判定的唯一依据；缺了它
             # evaluate() 会直接 continue，一个事件都产不出来。
-            # 给 +9.0%：高于旧阈值 8% 也高于新阈值 4%，用来区分"阈值取自哪一版"。
+            #
+            # 关键取值：+6.0%。它**低于旧阈值 8%、高于新阈值 4%** ——
+            # 用旧阈值不触发，用新阈值才触发。夹具若取 9.0（同时高于两版），
+            # 阈值取自哪一版都触发，这条断言就什么也区分不了
+            # （Codex 2026-11-27 实测：移除 cfg= 传参仍 PASS）。
             "collect._quotes = lambda req: {s: {'f2': 100.0, 'f3': 1.0,\n"
-            "                                 'f14': s, 'f184': 9.0,\n"
+            "                                 'f14': s, 'f184': 6.0,\n"
             "                                 'f62': 1.2e9} for s in req}\n"
             "collect._trend = lambda s: None\n"
             "collect._news = lambda *a, **k: []\n"
             "collect._log = lambda *a, **k: None\n"
-            # ---- 关键：配置**每次读都不同**，模拟取数期间热更新 ----
-            "_n = {'cfg': 0, 'thr': 0}\n"
-            "def _cfg_items(seg, cfg=None):\n"
-            "    if seg != 'watch':\n"
-            "        return []\n"
+            # ---- 关键：让 config() **每次调用都返回不同版本** --------------
+            # 不能只 stub _cfg_items/threshold —— 那样注入"去掉 cfg= "
+            # 仍然看不出差别（stub 自己的返回值不变）。真正的风险是
+            # `config()` 按 mtime 重载：两次调用之间文件一变就不同版本。
+            # 所以这里 stub `config()` 本身，让第 1 次返回旧版、之后返回新版；
+            # `_cfg_items` / `threshold` 一律用**真实实现**。
+            "_n = {'cfg': 0, 'reload': 0, 'thr_reload': 0}\n"
+            "def _mk(v):\n"
+            "    return {'watch': ([{'code': '90.BK0001'}, {'code': '90.BK0002'}]\n"
+            "                      if v == 1 else [{'code': '90.BK0099'}]),\n"
+            "            'thresholds': {'watch_fund_pct': 8.0 if v == 1 else 4.0}}\n"
+            "def _config(reload=False):\n"
             "    _n['cfg'] += 1\n"
-            "    if _n['cfg'] == 1:\n"
-            "        return [('', {'code': '90.BK0001'}), ('', {'code': '90.BK0002'})]\n"
-            "    return [('', {'code': '90.BK0099'})]\n"
-            "def _threshold(k, d=None, cfg=None):\n"
-            "    if k == 'watch_fund_pct':\n"
-            "        _n['thr'] += 1\n"
-            "        return 8.0 if _n['thr'] == 1 else 4.0\n"
-            "    return d\n"
-            "ML._cfg_items = _cfg_items\n"
-            "collect._cfg_items = _cfg_items\n"
-            "ML.threshold = _threshold\n"
-            "collect.threshold = _threshold\n"
+            "    return _mk(1 if _n['cfg'] == 1 else 2)\n"
+            "ML.config = _config\n"
+            "collect.config = _config\n"
+            # 计数：**没传 cfg=** 的 watch 读取与阈值读取各发生几次
+            "_orig_items = ML._cfg_items\n"
+            "def _items(*sec, cfg=None):\n"
+            "    if 'watch' in sec and cfg is None:\n"
+            "        _n['reload'] += 1\n"
+            "    return _orig_items(*sec, cfg=cfg)\n"
+            "ML._cfg_items = _items\n"
+            "collect._cfg_items = _items\n"
+            "_orig_thr = ML.threshold\n"
+            "def _thr(k, d=None, cfg=None):\n"
+            "    if k == 'watch_fund_pct' and cfg is None:\n"
+            "        _n['thr_reload'] += 1\n"
+            "    return _orig_thr(k, d, cfg=cfg)\n"
+            "ML.threshold = _thr\n"
+            "collect.threshold = _thr\n"
             # 让 watch_secids 用**真实的**实现（它内部读 ML._cfg_items）
             "collect.watch_secids = ML.watch_secids\n"
             # 记录真正被请求的标的
@@ -100,21 +117,24 @@ def main():
         raise SystemExit(f"FAIL: probe 崩了：\n{r.stderr[-1500:]}")
     got = json.load(open(out, encoding="utf-8"))
 
-    # ⓪ 本轮必须真的**采集成功**：否则下面所有检查都会因为 rc != ok
+    # (0) 本轮必须真的**采集成功**：否则下面所有检查都会因为 rc != ok
     #    被跳过，测了个寂寞（Codex 2026-11-27 实测：忽略阈值传参仍 7 项全过）。
     check(got.get("rc") == "ok",
           f"本轮采集应成功（rc=ok），实际 {got.get('rc')!r} —— "
           f"夹具不完整会让后续断言全部空转")
 
-    # 落盘的异动事件必须用**旧名单 + 旧阈值**（而不是新名单/新阈值）
+    # 落盘事件必须按**旧阈值 8%** 判：夹具的 6% 达不到 8%，所以
+    # 一条 fund 事件都不该有。若阈值被重读成新的 4%，6% 就会触发 ——
+    # 这条断言直接区分"阈值取自哪一版"，而不只是看读了几次配置。
     _ev = got.get("events") or []
     _evk = " ".join(str(e.get("k", "")) for e in _ev if isinstance(e, dict))
-    check("BK0001" in _evk or "BK0002" in _evk,
-          f"异动事件应来自首次读到的名单，实际 {_ev!r}")
+    check("fund_" not in _evk,
+          f"6% 达不到旧阈值 8%，不该有资金异动；"
+          f"出现说明阈值被重读成新值(4%)：{_ev!r}")
     check("BK0099" not in _evk,
           f"事件里不许出现热更新后的新板块，实际 {_ev!r}")
 
-    # ① 请求必须用**第一次**读到的名单（BK0001/BK0002），不是后来的 BK0099
+    # (1) 请求必须用**第一次**读到的名单（BK0001/BK0002），不是后来的 BK0099
     _req = " ".join(got["req"])
     check("BK0001" in _req and "BK0002" in _req,
           f"请求应使用首次读到的名单，实际 {got['req']!r}")
@@ -135,12 +155,14 @@ def main():
     # ④ 配置**只许读一次**（这是本项最精确的判据）。
     #    每多读一次就多一个"请求/分母/判断用了不同名单"的窗口。
     #    实测注入：`evaluate` 改成自己重读 → cfg 变 2；去掉阈值传参 → thr 变 2。
-    check(got["calls"]["cfg"] == 1,
-          f"_cfg_items('watch') 应恰好读 1 次（请求、分母、判断共用），"
-          f"实际 {got['calls']['cfg']} 次 —— 每多一次就多一个不一致窗口")
-    check(got["calls"]["thr"] == 1,
-          f"watch_fund_pct 阈值应恰好读 1 次，实际 {got['calls']['thr']} 次 ——"
-          f"否则会出现'旧名单 + 新阈值'的错误异动")
+    # 判据：watch 名单与阈值**都不许绕过快照去重读配置**
+    # （每绕过一次就多一个"名单/阈值来自不同版本"的窗口）
+    check(got["calls"]["reload"] == 0,
+          f"watch 名单不许重读配置（应全部走快照），实际重读 "
+          f"{got['calls']['reload']} 次")
+    check(got["calls"]["thr_reload"] == 0,
+          f"watch_fund_pct 阈值不许重读配置，实际重读 "
+          f"{got['calls']['thr_reload']} 次 —— 会出现旧名单配新阈值")
 
     print(f"PASS: {_ok} checks")
 
