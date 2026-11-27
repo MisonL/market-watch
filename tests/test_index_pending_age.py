@@ -27,6 +27,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 import alert
 
+# ⚠⚠ 阈值必须**确定**（2026-11-28 修，长期红）。
+#
+# `check_index` 的阈值是 `max(3*sig, 3*s_sig*FLOOR)`，其中 `sig` 来自
+# `ewma_sigma(secid)` —— 而它会**真的去拉日 K 线**算真实波动率：
+#   · 有网时算出 1.2598 → 阈值 3.78%
+#   · 无网/取数失败时返回 None → 回退 STATIC_SIGMA 0.9 → 阈值 2.70%
+#
+# 本文件所有用例用的都是 `-3.20%`（低于 3.78%、高于 2.70%），于是：
+#   · 没网时通过（本文件当初写的时候就是这个环境）
+#   · 有网时**第一轮就不触发**，pending 压根不记录，断言从第一行起全错
+# 这就是它长期红、且红得"看起来像 pending 逻辑坏了"的原因 ——
+# 实际是测试在验波动率，而不是在验它想验的两轮确认。
+#
+# 本文件要验的是 pending 的**年龄上限**，与波动率无关，故固定回退值。
+alert.ewma_sigma = lambda *a, **k: None
+
 _DAY = "2026-11-06"          # 交易日（周五）
 
 
