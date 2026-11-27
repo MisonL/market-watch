@@ -1372,10 +1372,14 @@ def _rank_sections(lines):
         st = _rank_norm(line).strip()
         if not st:
             continue                      # 段内空行：跳过，不结束本段
-        # 边界优先：段头 / 引用块 / Markdown 标题 → 本段到此为止。
-        # 必须排在条目匹配**之前**：`> 指数 +1.20%` 被严格正则看也是
-        # "整行只有名字和百分比"，不先挡就会当成一条 +1.20% 的涨幅条目。
-        if st.startswith("**") or st.startswith(">") or _is_md_heading(st):
+        # 引用块 / Markdown 标题优先结束本段。
+        #
+        # **防御性**：在当前判据（只比「同名板块两榜同现」）下这一步是冗余的
+        # —— 整行锚定的条目正则本来就匹配不到带尾随文字的句子，而
+        # `> 半导体 +1.20%` 这种整行形态，名字里带着 `>` 前缀，不会与榜单
+        # 条目同名。保留它是为了防止判据将来被放宽（例如重新加回"符号方向"
+        # 检查）时，说明段里的同名板块被算进榜单。
+        if st.startswith(">") or _is_md_heading(st):
             cur = None
             continue
         # 再试严格的整行条目匹配：命中就是条目，不管它长什么样。
@@ -1390,27 +1394,54 @@ def _rank_sections(lines):
             _pct_txt = re.sub(r"\s+", "", m.group("pct")).replace(",", "")
             cur["items"].append((i, m.group("name").strip(), float(_pct_txt)))
             continue
-        # 既不匹配条目、也不是边界：普通说明行，跳过但**不**结束本段
+        # `**` 段头放在条目匹配**之后**判断：条目本身可能带加粗
+        # （`**半导体** +15.00%`），先按 `**` 截断会把这一条漏掉。
+        if st.startswith("**"):
+            cur = None
     return out
 
 
+_RANK_SERIAL_RE = re.compile(r"^[#＃]\s*\d+\s*[.、)）]?\s*")
+
+
+def _rank_name(raw):
+    """条目名归一：剥掉编号（`#1 半导体`）、Markdown 加粗、首尾空白。"""
+    n = raw.strip().replace("*", "")
+    n = _RANK_SERIAL_RE.sub("", n)
+    return n.strip()
+
+
 def _rank_conflict(txt):
-    """返回矛盾原因（字符串）；没有矛盾返回 None。接受原文或已切好的行列表。"""
+    """**只判一件事**：同一个板块同时出现在涨幅榜和跌幅榜。
+
+    返回矛盾原因（字符串）；没有矛盾返回 None。接受原文或已切好的行列表。
+
+    ⚠⚠ 2026-11-27（四次 Codex 评审之后的结论）：判据**必须这么窄**。
+
+    早先还检查「涨幅榜里不许有负数」「跌幅榜里不许有正数」。三轮评审
+    证明这类检查无法与自然语言共存，每一轮都能找到新的误伤形态：
+        · `半导体 +15.00%（净额：-4.6 亿）` —— 副注里的负号
+        · `> 风险 指数 +1.20% 后波动加大。`  —— 榜单后的风险引用
+        · `后续观察 指数 **+1.20%** 后波动加大` —— 加粗的说明句
+        · `白酒 － 2.93 ％` —— 符号与数字之间的全角空格
+    它们全都会被读成"榜单条目"，于是把**正常**播报判成矛盾、整段删掉，
+    还连带删掉风险提示。**误伤比漏放严重得多**：漏放只是没修好，
+    误伤是主动删正确内容。
+
+    「同一板块同时出现在两个榜」是**结构性矛盾**——正常播报不可能出现，
+    与副注、说明句、加粗、编号全都无关（那些只会让名字略有出入，
+    不会凭空造出同名），所以判据窄但可靠。
+    2026-11-27 15:02 的实际缺陷正是这一种（「公交 +5.56%」两榜同现）。
+    """
     lines = txt.split("\n") if isinstance(txt, str) else txt
     secs = _rank_sections(lines)
     if not secs:
         return None
-    up = [x for s in secs if s["text"] == _RANK_HDR_UP for x in s["items"]]
-    down = [x for s in secs if s["text"] == _RANK_HDR_DOWN for x in s["items"]]
-    if not up and not down:
+    up = [_rank_name(n) for s in secs if s["text"] == _RANK_HDR_UP for (_, n, _) in s["items"]]
+    down = [_rank_name(n) for s in secs if s["text"] == _RANK_HDR_DOWN for (_, n, _) in s["items"]]
+    if not up or not down:
         return None
-    for _, name, pct in up:
-        if pct <= 0:
-            return f"涨幅榜里「{name}」是 {pct:+.2f}%（应为正）"
-    for _, name, pct in down:
-        if pct >= 0:
-            return f"跌幅榜里「{name}」是 {pct:+.2f}%（应为负）"
-    both = {n for _, n, _ in up} & {n for _, n, _ in down}
+    both = {n for n in up if n and n in set(down)}
     if both:
         return "同一个板块同时出现在涨幅榜与跌幅榜：" + "、".join(sorted(both))
     return None
