@@ -310,7 +310,7 @@ class Snap(TypedDict, total=False):
     news: list[dict[str, Any]]
 
 
-def evaluate(q, sg, now, watch_items=None):
+def evaluate(q, sg, now, watch_items=None, fund_pct=None):
     ev = []
     # 原先这里还有 `hm = now.hour*60 + now.minute`，但函数体里从未使用
     # （窗口判定在 _main 里，用的是另一个局部 hm）。删掉。
@@ -422,7 +422,11 @@ def evaluate(q, sg, now, watch_items=None):
                            "msg":f"{x.get('f14') or _nm} {x['f3']:+.2f}% (≥{thr:.2f}%)",
                            "chg":x["f3"],"prio":"high"})
     # 板块资金异动：配置驱动，统一用主力净占比(f184)
-    FP = threshold("watch_fund_pct", 8.0)
+    # ⚠️ 阈值也必须用**取数时那一份**配置（Codex 2026-11-27 P2）。
+    # 取数期间若同时改名单并下调 `watch_fund_pct`：旧名单里的 BK1036
+    # 已不在新名单里，但新阈值 4% 会把它 +6% 的行情**记成异动**，
+    # 而且这条记录会留到下一轮。名单与阈值必须来自同一份配置。
+    FP = threshold("watch_fund_pct", 8.0) if fund_pct is None else fund_pct
     # 走 _cfg_items 而不是直接迭代 config().get("watch")：sectors.json 是
     # 用户可编辑的，段落里混进非 dict 项时 item.get() 会 AttributeError，
     # 被外层吞成一条无信息的 "error"（整轮采集报废）。实测 2026-09-26。
@@ -669,6 +673,7 @@ def _main():
     # 取数期间热更新 `sectors.json`，三份就会不一致：分母按旧名单 12/12
     # 「完整」，判断按新名单 → 新板块全部因缺行情被跳过，面板却显示正常。
     _watch_items = _cfg_items("watch")
+    _fund_pct = threshold("watch_fund_pct", 8.0)   # 与名单同一时刻读
     _idx_ids = index_secids() + hk_secids()
     _sec_ids = watch_secids(_watch_items)
     _req = _idx_ids + _sec_ids
@@ -727,7 +732,7 @@ def _main():
              f"本轮跳过，保留上一轮快照")
         return "no_data"
 
-    ev = evaluate(q, sg, now, _watch_items)
+    ev = evaluate(q, sg, now, _watch_items, _fund_pct)
     # snap 的三个容器键在**构造时**就确定了类型（idx/sec 是 dict、ev 是 list），
     # 所以这里的 dict 字面量可以直接标注成 Snap —— 不是"给动态数据硬套"，
     # 而是如实描述本行刚构造出来的东西。不标注的话类型检查器把 snap 当

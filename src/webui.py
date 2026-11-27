@@ -2482,12 +2482,22 @@ async function render(){
           fd.time ? esc(fd.time)+(fd.age_s!=null? ` · ${Math.round(fd.age_s/60)} 分钟前`:"") : "无记录"
         }${stale? " · 记录已过期":""}</span></div>`;
     if (bad) {
+      /* ⚠️ `error`（快照没写成功）与「数据源没取全」是**两回事**，
+         文案不能套同一句（Codex 2026-11-27 P3）：
+           · error：行情可能全取到了，只是 pending.json 没落地，
+             面板显示的其实是**上一轮**快照；
+           · failed/partial：本轮数据本身不全。
+         混用会让读者去查数据源，而真因是写盘失败。 */
+      const isErr = fd.status === "error";
+      const _head = isErr
+        ? "⚠ 本轮快照没有更新（写入失败），下面显示的是上一轮数据"
+        : `⚠ 本轮有数据源没取全${parts.length? "："+esc(parts.join("，")) : ""}`;
+      const _body = isErr
+        ? "这不是「今天没有异动」，而是「这一轮的结果没落地」。"
+        : "这时说「无异动」，只代表**已取到的那部分里**没有异动，不代表全市场没有。请把它当作「没看到」，不是「没有」。";
       h += `<div class="card" style="border-color:var(--red);margin-top:10px">
-        <div style="color:var(--red);font-weight:600;margin-bottom:4px">
-          ⚠ 本轮有数据源没取全${parts.length? "："+esc(parts.join("，")) : ""}</div>
-        <div style="font-size:12px;color:var(--dim)">
-          这时说「无异动」，只代表**已取到的那部分里**没有异动，${""}
-          不代表全市场没有。请把它当作"没看到"，不是"没有"。</div>
+        <div style="color:var(--red);font-weight:600;margin-bottom:4px">${_head}</div>
+        <div style="font-size:12px;color:var(--dim)">${_body}</div>
         ${fd.which? `<div style="font-size:12px;color:var(--dim);margin-top:4px">${esc(fd.which)}</div>`:""}
       </div>`;
     }
