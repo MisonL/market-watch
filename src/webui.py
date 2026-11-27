@@ -105,6 +105,7 @@ RATE = p_state("rate.json")
 # 拼接 —— 与既有 RUNS/PUSHES 等常量的写法一致。改动 hot.HOT_CACHE 位置时
 # 必须同步这里（已有自检项覆盖「面板常量与实现漂移」这一类）。
 HOT_CACHE_PATH = p_state("hot_cache.json")
+FEED_HEALTH_PATH = p_state("feed_health.json")
 SECTORS = p_conf("sectors.json")
 CONFIG = p_conf("config.json")
 LOG = p_log("watch.log")
@@ -888,6 +889,55 @@ def _collect_fresh_limit():
     except Exception:
         pass
     return 900
+
+
+def feed_health():
+    """最近一轮采集的**数据完整度**（本轮取数是否够用）。
+
+    为什么面板必须显示它：
+      2026-11-27 板块源全天间歇失效（35 轮整轮跳过、506 次分页因冷却放弃），
+      推送照发、面板照常显示「无异动」——读者分不清"今天板块没动"和
+      "今天没看到板块"。诚实的日志只写在 watch.log 里，等于没告诉用户。
+
+    返回形状（**任何字段都可能是 None**，前端必须按缺省处理）：
+        {"status": "ok"|"no_data"|None,
+         "time":  "2026-11-27 15:02"|None,
+         "age_s": 数字|None,          # 距今秒数，>900 视为过期
+         "index": {"ok": n, "den": m},
+         "sector": {"ok": n, "den": m},
+         "degraded": ["sector"]|[],
+         "which": 字符串}
+
+    ⚠️ 必须逐层守卫：这个文件在磁盘上，可能是旧版本 schema、半截写入，
+    或被手工改坏。面板是 127.0.0.1 上任何标签页都能打的端口，一个
+    TypeError 就让整个面板 500 全白（同 /api/boards 的教训）。
+    """
+    import time as _t_fh
+    _raw = read_json(FEED_HEALTH_PATH, None)
+    _out = {"status": None, "time": None, "age_s": None,
+            "index": {"ok": None, "den": None},
+            "sector": {"ok": None, "den": None},
+            "degraded": [], "which": None}
+    if not isinstance(_raw, dict):
+        return _out
+    for _k in ("status", "time", "which"):
+        _v = _raw.get(_k)
+        _out[_k] = _v if isinstance(_v, str) else None
+    _ts = _raw.get("ts")
+    if isinstance(_ts, (int, float)) and not isinstance(_ts, bool):
+        _out["age_s"] = max(0, int(_t_fh.time() - _ts))
+    for _src in ("index", "sector"):
+        _d = _raw.get(_src)
+        if not isinstance(_d, dict):
+            continue
+        for _f in ("ok", "den"):
+            _v = _d.get(_f)
+            if isinstance(_v, int) and not isinstance(_v, bool) and _v >= 0:
+                _out[_src][_f] = _v
+    _dg = _raw.get("degraded")
+    if isinstance(_dg, list):
+        _out["degraded"] = [x for x in _dg if isinstance(x, str)][:4]
+    return _out
 
 
 def collect_health():
@@ -2076,7 +2126,7 @@ def api(path, q):
         }
     if path == "/api/health":
         return {"health": collect_health(), "rate": rate_info(),
-                "days": _available_days()}
+                "days": _available_days(), "feed": feed_health()}
     if path == "/api/boards":
         # 全市场涨跌榜 + 算法热点榜。数据源是 hot_cache.json —— 与推送
         # 用的**同一份**（`hot.analyze_cached` 落盘），不另发请求、不另算。
@@ -2355,10 +2405,13 @@ function badge(s){
 function dur(v){ return v==null?"—":(v<1000? v+"ms" : (v/1000).toFixed(1)+"s"); }
 
 async function render(){
-  const [sum, slots, runs, pushes, log, lc, boards] = await Promise.all([
+  const [sum, slots, runs, pushes, log, lc, boards, health] = await Promise.all([
     get("/api/summary"), get("/api/slots"), get("/api/runs"),
     get("/api/pushes"), get("/api/log"), get("/api/launchd"),
-    get("/api/boards")
+    get("/api/boards"),
+    /* /api/health 单独取一次：它的 `feed` 是**本轮取数完整性**，
+       与 /api/summary 的 health（采集心跳）不是一回事。 */
+    get("/api/health").catch(()=>({}))
   ]);
 
   document.getElementById("sub").textContent =
@@ -2379,6 +2432,40 @@ async function render(){
       <span class="badge ${cls}">${j.loaded? ("exit "+j.last_exit+(designed?"（设计内）":"")) : "—"}</span>
       ${j.sched? `<span class="badge ${j.sched_warn?"b-warn":"b-muted"}">${esc(j.sched)}${j.sched_warn?" ⚠ runs=0":""}</span>`:""}</b>
       <span style="font-size:11px">${esc(j.state||"")}</span></div>`;
+  }
+  /* ---- 1b. 数据源完整度（2026-11-27 加）----------------------------
+     为什么单独占一张卡、还要变红：
+       那天板块源全天间歇失效（35 轮整轮跳过、506 次分页因冷却放弃），
+       推送照发、面板照常显示「无异动」——读者分不清"今天板块没动"和
+       "今天没看到板块"。日志里那句「本轮若报无异动，只代表已取的 0 个
+       板块里没有」写得很清楚，但**没有任何读者会去看日志**。
+       把同一句话搬到面板上，是这次改动唯一的目的。 */
+  {
+    const fd = (health && health.feed) || {};
+    const deg = Array.isArray(fd.degraded) ? fd.degraded : [];
+    const stale = typeof fd.age_s === "number" && fd.age_s > 900;
+    const bad = deg.length > 0 || fd.status === "no_data";
+    const lbl = {index:"指数/港股", sector:"板块"};
+    const parts = deg.map(k=>{
+      const d = fd[k] || {};
+      return `${lbl[k]||k} ${d.ok==null?"?":d.ok}/${d.den==null?"?":d.den} 失效`;
+    });
+    h += `<div class="kv">数据源完整度
+        <b class="${bad?"err":""}">${
+          fd.status==null ? "—" : (bad? "不完整" : "完整")}</b>
+        <span style="font-size:11px">${
+          fd.time ? esc(fd.time)+(fd.age_s!=null? ` · ${Math.round(fd.age_s/60)} 分钟前`:"") : "无记录"
+        }${stale? " · 记录已过期":""}</span></div>`;
+    if (bad) {
+      h += `<div class="card" style="border-color:var(--red);margin-top:10px">
+        <div style="color:var(--red);font-weight:600;margin-bottom:4px">
+          ⚠ 本轮有数据源没取全${parts.length? "："+esc(parts.join("，")) : ""}</div>
+        <div style="font-size:12px;color:var(--dim)">
+          这时说「无异动」，只代表**已取到的那部分里**没有异动，${""}
+          不代表全市场没有。请把它当作"没看到"，不是"没有"。</div>
+        ${fd.which? `<div style="font-size:12px;color:var(--dim);margin-top:4px">${esc(fd.which)}</div>`:""}
+      </div>`;
+    }
   }
   const hl = sum.health;
   h += `<div class="kv">采集心跳

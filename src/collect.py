@@ -705,6 +705,9 @@ def _main():
         _sec_den = {i.split(".")[-1] for i in watch_secids()}
         _idx_ok = len(_uniq & _idx_den)
         _sec_ok = len(_uniq & _sec_den)
+        _write_feed_health("no_data", _valid, len(_den),
+                           _idx_ok, len(_idx_den), _sec_ok, len(_sec_den),
+                           which="本轮整轮跳过（沿用上一轮快照）")
         _which = ("指数/港股源正常、**板块源单独失效**"
                   if _idx_ok * 2 >= len(_idx_den) else "指数与板块均失效")
         _log(f"全源失效（有效 {_valid}/{len(_den)} 个标的，q 键 {len(q)} 个"
@@ -998,7 +1001,55 @@ def _main():
         _log("pending.json 写入失败")
         return "error"
     if ev: _log_events_once(ev)
+    # 成功轮也要落盘：否则面板会永远停在最后一次失败的状态上。
+    _idx_den2 = {i.split(".")[-1] for i in index_secids() + hk_secids()}
+    _sec_den2 = {i.split(".")[-1] for i in watch_secids()}
+    _write_feed_health("ok", _valid, len(_den),
+                       len(_uniq & _idx_den2), len(_idx_den2),
+                       len(_uniq & _sec_den2), len(_sec_den2))
     return "ok"
+
+FEED_HEALTH = p_state("feed_health.json")
+
+
+def _write_feed_health(status, valid, den, idx_ok, idx_den, sec_ok, sec_den, which=""):
+    """把本轮取数完整性**落盘**，供 /api/health 与面板显示。
+
+    为什么必须落盘、而不是只写日志：
+      2026-11-27 全天 firecrawl 网关 5xx。板块源失效 35 轮、因冷却放弃 506 次
+      分页。日志里每一条都写得很清楚——「已取 0/?，本轮若报无异动只代表已取的
+      0 个板块里没有」——但**读者看不到**：面板不显示、推送不提。
+      于是下午整个板块维度是瞎的，而用户以为"今天板块没异动"。
+
+      这正是本仓反复出现的同一类失败：**「没取到」被呈现成「没有」**。
+      前端的空态、涨跌榜的重叠，都是它的不同面孔。诚实的日志不等于
+      诚实的用户可见状态。
+
+    `status="no_data"` 表示本轮整轮跳过（沿用上一轮快照）；
+    `degraded` 里列出**单独失效**的那几段（指数/港股 与 板块 分开归因——
+    2026-10-27 起日志已经这么分，面板也要能分辨"板块单点故障"和"全挂"）。
+
+    写盘失败一律吞掉：这个文件是**观测**用的，不许成为采集链路的新故障点。
+    """
+    try:
+        _degraded = []
+        if idx_den and idx_ok * 2 < idx_den:
+            _degraded.append("index")
+        if sec_den and sec_ok * 2 < sec_den:
+            _degraded.append("sector")
+        M._atomic_write_json(FEED_HEALTH, {
+            "ts": int(time.time()),
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "status": status,
+            "valid": valid, "den": den,
+            "index": {"ok": idx_ok, "den": idx_den},
+            "sector": {"ok": sec_ok, "den": sec_den},
+            "degraded": _degraded,
+            "which": which,
+        }, indent=1)
+    except Exception:
+        pass
+
 
 def _maybe_stall_alert():
     """analyze 心跳超时就推一条告警进群（按天去重）。
