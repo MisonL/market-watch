@@ -1301,8 +1301,19 @@ _RANK_UNAVAILABLE = "（本轮板块源不可用，榜单已略去）"
 #
 # ⚠ 百分比可能被 Markdown 加粗（`银行 **+1.10%**`）。不加 `\*{0,2}` 这条
 # 就解析不出来 → 它不在删除集合里 → 「榜单已略去」下面仍留着一行上涨数字。
+#
+# ⚠⚠ 2026-11-27（P2，Codex 第三轮）：**必须锚定行尾**。
+# 早先没有 `$`，于是任何"名字 + 数字%"开头的句子都会被认成条目：
+#     > 风险 指数 +1.20% 后波动加大。
+#     后续观察 指数 **+1.20%** 后波动加大
+# 两句都会被读成一条「+1.20%」的涨幅条目塞进跌幅榜，把两份**正常**榜单
+# 判成矛盾、连说明一起删掉。
+# 靠"遇到 `>` 就停""含句读就跳过"这类形状规则逐条打补丁是打不完的
+# （Codex 连提三轮，每轮都能找到新变体）。判据改成：**百分比之后必须
+# 是行尾，或一段括号副注**，其余一律不是条目。
 _RANK_ITEM_RE = re.compile(
-    r"^(?P<name>.+?)\s+\*{0,2}(?P<pct>(?:[+-]\s*)?\d[\d,]*(?:\.\d+)?)\s*%\*{0,2}")
+    r"^(?P<name>.+?)\s+\*{0,2}(?P<pct>(?:[+-]\s*)?\d[\d,]*(?:\.\d+)?)\s*%\*{0,2}"
+    r"(?:\s*[（(][^）)]*[）)])?\s*$")
 
 
 def _rank_norm(line):
@@ -1322,6 +1333,22 @@ def _rank_hdr_of(line):
         if st == h or st.startswith(h):
             return h
     return None
+
+
+def _is_md_heading(st):
+    """Markdown 标题行：1–6 个 `#` 后必须紧跟空白或就是行尾。
+
+    ⚠ 不能只写 `st.startswith("#")`：模型会把榜单排成 `#1 白酒 -2.93%`、
+    `#2 银行 +1.10%`。那样 `#` 会提前结束本段扫描，排在后面的条目
+    （比如格式标准的 `银行 +1.10%`）就漏检、还留在「已略去」下面。
+    """
+    if not st.startswith("#"):
+        return False
+    n = len(st) - len(st.lstrip("#"))
+    if n > 6:
+        return False
+    rest = st[n:]
+    return rest == "" or rest[0].isspace()
 
 
 def _rank_sections(lines):
@@ -1345,20 +1372,25 @@ def _rank_sections(lines):
         st = _rank_norm(line).strip()
         if not st:
             continue                      # 段内空行：跳过，不结束本段
-        if st.startswith("**") or st.startswith(">") or st.startswith("#"):
-            # 下一个段头，或模型在榜单后接的引用块（`> 风险 指数 +1.20% 后波动加大。`）
-            # ——**本段到此为止**。不这样挡的话，那句风险提示会被 `.+? + 数字%`
-            # 认成一条「涨幅 +1.20%」的条目录进跌幅榜，于是把两份**正常**榜单
-            # 判成矛盾、连带把风险提示一起删掉（Codex 2026-11-27 离线对照复现）。
+        # 边界优先：段头 / 引用块 / Markdown 标题 → 本段到此为止。
+        # 必须排在条目匹配**之前**：`> 指数 +1.20%` 被严格正则看也是
+        # "整行只有名字和百分比"，不先挡就会当成一条 +1.20% 的涨幅条目。
+        if st.startswith("**") or st.startswith(">") or _is_md_heading(st):
             cur = None
             continue
-        if any(ch in st for ch in "。；;：:"):
-            # 带句读的是句子不是条目，同样不收（防止长句被误认成板块行）
-            continue
+        # 再试严格的整行条目匹配：命中就是条目，不管它长什么样。
+        # 这样 `白酒 +2.93%（净额：-4.6 亿）` 里那个冒号不会把它误判成句子
+        # （早先「含句读就跳过」的规则会把它整行丢掉 → 既查不出错向，
+        # 也不会被删除，留在「榜单已略去」下面继续误导）。
         m = _RANK_ITEM_RE.match(st)
         if m:
-            _pct_txt = m.group("pct").replace(" ", "").replace(",", "")
+            # 用 `re.sub(r"\s+")` 而不是 `replace(" ", "")`：
+            # 符号后可能是**全角空格**或制表符，`\s*` 会匹配到，但 replace
+            # 只处理 ASCII 空格 → `float()` 抛 ValueError → 守卫整体放弃。
+            _pct_txt = re.sub(r"\s+", "", m.group("pct")).replace(",", "")
             cur["items"].append((i, m.group("name").strip(), float(_pct_txt)))
+            continue
+        # 既不匹配条目、也不是边界：普通说明行，跳过但**不**结束本段
     return out
 
 

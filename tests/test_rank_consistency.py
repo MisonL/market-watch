@@ -284,6 +284,68 @@ AI 应用 +5.56%
     check("2.93" not in _dn_tail, f"普通条目也要删掉，实际：{_dn_tail!r}")
     check(_fb.count(A._RANK_UNAVAILABLE) == 2, "两榜都要标不可用")
 
+    # ---- Codex 第三轮（2026-11-27）指出的四处，逐条锁死 ------------------
+
+    # ⑱ 带**括号副注且副注里有冒号**的条目：`白酒 +2.93%（净额：-4.6 亿）`
+    #    早先「含句读就跳过」会把它整行丢掉 → 既查不出错向，
+    #    也不会被删除，留在「榜单已略去」下面继续误导。
+    note_colon = """**今日涨幅 TOP3**
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+白酒 +2.93%（净额：-4.6 亿）
+"""
+    why18 = A._rank_conflict(note_colon)
+    check(why18 is not None, "副注含冒号的条目也要参与判定")
+    check("白酒" in why18, f"要点名白酒，实际：{why18!r}")
+    _f18 = A._guard_rank_consistency(note_colon).split("**今日跌幅 TOP3**")[1]
+    check("2.93" not in _f18, f"副注含冒号的条目也必须被删掉，实际：{_f18!r}")
+
+    # ⑲ 带加粗百分比的**说明句**不算条目：
+    #    `后续观察 指数 **+1.20%** 后波动加大`（百分比后面还有文字）
+    bold_sentence = """**今日涨幅 TOP3**
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+白酒 -2.93%
+银行 -1.10%
+
+后续观察 指数 **+1.20%** 后波动加大
+"""
+    check(A._rank_conflict(bold_sentence) is None,
+          "带加粗百分比但后面还有文字的说明句，不许被当成条目")
+    check(A._guard_rank_consistency(bold_sentence) == bold_sentence,
+          "含说明句的正常播报必须逐字原样返回")
+
+    # ⑳ `#1 ...` 是编号条目，不是 Markdown 标题，不许截断扫描
+    numbered = """**今日涨幅 TOP3**
+#1 半导体 +15.00%
+#2 存储芯片 +13.55%
+
+**今日跌幅 TOP3**
+#1 白酒 +2.93%
+#2 银行 -1.10%
+"""
+    check(A._rank_conflict(numbered) is not None,
+          "`#1 白酒 +2.93%` 是编号条目，必须被解析并判出错向")
+    _f20 = A._guard_rank_consistency(numbered).split("**今日跌幅 TOP3**")[1]
+    check("1.10" not in _f20, f"编号条目里的 `银行 -1.10%` 也要被删掉，实际：{_f20!r}")
+
+    # ㉑ 符号后是**全角空格/制表符**时，float() 不许抛
+    weird_ws = """**今日涨幅 TOP3**
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+白酒 －\u3000 2.93 ％
+"""
+    try:
+        _s21 = A._rank_sections(weird_ws.split("\n"))
+        _d21 = [(n, p) for s in _s21 if s["text"] == A._RANK_HDR_DOWN
+                for (_, n, p) in s["items"]]
+    except ValueError as e:
+        raise SystemExit(f"  ❌ 全角空格导致 float() 抛错：{e!r}")
+    check(_d21 == [("白酒", -2.93)], f"全角空格后也要解析成 -2.93，实际 {_d21}")
+
     print(f"  ✅ {_ok} 项全部通过")
 
 
