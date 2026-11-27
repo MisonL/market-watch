@@ -2467,7 +2467,14 @@ async function render(){
       || fd.status === "no_data" || fd.status === "error";
     const anyPartial = stVals.includes("partial");
     const bad = anyFail || anyPartial || deg.length > 0;
-    const head = anyFail ? "失效" : (anyPartial ? "部分缺失" : (bad ? "不完整" : "完整"));
+    /* error（快照没写成功）的标签必须单独一档：
+       那时数据本身可能**全取到了**（states 全 ok），只是没落地。
+       显示"失效"会让读者去查数据源，而真因是写盘失败 ——
+       标签与下面告警块的文案会互相矛盾。 */
+    const head = fd.status === "error" ? "本轮未更新"
+      : anyFail ? "失效"
+      : anyPartial ? "部分缺失"
+      : (bad ? "不完整" : "完整");
     const lbl = {index:"指数/港股", sector:"板块"};
     const parts = deg.map(k=>{
       const d = fd[k] || {};
@@ -2499,7 +2506,10 @@ async function render(){
       const _body = isErr
         ? "这不是「今天没有异动」，而是「这一轮的结果没落地」。"
           + (parts.length ? "另外本轮取数本身也不全（见上）。" : "")
-        : "这时说「无异动」，只代表**已取到的那部分里**没有异动，不代表全市场没有。请把它当作「没看到」，不是「没有」。";
+        // 注意：这里是 **HTML 模板**，Markdown 的 **粗体** 不会被渲染，
+        // 会原样显示出一对星号（2026-11-28 真实浏览器里看到才发现）。
+        // 要加粗必须写 <b>。
+        : "这时说「无异动」，只代表<b>已取到的那部分里</b>没有异动，不代表全市场没有。请把它当作「没看到」，不是「没有」。";
       h += `<div class="card" style="border-color:var(--red);margin-top:10px">
         <div style="color:var(--red);font-weight:600;margin-bottom:4px">${_head}</div>
         <div style="font-size:12px;color:var(--dim)">${_body}</div>
