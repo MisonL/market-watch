@@ -1271,100 +1271,129 @@ def _advice_lines(txt, slot):
 # —— 同一个**正数**同时出现在涨幅榜和跌幅榜里。而当天科创50 +15.07%、
 # 创业板指 +11.61%、半导体 +15.00%，是科技链普涨的大行情。
 #
-# 成因：那一刻 firecrawl 网关持续 5xx，所有 `clist(b:BK*)` 板块请求
-# **0 条**返回（日志：`完全取不到（0 条）`）。AI 拿到残缺数据后仍然
-# 按模板生成了榜单，把唯一取到的「公交 +5.56%」同时塞进两个榜。
-#
-# 危害等级高于"缺失"：缺失读者知道没数据；**矛盾数据读者会信**。
-# 真实行情是半导体 +15%，播报却说"今日涨幅第一是公交 +5.56%"。
+# 成因有两层：
+#   ① 生成侧：`hot._split_boards()` 从全池两端各取三条，池子不足 6 条时
+#      两端重叠，跌的进涨幅榜、涨的进跌幅榜（已按方向分组修掉）；
+#   ② 兜底层：AI 拿到残缺数据仍按模板输出榜单，没有任何一致性检查。
+# 这里补的是 ②。 ①修好了，②仍要留着——数据源的残缺形态无法穷举。
 #
 # 判据（任一不满足即整份榜单不可信）：
 #   ① 涨幅榜每条的百分比必须 > 0
 #   ② 跌幅榜每条的百分比必须 < 0
 #   ③ 两榜不得有同名板块
 # 不满足时**两段一起**换成「（本轮板块源不可用，榜单已略去）」，
-# 而不是只删错的条目 —— 因为错的那条说明整份榜单的输入是坏的。
+# 而不是只删错的条目 —— 错的那条说明整份榜单的输入是坏的。
 _RANK_HDR_UP = "**今日涨幅 TOP3**"
 _RANK_HDR_DOWN = "**今日跌幅 TOP3**"
 _RANK_HDRS = (_RANK_HDR_UP, _RANK_HDR_DOWN)
 _RANK_UNAVAILABLE = "（本轮板块源不可用，榜单已略去）"
-# 条目行：`公交 +5.56%` / `半导体 +15.00%（+236.1 亿）` / `白酒 -4.6 亿`
-_RANK_ITEM_RE = re.compile(r"^\s*(?P<name>[^\s（(]+)\s+(?P<pct>[+-]?\d+(?:\.\d+)?)\s*%")
+
+# 条目行：`公交 +5.56%` / `半导体 +15.00%（+236.1 亿）` / `AI 应用 +5.56%`
+#
+# ⚠ 名称必须用**非贪婪 + 回溯到「空白+数字+%」**的写法。
+# 早先写 `[^\s（(]+` 会在第一个空格处截断：`AI 应用 +5.56%` 只匹配到 `AI`，
+# 整行匹配失败 → 该条目被当作"不是条目"跳过 → 它在跌幅榜里也照发不误。
+_RANK_ITEM_RE = re.compile(
+    r"^(?P<name>.+?)\s+(?P<pct>[+-]?\d[\d,]*(?:\.\d+)?)\s*%")
 
 
-def _rank_parse(txt):
-    """解析出 {段头: [(名字, 百分比)]}；段头下面的非条目行忽略。"""
-    out = {}
+def _rank_norm(line):
+    """全角符号归一。中文播报里 `＋ 5.56 ％` 很常见，不归一就解析不到。"""
+    return (line.replace("＋", "+").replace("－", "-")
+                .replace("％", "%").replace("，", ","))
+
+
+def _rank_hdr_of(line):
+    """是不是榜单段头；是则返回标准段头。
+
+    ⚠ 必须用 `startswith` 而不是整行相等：盘前兜底模板的标题带后缀
+    （`**今日涨幅 TOP3**（盘前参考价）`），整行相等会漏掉整个盘前场景。
+    """
+    st = _rank_norm(line).strip()
+    for h in _RANK_HDRS:
+        if st == h or st.startswith(h):
+            return h
+    return None
+
+
+def _rank_sections(lines):
+    """切出榜单段：[{"hdr": 行号, "text": 标准段头, "items": [(行号, 名, 百分比)]}]。
+
+    ⚠ 段内**空行不结束本段**：`_spacers()` 会在段与段之间插空行，模型也
+    可能在标题和首条之间留空行。早先这里一遇空行就收尾，于是
+    「标题 + 空行 + 公交 +5.56%」这种形态整段解析不出来，守卫形同虚设。
+    只有遇到**另一个 `**` 段头**才收尾。
+    """
+    out = []
     cur = None
-    for line in txt.split("\n"):
-        st = line.strip()
-        if st in _RANK_HDRS:
-            cur = st
-            out.setdefault(cur, [])
+    for i, line in enumerate(lines):
+        h = _rank_hdr_of(line)
+        if h:
+            cur = {"hdr": i, "text": h, "items": []}
+            out.append(cur)
             continue
+        if cur is None:
+            continue
+        st = _rank_norm(line).strip()
         if not st:
-            cur = None if cur else None
-            continue
+            continue                      # 段内空行：跳过，不结束本段
         if st.startswith("**"):
-            cur = None
+            cur = None                    # 下一个非榜单段头：本段结束
             continue
-        if cur is not None:
-            m = _RANK_ITEM_RE.match(st)
-            if m:
-                out[cur].append((m.group("name"), float(m.group("pct"))))
+        m = _RANK_ITEM_RE.match(st)
+        if m:
+            cur["items"].append(
+                (i, m.group("name").strip(), float(m.group("pct").replace(",", ""))))
     return out
 
 
 def _rank_conflict(txt):
-    """返回矛盾原因（字符串）；没有矛盾返回 None。"""
-    parsed = _rank_parse(txt)
-    if not parsed:
+    """返回矛盾原因（字符串）；没有矛盾返回 None。接受原文或已切好的行列表。"""
+    lines = txt.split("\n") if isinstance(txt, str) else txt
+    secs = _rank_sections(lines)
+    if not secs:
         return None
-    up = parsed.get(_RANK_HDR_UP) or []
-    down = parsed.get(_RANK_HDR_DOWN) or []
+    up = [x for s in secs if s["text"] == _RANK_HDR_UP for x in s["items"]]
+    down = [x for s in secs if s["text"] == _RANK_HDR_DOWN for x in s["items"]]
     if not up and not down:
         return None
-    for name, pct in up:
+    for _, name, pct in up:
         if pct <= 0:
             return f"涨幅榜里「{name}」是 {pct:+.2f}%（应为正）"
-    for name, pct in down:
+    for _, name, pct in down:
         if pct >= 0:
             return f"跌幅榜里「{name}」是 {pct:+.2f}%（应为负）"
-    both = {n for n, _ in up} & {n for n, _ in down}
+    both = {n for _, n, _ in up} & {n for _, n, _ in down}
     if both:
         return "同一个板块同时出现在涨幅榜与跌幅榜：" + "、".join(sorted(both))
     return None
 
 
 def _guard_rank_consistency(txt):
-    """涨跌榜自相矛盾时，把两段都换成「不可用」。"""
+    """涨跌榜自相矛盾时，把两段都换成「不可用」。
+
+    ⚠ 只删**条目行**，段头保留、段内其他行（说明、空行）与榜外正文原样保留。
+    早先是「删到下一个 `**` 段头为止」，会把段间空行和榜后另起的说明/风险
+    引用一起吃掉——修一个错不能顺手删掉对的内容。
+    """
     if not isinstance(txt, str) or not txt:
         return txt
-    why = _rank_conflict(txt)
+    lines = txt.split("\n")
+    why = _rank_conflict(lines)
     if not why:
         return txt
     _log(f"涨跌榜自相矛盾，已略去两段：{why}", "ERR")
+    secs = _rank_sections(lines)
+    drop = {i for s in secs for (i, _, _) in s["items"]}
+    hdr_idx = {s["hdr"] for s in secs}
     out = []
-    for line in txt.split("\n"):
-        out.append(line)
-        # 段头后紧跟的条目全部丢弃，直到下一个段头/空行之外的内容
-    # 重建：把两个段头之后、下一个 `**` 段头之前的内容替换成一句说明
-    lines = txt.split("\n")
-    res = []
-    i = 0
-    while i < len(lines):
-        st = lines[i].strip()
-        if st in _RANK_HDRS:
-            res.append(lines[i])
-            res.append(_RANK_UNAVAILABLE)
-            i += 1
-            # 吃掉本段剩余内容（直到下一个 `**` 段头或文末）
-            while i < len(lines) and not lines[i].strip().startswith("**"):
-                i += 1
+    for i, line in enumerate(lines):
+        if i in drop:
             continue
-        res.append(lines[i])
-        i += 1
-    return "\n".join(res)
+        out.append(line)
+        if i in hdr_idx:
+            out.append(_RANK_UNAVAILABLE)
+    return "\n".join(out)
 
 
 def push(t, slot=None, kind="push"):

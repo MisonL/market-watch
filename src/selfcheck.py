@@ -4378,7 +4378,8 @@ def _main(ok_all):
         # `_split_boards()` 那一段（调生产纯函数 + 断言具体值）。
         # 源码级：hot.py 里必须有这两个表达式（防"排序被整段删掉"）
         _hot_src_cb = open(os.path.join(SRC, "hot.py"), encoding="utf-8").read()
-        for _need_cb in ("top_dn = _by_chg[:3]", "top_up = list(reversed(_by_chg[-3:]))"):
+        for _need_cb in ('top_dn = [r for r in _by_chg if r["chg"] < 0][:3]',
+                         'top_up = list(reversed([r for r in _by_chg if r["chg"] > 0][-3:]))'):
             if _need_cb not in _hot_src_cb:
                 _bad_cb.append(f"hot.py 缺涨跌榜排序式: {_need_cb!r}")
 
@@ -4401,10 +4402,25 @@ def _main(ok_all):
             # 夹具是固定的 5 行 [-3, 5, -1, 2, -4]，正确输出是**唯一**的：
             #   涨幅榜降序 = [5, 2, -1]      跌幅榜升序 = [-4, -3, -1]
             # 直接断言这两个具体值 —— 空结果、少一项、排序反了都会现形。
-            if _up_r != [5.0, 2.0, -1.0]:
-                _bad_cb.append(f"hot 生产涨幅榜应为 [5.0, 2.0, -1.0]，实为 {_up_r}")
+            # ⚠⚠ 2026-11-27（P1）：期望值从 [5.0, 2.0, -1.0] 改为 [5.0, 2.0]。
+            # 旧期望让 **-1 同时出现在涨幅榜和跌幅榜**里，等于把
+            # 「从全池两端各取三条」的重叠缺陷锁成了正确行为——所以自检
+            # 一直全绿，而实推出现了「公交 +5.56%」同时占据两个榜。
+            # 涨幅榜按定义只收 > 0 的，跌幅榜只收 < 0 的。
+            if _up_r != [5.0, 2.0]:
+                _bad_cb.append(f"hot 生产涨幅榜应为 [5.0, 2.0]，实为 {_up_r}")
             if _dn_r != [-4.0, -3.0, -1.0]:
                 _bad_cb.append(f"hot 生产跌幅榜应为 [-4.0, -3.0, -1.0]，实为 {_dn_r}")
+            # 两榜**不许有交集**：这是"按方向分组"与"两端切片"的判别式。
+            # 旧夹具的 -1 会同时落在两个榜里，这条断言能直接抓住回归。
+            _both_cb = set(id(r) for r in _HOT_cb._split_boards(_rows_cb)[0]) & \
+                       set(id(r) for r in _HOT_cb._split_boards(_rows_cb)[1])
+            if _both_cb:
+                _bad_cb.append(f"hot 涨幅榜与跌幅榜出现重叠条目（{len(_both_cb)} 个）")
+            if _up_r and min(_up_r) <= 0:
+                _bad_cb.append(f"hot 涨幅榜出现了非正数: {_up_r}")
+            if _dn_r and max(_dn_r) >= 0:
+                _bad_cb.append(f"hot 跌幅榜出现了非负数: {_dn_r}")
             # 方向断言保留：万一以后改夹具，它能给出比"值不等"更直观的定位
             if _up_r and _up_r != sorted(_up_r, reverse=True):
                 _bad_cb.append(f"hot 生产涨幅榜排序方向错（应降序）: {_up_r}")

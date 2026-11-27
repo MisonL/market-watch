@@ -83,19 +83,22 @@ def main():
 
     # ② 矛盾时两段都被换成「不可用」，且**不许残留误导数字**
     fixed = A._guard_rank_consistency(REAL_BAD)
-    check("公交 +5.56%" not in fixed.split("**今日涨幅 TOP3**")[0]
-          or True, "占位")
-    # 两个段头都还在（不许整段消失，读者要知道这里本该有榜单）
     check("**今日涨幅 TOP3**" in fixed, "涨幅榜段头必须保留")
     check("**今日跌幅 TOP3**" in fixed, "跌幅榜段头必须保留")
     check(fixed.count(A._RANK_UNAVAILABLE) == 2,
           f"两段都要标不可用，实际出现 {fixed.count(A._RANK_UNAVAILABLE)} 次")
-    # 榜单里的数字必须已经消失（否则读者还是会读错）
-    _after_up = fixed.split("**今日涨幅 TOP3**")[1].split("**今日跌幅 TOP3**")[0]
-    check("5.56" not in _after_up, f"涨幅榜下的错误数字必须删掉，实际：{_after_up!r}")
-    # 正文其他部分必须完好（不能连盘面一起删）
-    check("普涨而非权重独拉" in fixed, "正文不许被误伤")
-    check("科技链短线过热" in fixed, "建议段不许被误伤")
+    # 每个榜底下**分别**断言：错误数字必须消失（原先只查了涨幅榜）
+    _up_tail = fixed.split("**今日涨幅 TOP3**")[1].split("**今日跌幅 TOP3**")[0]
+    _dn_tail = fixed.split("**今日跌幅 TOP3**")[1]
+    check("5.56" not in _up_tail, f"涨幅榜下的错误数字必须删掉，实际：{_up_tail!r}")
+    check("5.56" not in _dn_tail, f"跌幅榜下的错误数字必须删掉，实际：{_dn_tail!r}")
+    # ⚠ 榜外正文必须**逐字**保留（原先这里写的是 `... or True`，恒真，测不到任何东西）
+    check("**盘面** 普涨而非权重独拉" in fixed, "盘面段必须逐字保留")
+    check("**热点** 榜上仅公交 +5.56%（主力占比 +7.3%），题材清淡" in fixed,
+          "热点段（含那个 5.56%）必须原样保留——它不在榜单里，不该被改")
+    check("> 风险：科技链短线过热" in fixed, "建议段必须保留")
+    # 段间空行也不许被吞（原先"删到下一个 ** 为止"会吃掉它）
+    check("\n\n" in fixed or "　" in fixed, "段间空行/全角空白不许被吞")
 
     # ③ 正常榜单一个字都不动
     check(A._rank_conflict(GOOD) is None, "正常榜单不该判为矛盾")
@@ -150,6 +153,65 @@ CPO概念 +12.68%（+309.2 亿）
 """
     check(A._rank_conflict(with_note) is None, "带括号副注的正常榜单不许误报")
     check(A._guard_rank_consistency(with_note) == with_note, "带副注时原样返回")
+
+    # ---- 以下是 Codex 审查（2026-11-27）指出的漏判场景，逐条锁死 ----------
+
+    # ⑩ 段头带后缀（盘前兜底模板是 `**今日涨幅 TOP3**（盘前参考价）`）
+    #    整行相等会漏掉整个盘前场景。
+    titled = """**今日涨幅 TOP3**（盘前参考价）
+公交 +5.56%
+
+**今日跌幅 TOP3**（盘前参考价）
+公交 +5.56%
+"""
+    why10 = A._rank_conflict(titled)
+    check(why10 is not None, "段头带「（盘前参考价）」后缀时也必须判出矛盾")
+    fixed10 = A._guard_rank_consistency(titled)
+    check("5.56" not in fixed10.split("（盘前参考价）")[1].split("**今日跌幅")[0],
+          f"盘前涨幅榜下的错误数字必须删掉，实际：{fixed10!r}")
+
+    # ⑪ 标题与首条之间有空行 —— 早先一遇空行就收尾，加个空行就能绕过守卫
+    spaced = """**今日涨幅 TOP3**
+　
+公交 +5.56%
+
+**今日跌幅 TOP3**
+　
+公交 +5.56%
+"""
+    check(A._rank_conflict(spaced) is not None,
+          "段头后有空行（全角空格）时也必须判出矛盾")
+    check(A._guard_rank_consistency(spaced).count(A._RANK_UNAVAILABLE) == 2,
+          "有空行时两段仍要各自标不可用")
+
+    # ⑫ 板块名含空格（`AI 应用`、`消费风格`）—— 早先在第一个空格处截断导致整行漏判
+    spaced_name = """**今日涨幅 TOP3**
+半导体 +15.00%
+
+**今日跌幅 TOP3**
+AI 应用 +5.56%
+"""
+    why12 = A._rank_conflict(spaced_name)
+    check(why12 is not None, "板块名含空格时也要能解析并判出矛盾")
+    check("AI 应用" in why12, f"名字要完整取到（不能只剩 AI），实际：{why12!r}")
+
+    # ⑬ 全角符号（＋ － ％ ，
+    fullwidth = """**今日涨幅 TOP3**
+半导体 ＋15.00％
+
+**今日跌幅 TOP3**
+白酒 ＋2.93％
+"""
+    check(A._rank_conflict(fullwidth) is not None, "全角符号也要能解析")
+
+    # ⑭ 千分位逗号
+    thousand = """**今日涨幅 TOP3**
+半导体 +1,234.50%
+
+**今日跌幅 TOP3**
+白酒 +2.93%
+"""
+    check(A._rank_conflict(thousand) is not None, "千分位逗号也要能解析")
 
     print(f"  ✅ {_ok} 项全部通过")
 
