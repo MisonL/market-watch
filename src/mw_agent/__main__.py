@@ -535,8 +535,12 @@ _CODE_SYNC_PATS = (
     # TH 表：行首缩进 + "key": <num>,   （只认行尾是逗号或行尾，避免误伤注释）
     (re.compile(r'^(\s*"{}":\s*)(-?\d+(?:\.\d+)?)(\s*,?\s*)$', re.M), 2),
     # 调用点：threshold("key", <num>) / T('key', <num>)
+    # 也认带关键字参数的写法 threshold("key", <num>, cfg=xxx) —— collect 里
+    # 2026-11-27 起传了 cfg=（名单与阈值共用同一份配置对象）。原先这里要求
+    # 默认值后**紧跟右括号**，于是带 cfg= 的调用被跳过：同步器改了配置、
+    # 这个调用点的兜底仍停在旧数，配置缺键时触发线会静默退回旧值。
     (re.compile(r'((?:threshold|T)\(\s*["\']{}["\']\s*,\s*)'
-                r'(-?\d+(?:\.\d+)?)(\s*\))'), 2),
+                r'(-?\d+(?:\.\d+)?)(\s*(?:,\s*\w+\s*=\s*[^)]*)?\))'), 2),
 )
 
 
@@ -1425,6 +1429,43 @@ def _summary_quality(text: str) -> list:
     return _iss
 
 
+def _dropped_note(dropped) -> str:
+    """把「安全闸门剔除了什么」写成**读者能看到的一行**。
+
+    ⚠️ 2026-11-27：这件事原先只打到 stderr（`_summary_warn` 的
+    「安全闸门剔除过句子」），读者看不到。当天被剔的是：
+
+        第 2 日:PCB 主力连续第 2 日为正且守 9261（+11.85%）；
+        第1日:恒科未触 3367.15、收站 3395.38 上方第1日，假摔待明日确认；
+        100万:已证实（公告/产业链）：剑桥科技月产能约100万支…
+        6.3 万:③11/6 21:30 美国 10 月非农（预期 6.3 万、前值 2.9 万）
+
+    这些恰恰是「明天验证什么」的**触发条件**——读者拿到一份少了这些的
+    研判，会以为"今天没有观察点"，实际是被合规过滤吃掉了。
+    日志里记着，读者不知道，等于没记。
+
+    **不改闸门本身**（那套词表是多次事故迭代出来的，改判据风险远大于收益），
+    只让删除**可见**：推文明说剔了几句、涉及哪些主题。
+    这也是本仓反复出现的那一类失败的最后一道补丁——
+    「没取到 / 被删掉」都不许呈现成「没有」。
+    """
+    _items = [x for x in (dropped or []) if isinstance(x, str) and x.strip()]
+    if not _items:
+        return ""
+    # 主题 = 剔除记录里 `命中词:句子` 的命中词部分
+    _themes = []
+    for x in _items:
+        _k = x.split(":", 1)[0].strip()
+        if _k and _k not in _themes:
+            _themes.append(_k)
+    _show = "、".join(_themes[:4])
+    if len(_themes) > 4:
+        _show += f" 等 {len(_themes)} 类"
+    return (f"\n（合规过滤：本节剔除了 {len(_items)} 句"
+            + (f"，涉及「{_show}」" if _show else "")
+            + "；被剔内容不在上文，判断以上文为准）")
+
+
 def _summary_warn(text: str, dropped=None) -> list:
     """摘要**质量告警**（不抑制推送，只留痕）—— 2026-11-04 新增。
 
@@ -1561,6 +1602,11 @@ def _prepare(text: str) -> tuple[str, str]:
     except Exception as _ew:
         print(f"⚠️ 摘要质量告警自身异常（告警本轮缺失）: "
               f"{type(_ew).__name__}: {_ew}", file=sys.stderr)
+    # 剔除面必须进**推送正文**，不能只留在 stderr：读者看到的是一个
+    # 少了"明日观察点"的研判，却以为今天本来就没有。
+    _note = _dropped_note(_LAST_SAFE_DROPPED)
+    if _note:
+        text = text.rstrip() + _note
     return text, ""
 
 
@@ -2125,6 +2171,57 @@ def _gate_now(now) -> str:
     return _GATE_RUN
 
 
+_ATTEMPTS = 2
+
+# 哪些失败值得重试。**判据只有这一份**（tests/test_agent_retry.py 直接摘
+# 这段来测，避免测试自带一份会漂移的副本——Codex 2026-11-27 P3）。
+_RETRYABLE_MARKERS = ("control request timeout", "initialize",
+                      "connection reset", "connection aborted",
+                      "broken pipe", "timed out", "timeout")
+
+
+def _is_retryable(e):
+    """握手/连接/超时类才重试。
+
+    业务失败（ResultMessage.is_error）走 return 分支，不经这里；
+    鉴权失败重试也没用，一并排除——无限重试会把"真的坏了"伪装成"在忙"。
+    """
+    _m = f"{type(e).__name__}: {e}".lower()
+    return any(k in _m for k in _RETRYABLE_MARKERS)
+
+
+async def _run_with_retry(run_once, attempts=2, is_retryable=None, on_retry=None):
+    """执行 `run_once`，**瞬时**失败时重试。返回 `(stop, value)`。
+
+    `run_once` 是 async callable，返回 `(stop, value)`：
+        stop=True  → 有确定结果（正常跑完 / 业务失败），不再重试
+        stop=False → 这一轮没成，可重试
+
+    ⚠️ 为什么要有独立函数（而不是把 for 循环埋在 _run_task 里）：
+    埋在巨型函数里的重试逻辑只能靠**读源码**验证，写不出行为测试——
+    而"读源码确认写了重试"和"重试真的会触发"是两回事（本仓
+    [[market-watch-duplicated-truth-breaks-anchors]] 那类缺陷的同一个根）。
+    抽成纯异步函数后，夹具可以是任意会抛异常的小协程，断言才有判别力。
+
+    现场（2026-11-27）：17:31 `Control request timeout: initialize` 让整轮
+    rc=1、当天那次调研全丢；17:41 再跑一次就成功了。这类瞬时握手失败
+    重试一次即可，却没有任何兜底。
+    """
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+        raise ValueError(f"attempts 必须是 >=1 的整数，收到 {attempts!r}")
+    _last = None
+    for _att in range(attempts):
+        try:
+            return await run_once()
+        except Exception as _e:
+            _last = _e
+            if _att + 1 >= attempts or not (is_retryable and is_retryable(_e)):
+                raise
+            if on_retry is not None:
+                await on_retry(_att, _e)
+    raise _last          # 理论上不可达（循环内要么 return 要么 raise）
+
+
 async def _run_task(dry: bool = False):
     """任务本体。返回 `(rc, push, real)`：
 
@@ -2295,6 +2392,18 @@ async def _run_task(dry: bool = False):
 
     summary_parts: list[str] = []
     sid_out = None
+    # ⚠️ 单轮失败重试（2026-11-27 加）。
+    #
+    # 现场：17:31 那轮 `Exception: Control request timeout: initialize` ——
+    # Claude Agent SDK 起子进程时**握手超时**，整轮 rc=1，自检推「本轮调研
+    # 失败」。17:41 再跑一次就成功了。同一天 LLM 侧还有一次
+    # `rc=-15 · 预算 1s（被掐停）`。这类都是**瞬时的**，重试即可，却让
+    # 当轮产出全丢（当天实际丢了 17:31 那次的调研）。
+    #
+    # 只重试**握手/连接/超时**这一类：业务错误（ResultMessage.is_error）
+    # 走的是 return 分支，不经这里；鉴权类错误重试也没意义，一并排除。
+    # 次数上限 2（首次 + 1 次重试）——再多就该让自检报出来了，
+    # 无限重试会把「真的坏了」伪装成「在忙」。
     try:
         # 启动期构造全部纳入 try：SDK 建服务器/opts 构造任何一步崩，
         # 都回滚当日标记让 17:55 前的下一轮 hourly 触发重试。
@@ -2322,20 +2431,40 @@ async def _run_task(dry: bool = False):
         if sid:
             common["resume"] = sid
         opts = ClaudeAgentOptions(**common)
-        async for m in query(prompt=prompt, options=opts):
-            if isinstance(m, SystemMessage) and getattr(m, "subtype", "") == "init":
-                sid_out = getattr(m, "data", {}).get("session_id")
-            if isinstance(m, AssistantMessage):
-                for b in m.content:
-                    if isinstance(b, TextBlock) and b.text.strip():
-                        summary_parts.append(b.text.strip())
-            if isinstance(m, ResultMessage):
-                _save_session(sid_out)
-                if m.is_error:
-                    # 任务失败 → 回滚当日已跑标记，17:55 前的下一轮 hourly 触发
-                    # 还能重试（last_run 在任务前写入，失败不回滚 = 当天静默全跳）。
-                    _rollback_ran(_ran_marker)
-                    return 1, "ai_error", True
+        async def _once():
+            """跑一轮 query。返回 (stop, value)；stop=True 表示有确定结果。"""
+            nonlocal sid_out
+            async for m in query(prompt=prompt, options=opts):
+                if isinstance(m, SystemMessage) and getattr(m, "subtype", "") == "init":
+                    sid_out = getattr(m, "data", {}).get("session_id")
+                if isinstance(m, AssistantMessage):
+                    for b in m.content:
+                        if isinstance(b, TextBlock) and b.text.strip():
+                            summary_parts.append(b.text.strip())
+                if isinstance(m, ResultMessage):
+                    _save_session(sid_out)
+                    if m.is_error:
+                        # 任务失败 → 回滚当日已跑标记，17:55 前的下一轮 hourly
+                        # 触发还能重试（last_run 在任务前写入，失败不回滚 = 当天静默全跳）。
+                        # 这是**业务**失败，重试没意义 → stop=True 交回去。
+                        _rollback_ran(_ran_marker)
+                        return True, (1, "ai_error", True)
+            return True, None              # 正常跑完
+
+        async def _on_retry(att, err):
+            # 重试前必须清空已收片段：否则重试轮把上一轮的过程块也带进摘要，
+            # 群里会收到两轮拼在一起的正文。
+            summary_parts.clear()
+            sid_out = None
+            import asyncio as _aio
+            print(f"AI 调用失败（{type(err).__name__}: {err}），"
+                  f"第 {att + 1}/{_ATTEMPTS - 1} 次重试…", file=sys.stderr)
+            await _aio.sleep(5)
+
+        _stop, _res = await _run_with_retry(
+            _once, _ATTEMPTS, _is_retryable, _on_retry)
+        if _res is not None:
+            return _res
     except Exception:
         # ⚠️ 非正常结束（SDK 断连/循环抛异常/无 ResultMessage）同样要回滚 ——
         # 2026-10-15 复核实锤：回滚原先只挂 ResultMessage.is_error 分支，
