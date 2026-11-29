@@ -2206,12 +2206,15 @@ def api(path, q):
             # 一模一样（2026-11-28 用户报的「公交」异常正是这一类）。
             # 只透传形状正确的值：坏值当"未知"，不猜。
             _m = _d.get("_sector_meta")
-            _complete = None
+            # 透传**三态**而不是 bool（2026-11-29）：`unknown`（无法确认）
+            # 和 `partial`（确认少了）对读者是两件事，前者等下一轮、
+            # 后者要查为什么少。压成 bool 就又回到"把未知当确定"。
+            _state = None
             _total = None
             if isinstance(_m, dict):
-                _c = _m.get("complete")
-                if isinstance(_c, bool):
-                    _complete = _c
+                _s = _m.get("state")
+                if _s in ("complete", "partial", "unknown"):
+                    _state = _s
                 _t = _m.get("total")
                 if isinstance(_t, int) and not isinstance(_t, bool) and _t > 0:
                     _total = _t
@@ -2220,13 +2223,13 @@ def api(path, q):
                         _d.get("pool"), int) else None,
                     "dedup": _d.get("dedup") if isinstance(
                         _d.get("dedup"), int) else None,
-                    "complete": _complete,
+                    "sector_state": _state,
                     "total": _total,
                     "rows": _rows}
         except Exception:
             # 面板端点**永不抛**：读失败一律回空榜，让其余段照常渲染
             return {"age_sec": None, "pool": None, "dedup": None,
-                    "complete": None, "total": None,
+                    "sector_state": None, "total": None,
                     "rows": {"top_up": [], "top_dn": [], "strong": [],
                              "start": []}}
     return None
@@ -2576,14 +2579,19 @@ async function render(){
        板块**里排出来的。名单缺一大截时名次会失真，可它看起来和完整时
        一模一样 —— 2026-11-28 那个「公交同时占了涨幅榜和跌幅榜」就是这一类。
        标注放在标题行而不是脚注：读榜的人先看名次，得在同一个视线里看到限定。 */
-    const inc = boards.complete === false;
-    const incTag = inc ? "（部分名单，名次仅供参考）" : "";
+    // 三态（2026-11-29）：partial = 确认少了；unknown = 无法确认。
+    // 后者不能说成"未取全" —— 那是把"不知道"讲成"知道缺少"。
+    const inc = boards.sector_state === "partial";
+    const unk = boards.sector_state === "unknown";
+    const incTag = inc ? "（部分名单，名次仅供参考）"
+        : unk ? "（名单完整度未确认）" : "";
     h += `<div class="kv">榜单数据
-        <b class="${(stale||inc)?"err":""}">${esc(ageTxt)}</b>
+        <b class="${(stale||inc||unk)?"err":""}">${esc(ageTxt)}</b>
         <span style="font-size:11px">候选池 ${boards.pool==null?"—":boards.pool} 个板块${
           boards.dedup==null?"":`（去重后 ${boards.dedup}）`}${
           inc?` · ⚠ 板块名单未取全（服务端总数 ${boards.total==null?"?":boards.total}），`+
               "下面的名次只是在已取到的板块里排的，不代表全市场":""}${
+          unk?" · 板块名单完整度未知（服务端未声明总数），名次可能不覆盖全市场":""}${
           stale?" · 疑似过期（盘中应每 10 分钟内更新）":""}</span></div>`;
     const boardRow = (r, cls) => `<span class="chip">${esc(r.name)}
         <b class="${cls}">${r.chg>=0?"+":""}${r.chg.toFixed(2)}%</b></span>`;

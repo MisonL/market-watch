@@ -76,14 +76,23 @@ cj = _cj
 # 用模块级变量而不是把返回值改成 tuple：`tests/test_review_20261111.py` 里
 # 有多处 `_H.fetch_sectors = lambda: [dict(_row)]` 的替身，改签名会连带改
 # 一大批测试，而这里要的只是"把已经算出来的完整度带出去"。
-_LAST_SECTOR_META = {"complete": None, "total": 0}
+# `state` 三态，不是 bool（2026-11-29，codex 回归审查）：
+#   complete —— 确认取全
+#   partial  —— **确认**少了（服务端声明了总数，实到少于它）
+#   unknown  —— 无法确认（服务端没声明总数 / 一个板块都没取到）
+#
+# `sector_rows()` 的 `complete` 是 bool，它把后两种情况都判成 False。
+# 直接拿它当"不完整"用，等于把"无法确认"说成"确知取全了没有" ——
+# 而这两件事对读者完全不同：前者要等下一轮，后者要查为什么少。
+# 这个项目反复栽在"把未知呈现成确定"，这里不能再犯。
+_LAST_SECTOR_META = {"state": "unknown", "total": 0}
 
 
 def fetch_sectors():
     """拉全部行业+概念板块（含 f24=60日涨跌幅）"""
     F=("f2,f3,f6,f8,f10,f12,f14,f20,f21,f24,f62,f66,f69,f104,f105,f128,f134,f184")
     out=[]
-    _sec_meta = {"complete": True, "total": 0}
+    _sec_meta = {"state": "complete", "total": 0}
     # pz=500：行业496个/概念504个，一页取全，避免分页把请求数放大11倍
     for fs,tag in (("m:90+t:2","ind"),("m:90+t:3","con")):
         # `budget_s`：单次板块列表的总耗时上限（见 marketlib.clist 的说明）。
@@ -109,8 +118,17 @@ def fetch_sectors():
         # 但看起来和完整时一模一样。
         # 这里只负责把事实带出去，怎么展示由面板决定。
         _sec_meta["total"] += _tot or 0
-        if _complete is False and _sec_meta["complete"] is not False:
-            _sec_meta["complete"] = False
+        if not got:
+            # 一个都没取到：既不能说完整，也不能说"少了多少"
+            if _sec_meta["state"] == "complete":
+                _sec_meta["state"] = "unknown"
+        elif _complete is False:
+            # 只有"服务端声明了总数、实到少于它"才算**确认**不完整；
+            # 总数未知时只能是 unknown（clist 允许 total=None 并正常结束）
+            if _tot is not None and len(got) < _tot:
+                _sec_meta["state"] = "partial"
+            elif _sec_meta["state"] == "complete":
+                _sec_meta["state"] = "unknown"
         for x in got:
             # ⚠️ 必须判 dict。clist() 会把 diff 里的元素**原样透传**，而
             # diff 的形状由上游决定（可能是 list 含字符串/None），
