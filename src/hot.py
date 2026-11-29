@@ -71,10 +71,19 @@ def is_statistical(n):
 
 cj = _cj
 
+# 最近一次板块名单的完整度。`fetch_sectors()` 写，`analyze()` 读进结果。
+#
+# 用模块级变量而不是把返回值改成 tuple：`tests/test_review_20261111.py` 里
+# 有多处 `_H.fetch_sectors = lambda: [dict(_row)]` 的替身，改签名会连带改
+# 一大批测试，而这里要的只是"把已经算出来的完整度带出去"。
+_LAST_SECTOR_META = {"complete": None, "total": 0}
+
+
 def fetch_sectors():
     """拉全部行业+概念板块（含 f24=60日涨跌幅）"""
     F=("f2,f3,f6,f8,f10,f12,f14,f20,f21,f24,f62,f66,f69,f104,f105,f128,f134,f184")
     out=[]
+    _sec_meta = {"complete": True, "total": 0}
     # pz=500：行业496个/概念504个，一页取全，避免分页把请求数放大11倍
     for fs,tag in (("m:90+t:2","ind"),("m:90+t:3","con")):
         # `budget_s`：单次板块列表的总耗时上限（见 marketlib.clist 的说明）。
@@ -93,6 +102,15 @@ def fetch_sectors():
         # 19 次需要 127s —— 算术上就不可能取全。
         # 见 `marketlib.sector_rows` 上方的账。
         got, _tot, _complete = M.sector_rows(fs, max_pn=8)
+        # ⚠️ 2026-11-29（Codex P2）：这两个值原先被 `_` 丢弃。
+        # 后果是「今日涨幅 TOP3」可能只在**部分名单**里排名，而面板上
+        # 一个字都不说 —— 2026-11-28 用户报的「公交 +5.56% 占了涨幅和
+        # 跌幅两个榜」正是这一类：名单不完整时排出来的名次不可信，
+        # 但看起来和完整时一模一样。
+        # 这里只负责把事实带出去，怎么展示由面板决定。
+        _sec_meta["total"] += _tot or 0
+        if _complete is False and _sec_meta["complete"] is not False:
+            _sec_meta["complete"] = False
         for x in got:
             # ⚠️ 必须判 dict。clist() 会把 diff 里的元素**原样透传**，而
             # diff 的形状由上游决定（可能是 list 含字符串/None），
@@ -102,6 +120,7 @@ def fetch_sectors():
             if not isinstance(x, dict):
                 continue
             x["_tag"]=tag; out.append(x)
+    _LAST_SECTOR_META.update(_sec_meta)
     return out
 
 MEMBERS_BUDGET = 40     # members 拉取的整轮时间上限（秒）。
@@ -346,6 +365,10 @@ def analyze_cached(top=8, ttl=HOT_TTL, force=False):
         except Exception:
             pass
     r = analyze(top=max(top, 8))
+    # 板块名单完整度跟着结果走（2026-11-29）：`analyze()` 内部调的
+    # `fetch_sectors()` 已经把它算出来了，不带出来等于白算。
+    # 放在 `analyze()` 之后、写缓存之前，缓存和 API 都会带上。
+    r["_sector_meta"] = dict(_LAST_SECTOR_META)
     if r.get("pool"):
         try:
             # mem 是 set，json 不可序列化 —— 必须剥离后再写，

@@ -2199,15 +2199,34 @@ def api(path, q):
                         "stage": _r.get("stage") if isinstance(
                             _r.get("stage"), str) else None,
                     })
+            # 板块名单完整度（2026-11-29，Codex P2）：`hot.analyze_cached`
+            # 一直在算 `complete`/`total`，但从来没有人把它读出来 ——
+            # 于是"今日涨幅 TOP3"可能只是**部分名单**里的排名，而面板上
+            # 一个字都不说。名单不完整时名次不可信，可它看起来和完整时
+            # 一模一样（2026-11-28 用户报的「公交」异常正是这一类）。
+            # 只透传形状正确的值：坏值当"未知"，不猜。
+            _m = _d.get("_sector_meta")
+            _complete = None
+            _total = None
+            if isinstance(_m, dict):
+                _c = _m.get("complete")
+                if isinstance(_c, bool):
+                    _complete = _c
+                _t = _m.get("total")
+                if isinstance(_t, int) and not isinstance(_t, bool) and _t > 0:
+                    _total = _t
             return {"age_sec": _age,
                     "pool": _d.get("pool") if isinstance(
                         _d.get("pool"), int) else None,
                     "dedup": _d.get("dedup") if isinstance(
                         _d.get("dedup"), int) else None,
+                    "complete": _complete,
+                    "total": _total,
                     "rows": _rows}
         except Exception:
             # 面板端点**永不抛**：读失败一律回空榜，让其余段照常渲染
             return {"age_sec": None, "pool": None, "dedup": None,
+                    "complete": None, "total": None,
                     "rows": {"top_up": [], "top_dn": [], "strong": [],
                              "start": []}}
     return None
@@ -2553,10 +2572,18 @@ async function render(){
         : (boards.age_sec<90 ? boards.age_sec+" 秒前"
            : Math.round(boards.age_sec/60)+" 分钟前");
     const stale = boards.age_sec!=null && boards.age_sec>1200;
+    /* 名单不完整时必须说出来（2026-11-29）：`top_up`/`top_dn` 是在**已取到的
+       板块**里排出来的。名单缺一大截时名次会失真，可它看起来和完整时
+       一模一样 —— 2026-11-28 那个「公交同时占了涨幅榜和跌幅榜」就是这一类。
+       标注放在标题行而不是脚注：读榜的人先看名次，得在同一个视线里看到限定。 */
+    const inc = boards.complete === false;
+    const incTag = inc ? "（部分名单，名次仅供参考）" : "";
     h += `<div class="kv">榜单数据
-        <b class="${stale?"err":""}">${esc(ageTxt)}</b>
+        <b class="${(stale||inc)?"err":""}">${esc(ageTxt)}</b>
         <span style="font-size:11px">候选池 ${boards.pool==null?"—":boards.pool} 个板块${
           boards.dedup==null?"":`（去重后 ${boards.dedup}）`}${
+          inc?` · ⚠ 板块名单未取全（服务端总数 ${boards.total==null?"?":boards.total}），`+
+              "下面的名次只是在已取到的板块里排的，不代表全市场":""}${
           stale?" · 疑似过期（盘中应每 10 分钟内更新）":""}</span></div>`;
     const boardRow = (r, cls) => `<span class="chip">${esc(r.name)}
         <b class="${cls}">${r.chg>=0?"+":""}${r.chg.toFixed(2)}%</b></span>`;
@@ -2564,11 +2591,11 @@ async function render(){
       h += `<div class="empty">暂无榜单数据（hot_cache.json 尚未生成，或板块接口本轮不可用）</div>`;
     } else {
       if(up.length){
-        h += `<div class="kv" style="display:block">今日涨幅 TOP3
+        h += `<div class="kv" style="display:block">今日涨幅 TOP3${incTag}
             <div style="margin-top:4px">${up.slice(0,3).map(r=>boardRow(r,"err")).join("")}</div></div>`;
       }
       if(dn.length){
-        h += `<div class="kv" style="display:block">今日跌幅 TOP3
+        h += `<div class="kv" style="display:block">今日跌幅 TOP3${incTag}
             <div style="margin-top:4px">${dn.slice(0,3).map(r=>boardRow(r,"ok")).join("")}</div></div>`;
       }
       if(st.length){
