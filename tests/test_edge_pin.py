@@ -120,6 +120,54 @@ check(M._edge_args(URL) != [], "开关关掉后应该恢复钉住")
 check(M._edge_args("http://127.0.0.1:8000/x") == [], "回环地址不该钉")
 check(M._edge_args("http://localhost:8000/x") == [], "localhost 不该钉")
 
+# 9b. DoH 返回坏形状不许抛（自检当场抓到过：裸用 a.get("data")）
+#     DoH 是外部输入，json.loads 成功但结果是 list/标量完全可能。
+import json as _json
+import types as _types
+
+
+class _FakeResp:
+    def __init__(self, body):
+        self._b = body
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+import urllib.request as _ur
+
+_saved_urlopen = _ur.urlopen
+
+
+def _patch_doh(payload):
+    def _fake_urlopen(req, timeout=None):
+        return _FakeResp(_json.dumps(payload).encode())
+    _ur.urlopen = _fake_urlopen
+
+try:
+    for _payload in ([], "x", 3, {"Answer": {"a": 1}}, {"Answer": [None, "x"]},
+                     {"Answer": [{"type": 2, "data": "1.2.3.4"}]}, {}):
+        _patch_doh(_payload)
+        _r = M._resolve_via_doh(HOST)     # 抛异常即失败
+        check(_r == [], f"坏形状 {_payload!r} 应返回空而不是猜")
+
+    # 正常形状（含 CNAME + A 混排）要能取到
+    _patch_doh({"Answer": [
+        {"type": 5, "data": "a.trafficmanager.cn."},
+        {"type": 1, "data": "203.0.113.7"},
+        {"type": 1, "data": "198.18.0.9"},      # fake-IP 必须剔除
+    ]})
+    check(M._resolve_via_doh(HOST) == ["203.0.113.7"],
+          "正常 DoH 响应没解析对（或 fake-IP 没剔除）")
+finally:
+    _ur.urlopen = _saved_urlopen
+
 # 10. 钉住结果落盘：重启后继续用同一个 IP，不重新抽签
 _reset()
 M._edge_pick(HOST)

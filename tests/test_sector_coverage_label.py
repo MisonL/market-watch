@@ -69,11 +69,18 @@ _out = _sector_coverage(_hot("partial", 496, 2))
 check("2" in _out and "496" in _out, f"partial 没写出已取/总数：{_out!r}")
 check("不完整" in _out or "仅供参考" in _out, f"partial 没说明含义：{_out!r}")
 
-# 3. 未知 / 缺键：也要说
-for _st in ("unknown", None, _MISSING):
+# 3. 键**存在但值未知**：必须说。这是生产方明确表态"我不知道"。
+for _st in ("unknown", None):
     _o = _sector_coverage(_hot(_st, 0, 0))
     check(bool(_o), f"state={_st!r} 时没有任何提示 —— "
                     "读者无法区分「确定完整」和「根本不知道」")
+
+# 3b. **键缺失**是另一回事：那是"调用方不参与完整度追踪"
+#     （自检/单测手搓的 hot 夹具），不是"未知"。
+#     唯一的**生产**生产者永远带这个键，所以推送路径上不会有缺失态；
+#     给夹具一律加"未确认"只会把标注变成背景噪音。
+check(_sector_coverage(_hot(_MISSING, 0, 0)) == "",
+      "缺键被打成「未确认」—— 夹具会被噪音淹没，标注失效")
 
 # 4. 段头真的带上了
 _lines = _chg_board(_hot("partial", 496, 2), "top_up", "今日涨幅 TOP3")

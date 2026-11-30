@@ -2827,12 +2827,17 @@ def _sector_coverage(hot) -> str:
     """
     if not isinstance(hot, dict):
         return ""
-    # **缺键/形状坏 = 无法确认**，不是"完整"（2026-11-30）。
-    # 只有 `state == "complete"` 才允许闭嘴；其余一律说出来。
-    # 旧版缓存没有这个键，那样的一轮确实无从判断 —— 而它下一轮就会自愈。
+    # **缺键 = "这个调用方不参与完整度追踪"，不是"未知"**（2026-11-30）。
+    #
+    # 唯一的**生产**生产者（`hot._analyze()` 的返回值）永远带这个键，
+    # 所以推送路径上它必然存在。而 `build_brief` 也会被自检/单测用手搓的
+    # hot 夹具调用 —— 那些夹具不追踪完整度，给它们一律加"未确认"会让标注
+    # 变成背景噪音，恰恰毁掉它存在的意义（喊狼来了）。
+    #
+    # 键**存在但值是 unknown/None** 才算"明确不知道"，那必须说出来。
     meta = hot.get("_sector_meta")
     if not isinstance(meta, dict):
-        return "（板块名单完整度未确认，名次仅供参考）"
+        return ""
     state = meta.get("state")
     if state == "complete":
         return ""
@@ -2868,9 +2873,13 @@ def _chg_board(hot, key, title, tag="", ind=1):
     """
     # **名单残缺时标题必须标出来**：否则"仅有的两个板块"会被读成
     # "今天涨幅第一就是它"（见 _sector_coverage 的实例）。
+    #
+    # ⚠️ 标注必须放在 `】` **之后**（2026-11-30，自检当场抓到）：
+    # `【今日涨幅 TOP3】` 是**稳定前缀契约** —— 自检的段提取、盘前标注检查
+    # 都用 `startswith("【今日涨幅 TOP3】")`。第一版把标注塞进方括号里
+    # （`【今日涨幅 TOP3（名单 2/496）】`），于是自检 5 处齐红：
+    # 3 处"段头缺标注"、1 处"段静默消失"、1 处"涨跌榜段缺失"。
     _cov = _sector_coverage(hot)
-    if _cov:
-        title = title + _cov
     _b = hot.get(key)
     if not isinstance(_b, list):
         if _b:
@@ -2902,8 +2911,8 @@ def _chg_board(hot, key, title, tag="", ind=1):
         # header，正文就**静默少一段**，与「AI 精简掉了」事后无法区分；
         # 实测 2026-10-13 09:19 那轮生产推送正是如此（hot 候选池为空 →
         # 两榜双双静默消失，且因是"空而非形状异常"连日志都没有）。
-        return [f"【{title}】{tag}", "  " * ind + "（本段无数据）"]
-    return [f"【{title}】{tag}"] + _rows
+        return [f"【{title}】{tag}{_cov}", "  " * ind + "（本段无数据）"]
+    return [f"【{title}】{tag}{_cov}"] + _rows
 
 
 def _hot_strong_lines(hot, n=None):

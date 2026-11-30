@@ -4314,8 +4314,20 @@ def _resolve_via_doh(host: str) -> list[str]:
                 d = json.loads(r.read().decode("utf-8", "replace"))
         except Exception:
             continue
+        # **形状必须逐层守**（2026-11-30，自检当场抓到）：DoH 是外部输入，
+        # `json.loads` 能成功但结果是 list/标量，`Answer` 也可能是 dict 而不是
+        # list（那样 for 出来的是**键名字符串**，`a.get` 直接 AttributeError）。
+        # 与 `proxy_json`/`firecrawl_json`/`cj` 同一判据：非预期形状当失败处理，
+        # 不猜。异常会冒到 `_resolve_edges` 的调用方 —— 而那是热点主路径。
+        if not isinstance(d, dict):
+            continue
+        _ans = d.get("Answer")
+        if not isinstance(_ans, list):
+            continue
         out = []
-        for a in (d.get("Answer") or []):
+        for a in _ans:
+            if not isinstance(a, dict):
+                continue
             # type 1 = A 记录；CNAME 链（type 5）跳过，它的 A 记录也在同一个
             # Answer 数组里
             if a.get("type") == 1:

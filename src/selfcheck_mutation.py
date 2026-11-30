@@ -2437,7 +2437,9 @@ MUTANTS = [
     # 那个兜底删掉，检查项必须抓到。
     ("board-empty-marker-gone",
      "analyze.py",
-     '        return [f"【{title}】{tag}", "  " * ind + "（本段无数据）"]',
+     # `{_cov}` 是 2026-11-30 加的"板块名单完整度"标注（`】` 之后）。
+     # 改源码时锚点必须逐字同步，否则变异体失配、自检报"锚点漂移"。
+     '        return [f"【{title}】{tag}{_cov}", "  " * ind + "（本段无数据）"]',
      '        return []  # 注入：空数据时整段静默消失',
      "[涨跌榜] 空数据（候选池空）时两段必须带「本段无数据」标注，不许静默消失",
      "段静默消失（应渲染段头+本段无数据）"),
@@ -2862,8 +2864,8 @@ MUTANTS = [
     # 当成"今天涨这么多"。与 [[market-watch-premarket-tag-coverage]] 同型。
     ("board-no-premarket-tag",
      "analyze.py",
-     '    return [f"【{title}】{tag}"] + _rows',
-     '    return [f"【{title}】"] + _rows  # 注入：涨跌榜丢掉盘前标注',
+     '    return [f"【{title}】{tag}{_cov}"] + _rows',
+     '    return [f"【{title}】{_cov}"] + _rows  # 注入：涨跌榜丢掉盘前标注',
      "[涨跌榜] 盘前涨跌榜段头必须带「（盘前参考价）」标注",
      "盘前涨跌榜段头缺标注"),
 

@@ -4156,11 +4156,18 @@ def _main(ok_all):
             _restore_cb()
 
         def _board_lines(txt, hdr):
-            """取 hdr 段头之后连续的非空、非段头行。"""
+            """取 hdr 段头之后连续的非空、非段头行。
+
+            ⚠️ 段头用**前缀**匹配，不能用整行相等（2026-11-30）。
+            段头行现在会在 `】` 之后附带"板块名单完整度"标注
+            （`_sector_coverage`：名单残缺时名次不可信，必须说出来），
+            整行相等会把它判成"段缺失" —— 实测当场 5 处齐红。
+            前缀 `【今日涨幅 TOP3】` 本身是稳定契约，其余消费者
+            （盘前标注检查、空段检查）也都按前缀匹配。
+            """
             ls = txt.split("\n")
-            try:
-                i = ls.index(hdr)
-            except ValueError:
+            i = next((k for k, x in enumerate(ls) if x.startswith(hdr)), None)
+            if i is None:
                 return None
             out = []
             for x in ls[i + 1:]:
