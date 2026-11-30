@@ -2805,6 +2805,50 @@ def premarket_tags(slot, now):
     return "（盘中价）", "（盘中价）"
 
 
+def _sector_coverage(hot) -> str:
+    """"板块名单完整度"的一句话标注；完整时返回空串（不占版面）。
+
+    ⚠⚠ 2026-11-30（用户实报）：13:33 那条推送里
+
+        关注板块：存储芯片 +5.21%（+69.7 亿）、半导体 +4.85%（+82.2 亿）…
+        今日涨幅 TOP3：保健品 +2.24%
+
+    同一条消息里两套数据自相矛盾 —— 而真相是：那一轮 `clist(m:90+t:3)`
+    **完全取不到（0 条）**、行业只取到 2 条，候选池 pool=2，于是
+    "涨幅第一"其实只是"仅有的两个板块里较高的那个"。可推送里一个字都没说，
+    读者会认为今天涨幅第一就是 2.24%，而关注板块里躺着 +5.21%。
+
+    `hot["_sector_meta"]` 是 2026-11-29 就加好的（state/total），
+    但**只有面板用了它，推送文案一次都没读** —— 用户真正看的是推送。
+    这是"加了机制没接上消费端"的第四次，所以这次把标注放进渲染器本身，
+    而不是指望调用方记得传。
+
+    返回形如 `（板块名单 2/496，名次不完整）`；`complete` 时返回 `""`。
+    """
+    if not isinstance(hot, dict):
+        return ""
+    # **缺键/形状坏 = 无法确认**，不是"完整"（2026-11-30）。
+    # 只有 `state == "complete"` 才允许闭嘴；其余一律说出来。
+    # 旧版缓存没有这个键，那样的一轮确实无从判断 —— 而它下一轮就会自愈。
+    meta = hot.get("_sector_meta")
+    if not isinstance(meta, dict):
+        return "（板块名单完整度未确认，名次仅供参考）"
+    state = meta.get("state")
+    if state == "complete":
+        return ""
+    if state == "partial":
+        total = meta.get("total") or 0
+        got = hot.get("pool")
+        if isinstance(got, int) and got > 0 and total:
+            # 「仅取到」而不是裸的 `N/M`：分母是**回话了的那些源**声明的总数，
+            # 完全没回话的源贡献不了分母，所以这只是下限。
+            # 写法上让"我们只拿到这么点"成为主语，避免被读成"全市场就这么多"。
+            return f"（仅取到 {got}/{total} 个板块，名次不完整）"
+        return "（板块名单不完整，名次仅供参考）"
+    # unknown / 缺键：不知道更要说出来，否则和"确定完整"长得一样
+    return "（板块名单完整度未确认，名次仅供参考）"
+
+
 def _chg_board(hot, key, title, tag="", ind=1):
     """把 `hot[key]`（涨跌榜 TOP3）渲染成 brief 的行，追加进 hot 之外。
 
@@ -2822,6 +2866,11 @@ def _chg_board(hot, key, title, tag="", ind=1):
     守卫与 strong/start 同型（容器 + 元素都是磁盘缓存来的）：旧版本
     hot_cache / 手工编辑会让 top_up 变 str/int/None，或元素缺键/非 dict。
     """
+    # **名单残缺时标题必须标出来**：否则"仅有的两个板块"会被读成
+    # "今天涨幅第一就是它"（见 _sector_coverage 的实例）。
+    _cov = _sector_coverage(hot)
+    if _cov:
+        title = title + _cov
     _b = hot.get(key)
     if not isinstance(_b, list):
         if _b:
@@ -3638,7 +3687,9 @@ def build_brief(q, sg, hits, now, hot=None, slot=None):
         _sl, _sbad = _hot_strong_lines(hot, n)
         if _sl:
             L.append("")
-            L.append(f"【市场热点 TOP{n}】(算法选出，非固定列表)")
+            # 名单残缺时说清楚（同 _chg_board 的理由）：pool=2 时"算法选出
+            # 的前 2 名"会被读成"全市场只有这两个热点"。
+            L.append(f"【市场热点 TOP{n}】(算法选出，非固定列表){_sector_coverage(hot)}")
             L.extend(_sl)
         _hot_bad += _sbad
         # ⚠️ 启动榜必须放在**热点榜判断之外**（与下面涨跌榜同款，2026-10-13
