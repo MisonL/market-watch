@@ -3056,10 +3056,17 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
         try:
             # 加进程级超时：--max-time 覆盖不了 DNS 卡死，子进程挂住会让
             # 整轮 cron 永不退出（上一轮未结束，acquire_lock 又会一直跳过）
+            # `--resolve`：把本次请求钉到固定边缘 IP（见文件头「边缘 IP 钉住」
+            # 一节）。URL 里仍然是域名，所以 Host/SNI/证书校验全不变。
+            # 拿不到候选时 `_edge_args` 返回空列表 —— 行为与原先完全一致。
             r = subprocess.run(["curl","-s","--compressed","-A",UA,
-                "-H",f"Referer: {ref}",url,"--max-time",str(timeout)],
+                "-H",f"Referer: {ref}",url,"--max-time",str(timeout)]
+                + _edge_args(url),
                 capture_output=True, text=True, timeout=timeout + 5)
             if not r.stdout.strip():
+                # **连接级失败**才轮换边缘（见 _edge_fail 的边界说明）：
+                # 空响应 = rc!=0 / 被 reset / 超时，正是"这台边缘不行"。
+                _edge_fail(url)
                 raise ValueError("empty")
             d = json.loads(r.stdout)
             # ⚠️ 形状校验，与 proxy_json / firecrawl_json 同一判据。
@@ -3072,6 +3079,7 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
             if not isinstance(d, dict):
                 raise ValueError(f"非对象 JSON: {type(d).__name__}")
             RL.ok()
+            _edge_ok(url)          # 这台边缘可用：保持钉住
             if host: _clear_dead(host)
             return d
         except Exception as _e:
@@ -4205,6 +4213,249 @@ def _host_of(url):
         return url.split("//", 1)[1].split("/", 1)[0]
     except Exception:
         return url
+
+# ==========================================================================
+# 边缘 IP 钉住与失效切换（2026-11-30）
+# --------------------------------------------------------------------------
+# 起因：同事给的现场经验 ——「直接访问域名就容易风控，定死一个边缘 IP 到
+# host，挂了就换」。这条与本文件的实测完全对得上：
+#
+#   本文件 2026-10-22 那轮扫描的结论是「拦截发生在 TLS 层/SNI 侧」、
+#   「封禁是按『主机 × 端点 × 协议』三元组生效」，而 2026-11-10 又实测到
+#   「push2 的 HTTPS 已解除封锁」—— 同一台主机、同一个协议，两种结论。
+#
+# 那只剩一个解释：**同一个域名的多个边缘 IP 状态不一致**，而每条 `curl`
+# 都是一次全新的 DNS 查询，于是每轮落到哪台边缘是随机的。这解释了
+# 全部反常现象：
+#
+#   · 逐主机 × 逐端点 × 协议扫描出"矩阵式"结果（不是整体封、也不是不封）
+#   · 同一天 09:57 起 push2test「全端点 000 不可达」，而前一刻还是 8/8
+#   · clist 在 HTTP 下"全部被拒" —— 那不是端点级封锁，而是当时抽到的
+#     那几台边缘拒了它
+#
+# 所以修法不是"换域名/换协议"，而是把边缘固定下来：
+#
+#   1. 解析出该域名的全部 A 记录（候选边缘）
+#   2. **钉住一个**，用 `curl --resolve host:port:ip` 强制连它
+#      （URL 里仍是域名，所以 Host 头、SNI、证书校验全都不变 ——
+#       这一点很重要：换成裸 IP 直连会立刻因 SNI/证书不匹配而失败，
+#       而 `--resolve` 只改"连哪台"，不改"我是谁"）
+#   3. 连续失败到阈值就**换下一个候选**；候选耗尽则重新解析
+#   4. 钉住结果落盘，重启后继续用同一个 IP（否则重启就等于重新抽奖）
+#
+# ⚠️ 边界（必须写清，否则会被当成"万能解"):
+#   · 它解决的是**边缘不一致**，不解决限频。真正限频时换 IP 只会更快被封,
+#     所以限流（RL）与这里的换 IP 是两个独立机制，不能互相顶替。
+#   · 它**不改变 SNI**。若上游真按域名在 TLS 层拦，`--resolve` 无效 ——
+#     那种情况只能走明文 HTTP 或代理（本文件已有这两条路）。
+#   · 因此它是**锦上添花的一层**：拿不到/用不上时，行为与原先完全一致。
+EDGE_PIN_FILE = p_cache("edge_pins.json")
+#: 同一个 IP 连续失败几次才换。取 2：一次失败可能是抖动，
+#: 两次就换 —— 而换的成本只是一次 `--resolve` 参数变化，几乎为零。
+EDGE_FAILS_TO_ROTATE = 2
+#: 候选上限。5 个够覆盖常见 CDN 边缘数，又不会让失败重试放大成 5 倍流量。
+EDGE_MAX_CANDIDATES = 5
+#: 候选列表的保鲜期：超过就重新解析（边缘会变，钉太死反而钉在死 IP 上）。
+EDGE_REFRESH_S = 6 * 3600
+
+
+def _edge_load() -> dict:
+    try:
+        with open(EDGE_PIN_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _edge_save(d: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(EDGE_PIN_FILE), exist_ok=True)
+        tmp = EDGE_PIN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, EDGE_PIN_FILE)
+    except Exception:
+        pass          # 落盘失败不影响本轮，只是下次重启要重新抽签
+
+
+#: 代理工具的 fake-IP 网段（Clash/Surge 默认 `198.18.0.1/16`，
+#: 部分工具用 `240.0.0.0/4`）。这些地址**不是真实边缘**，
+#: 而是本机代理自建的映射。把它们钉住是有害的：
+#: fake-IP 映射随代理会话变化，跨重启沿用旧映射会把请求
+#: 送到**错误的域名**上去（同一个 198.18.x.x 昨天指向东财、今天可能指向别的）。
+_FAKE_IP_NETS = ("198.18.", "198.19.", "240.", "127.", "0.")
+
+
+def _is_fake_ip(ip: str) -> bool:
+    return any(ip.startswith(p) for p in _FAKE_IP_NETS)
+
+
+def _resolve_via_doh(host: str) -> list[str]:
+    """经 DoH 拿**真实** A 记录（可选，`MW_EDGE_DOH=1` 开启）。
+
+    为什么需要这条路：本机若跑着 fake-IP 模式的透明代理，**连外部 DNS
+    的 UDP/53 都会被劫持**（实测 `dig @223.5.5.5` 与 `@8.8.8.8` 都返回
+    同一批 `198.18.x.x`）。那种环境下系统解析永远拿不到真实边缘，
+    `--resolve` 也就无对象可钉。DoH 走 443，绕开了这层劫持。
+    """
+    import urllib.request
+
+    for url in (
+        f"https://223.5.5.5/resolve?name={host}&type=A",
+        f"https://1.1.1.1/dns-query?name={host}&type=A",
+    ):
+        try:
+            req = urllib.request.Request(url, headers={
+                "accept": "application/dns-json",
+                "user-agent": UA,
+            })
+            with urllib.request.urlopen(req, timeout=6) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            continue
+        out = []
+        for a in (d.get("Answer") or []):
+            # type 1 = A 记录；CNAME 链（type 5）跳过，它的 A 记录也在同一个
+            # Answer 数组里
+            if a.get("type") == 1:
+                ip = str(a.get("data") or "")
+                if ip and not _is_fake_ip(ip) and ip not in out:
+                    out.append(ip)
+        if out:
+            return out[:EDGE_MAX_CANDIDATES]
+    return []
+
+
+def _resolve_edges(host: str) -> list[str]:
+    """解析域名的全部 A 记录；**剔除代理的 fake-IP**。
+
+    ⚠️ 用 `getaddrinfo` 而不是 `gethostbyname`：后者只回一条，
+    而我们要的正是"全部候选"。
+
+    ⚠⚠ fake-IP 必须剔除（2026-11-30，实测）：本机跑 fake-IP 模式的
+    透明代理时，`getaddrinfo` 对每个域名只返回**一个** `198.18.x.x`。
+    把它钉住看着"稳定"，实则把代理的临时映射固化到了磁盘上 ——
+    重启后同一地址可能已指向另一个域名。剔除之后返回空列表，
+    `_edge_args` 随之返回空参数，**行为退回到与原先完全一致**。
+    """
+    import socket
+
+    out: list[str] = []
+    if os.environ.get("MW_EDGE_DOH") == "1":
+        out = _resolve_via_doh(host)
+    if not out:
+        try:
+            for fam, _t, _p, _c, sa in socket.getaddrinfo(host, None):
+                if fam != socket.AF_INET:
+                    continue       # 只要 IPv4：`--resolve` 配 AAAA 要另写参数
+                ip = sa[0]
+                if _is_fake_ip(ip):
+                    continue       # 代理的 fake-IP，见上方注释
+                if ip not in out:
+                    out.append(ip)
+        except Exception:
+            return []
+    return out[:EDGE_MAX_CANDIDATES]
+
+
+def _edge_pick(host: str, now: float | None = None) -> str | None:
+    """取该主机当前钉住的 IP；没有就解析一批并钉第一个。"""
+    if not host:
+        return None
+    now = time.time() if now is None else now
+    d = _edge_load()
+    e = d.get(host)
+    if not isinstance(e, dict):
+        e = {}
+    cands = e.get("cands")
+    if not (isinstance(cands, list) and cands and
+            now - float(e.get("resolved_at") or 0) < EDGE_REFRESH_S):
+        cands = _resolve_edges(host)
+        if not cands:
+            return None            # 解析不出来：不钉，行为与原先一致
+        e["cands"] = cands
+        e["resolved_at"] = now
+        e["idx"] = 0
+        e["fails"] = 0
+        d[host] = e
+        _edge_save(d)
+    idx = int(e.get("idx") or 0)
+    if not (0 <= idx < len(cands)):
+        idx = 0
+    return cands[idx]
+
+
+def _edge_args(url: str) -> list[str]:
+    """给 `curl` 拼 `--resolve`，把本次请求钉到固定边缘上。
+
+    **拿不到就返回空列表** —— 调用方无条件拼接，所以"不钉"必须是无害的。
+    """
+    if os.environ.get("MW_EDGE_PIN", "1") == "0":
+        return []                  # 应急开关：怀疑钉错 IP 时一键退回系统解析
+    # ⚠️ `_host_of()` 在 URL 带端口时**会把端口一起返回**
+    # （实测 `https://h:8443/x` -> `"h:8443"`）。直接用会拼出
+    # `h:8443:8443:ip` 这种四段参数，curl 直接报错 —— 而那是**静默变坏**：
+    # 所有请求都会失败，看起来像"上游全挂"。这里显式拆出端口。
+    hostport = _host_of(url)
+    if not hostport:
+        return []
+    host, _, host_port = hostport.partition(":")
+    if not host:
+        return []
+    # 本地/回环地址不用钉（测试夹具、代理）
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return []
+    ip = _edge_pick(host)
+    if not ip:
+        return []
+    port = int(host_port) if host_port.isdigit() else (
+        443 if url.startswith("https://") else 80)
+    return ["--resolve", f"{host}:{port}:{ip}"]
+
+
+def _edge_ok(url: str) -> None:
+    """请求成功：清零失败计数，保持钉住。"""
+    host = _host_of(url)
+    if not host:
+        return
+    d = _edge_load()
+    e = d.get(host)
+    if isinstance(e, dict) and e.get("fails"):
+        e["fails"] = 0
+        d[host] = e
+        _edge_save(d)
+
+
+def _edge_fail(url: str) -> None:
+    """请求失败：累计；到阈值就换下一个候选。
+
+    ⚠️ 只在**连接级失败**上调用（空响应/非 JSON/超时/rc!=0）。
+    403/429 这类"服务端明确回话"的不算 —— 那是限流或封端点，
+    换 IP 只会让情况更糟（见文件头注释的边界）。
+    """
+    host = _host_of(url)
+    if not host:
+        return
+    d = _edge_load()
+    e = d.get(host)
+    if not isinstance(e, dict):
+        return                     # 没钉过，无需记录
+    cands = e.get("cands")
+    if not isinstance(cands, list) or not cands:
+        return
+    e["fails"] = int(e.get("fails") or 0) + 1
+    if e["fails"] >= EDGE_FAILS_TO_ROTATE:
+        e["idx"] = (int(e.get("idx") or 0) + 1) % len(cands)
+        e["fails"] = 0
+        # 轮回到第一台说明全都试过一轮：把候选作废，下次重新解析
+        if int(e["idx"]) == 0:
+            e["resolved_at"] = 0
+        log(f"边缘 IP 切换 {host} -> {cands[int(e['idx'])]}"
+             f"（连续 {EDGE_FAILS_TO_ROTATE} 次连接失败）")
+    d[host] = e
+    _edge_save(d)
+
 
 def _host_key(url):
     """健康度/判死的键：**协议 + 主机名**。与 `_host_of()` 分工。
