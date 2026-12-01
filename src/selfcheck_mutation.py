@@ -191,8 +191,12 @@ MUTANTS = [
      # 改成 `_host_key(url)` 后，兜底必须传 `_bare_host`（见该处长注释）
      # —— 旧锚在源码里已经找不到，回归会报「锚点未匹配」（假漏网）。
      # 注入语义不变：把兜底调用换成 `return None`。
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):\n        return None  # 注入：兜底链断",
+     # ⚠️ 2026-12-01：锚点再同步一次。该早退分支里现在先记一次站点连击
+     # （`_site_strike`，见站点级短路那节），然后才调兜底 —— 旧锚只到
+     # `return _fallback_get(...)` 一行，与源码不再逐字一致。
+     # 注入语义不变：把兜底调用换成 `return None`。
+     "if _bare_host:\n            _site_strike(_bare_host)\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
+     "if _bare_host:\n            _site_strike(_bare_host)\n        return None  # 注入：兜底链断",
      "cj() 的 _host_dead 早退分支兜底调用被切断",
      "兜底链断"),
 

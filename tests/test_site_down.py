@@ -49,16 +49,17 @@ check(M._site_of("qt.gtimg.cn") == "gtimg.cn", "腾讯应归到 gtimg.cn")
 check(M._site_of("") == "" and M._site_of("localhost") == "",
       "空/无点域名不该编造站点")
 
-# 2. 未达阈值前不判死（单台抖动不该连累整个站点）
+# 2. 只有一台主机失败时**不**判站点不可达（那是主机级，由主机熔断负责）
 M._SITE_STRIKES.clear()
-for _ in range(M.SITE_FAIL_STRIKES - 1):
-    M._site_strike(H1)
-check(not M._site_down(H1), "未达阈值就判站点不可达，太激进")
-check(not M._site_down(H2), "同站点另一台不该受未达阈值的影响")
+for _ in range(20):
+    M._site_strike(H1)          # 同一台反复失败
+check(not M._site_down(H1),
+      f"单台主机失败 {20} 次就判站点不可达 —— 单台故障该由主机级熔断处理，"
+      "连累同站其它主机是误伤")
 
-# 3. 达阈值后，**同站点的另一台**也被短路（这是核心价值）
-M._site_strike(H1)
-check(M._site_down(H1), "达阈值后仍判可达")
+# 3. **第二台不同主机**也失败 -> 判定站点不可达（今天的形态：两台同时 000）
+M._site_strike(H2)
+check(M._site_down(H1), "两台不同主机都失败后仍判可达")
 check(M._site_down(H2),
       "同站点另一台没被短路 —— 那它就还会被逐页重试，正是要避免的")
 
@@ -71,8 +72,8 @@ check(not M._site_down(H1), "主机成功后站点连击没清零")
 
 # 6. 短路时必须返回 SITE_DOWN 哨兵（不是空 dict、不是 None）
 M._SITE_STRIKES.clear()
-for _ in range(M.SITE_FAIL_STRIKES):
-    M._site_strike(H1)
+M._site_strike(H1)
+M._site_strike(H2)
 _r = M.cj(f"https://{H1}/api/qt/clist/get?pn=1")
 check(_r is M.SITE_DOWN,
       f"站点不可达时返回了 {type(_r).__name__} 而不是 SITE_DOWN 哨兵 —— "

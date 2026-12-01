@@ -76,12 +76,31 @@ _n_mark = sum(1 for _ln in _ml.split("\n")
 check(_n_mark ==2,
  f"_fallback_get的兜底成功路径只有 {_n_mark}处打了标记（应为2："
  f"代理 +firecrawl）——漏掉的那条数据仍会被当成「直连通」")
+# ⚠️ 2026-12-01：搜索范围必须**限定在 `_fallback_get` 函数体内**。
+#
+# 原实现 `_ml.find("_proxy_fallback_log_once(host)")` 命中的是**函数定义行**
+# （`def _proxy_fallback_log_once(host):`），于是窗口从定义处开始、延伸到
+# 全文里第一个 `return _d`。而 `cj()` 底部新增了一行 `return _d`
+# （兜底失败时记站点连击），位置在 `_fallback_get` **之前** ——
+# 窗口被截断成空的，这条断言就红成"那条兜底路径没打标记"。
+#
+# 红的原因与它想守的东西（"两条兜底路径都打标记"）无关，是定位方式太脆。
+# 改成先切出函数体再找锚点。
+_FB_START = _ml.find("def _fallback_get(")
+check(_FB_START > 0, "找不到 `def _fallback_get(`（结构变了）")
+_FB_END = _ml.find("\ndef ", _FB_START + 1)
+if _FB_END < 0:
+	_FB_END = len(_ml)
+_FB_BODY = _ml[_FB_START:_FB_END]
+check(_FB_BODY.count("_fb_mark(host)") == 2,
+      f"`_fallback_get` 里只有 {_FB_BODY.count('_fb_mark(host)')} 处打标记"
+      f"（应为 2：代理 + firecrawl）")
 for _anchor in ("_proxy_fallback_log_once(host)", '"fcfallback"'):
-	_i = _ml.find(_anchor)
-	check(_i >0, f"找不到兜底锚点 {_anchor!r}（结构变了）")
+	_i = _FB_BODY.find(_anchor)
+	check(_i > 0, f"`_fallback_get` 里找不到兜底锚点 {_anchor!r}（结构变了）")
 	#窗口：到该段**第一次** `return _d`为止（标记必须出现在它之前）
-	_end = _ml.find("return _d", _i)
-	_win = _ml[_i:_end] if _end > _i else _ml[_i:_i +2000]
+	_end = _FB_BODY.find("return _d", _i)
+	_win = _FB_BODY[_i:_end] if _end > _i else _FB_BODY[_i:_i + 2000]
 	check("_fb_mark(host)" in _win,
 	      f"{_anchor}那条兜底路径没打标记（该路径的数据会被当成直连通）")
 

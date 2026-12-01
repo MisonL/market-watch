@@ -1949,11 +1949,19 @@ _HALF_OPEN_TRIED = set()
 #   · 进程级最短命，进程一退就忘了 —— 下一轮（新进程）重新试，自愈及时
 #   · 落盘会让一次瞬时封禁变成跨进程的长时间盲区（`DEAD_TTL` 那次教训）
 #   · 代价上限是"本次进程内该站点数据缺失"，而它本来就取不到
-_SITE_STRIKES: dict[str, int] = {}
-#: 连续几次跨主机失败才判定站点不可达。取 4：
-#: 一轮 `clist` 至少试 2 台主机，两次失败 = 两台都挂过一次；
-#: 取 4 让它跨过"单台抖动 -> 换台成功"的正常路径。
-SITE_FAIL_STRIKES = 4
+#: {站点: {"hosts": {失败过的主机: 次数}, "total": 总失败次数}}
+#:
+#: ⚠️ 2026-12-01 修订：原先只记 total 一个数，判据是"总失败 >= 4"。
+#: 但生产上失败的 `cj()` 调用 99% 走的是"主机判死 -> 直接 _fallback_get"
+#: 快路径，根本不进重试循环 —— 于是 `_site_strike` 几乎永远不被调用，
+#: 站点级短路在一整天的东财封禁里**一次都没触发**（实测日志 0 条）。
+#: 改成判死早退也累计，且判定用"**至少 2 台不同主机**都失败"：
+#: 单台判死是主机级问题（主机熔断管），不该连累同站其它主机；
+#: 两台都失败才是"站点/出口不可达"的强信号（今天两台同时 000）。
+_SITE_STRIKES: dict[str, dict] = {}
+#: 需要至少几台**不同**主机失败才判定站点不可达。取 2：一台失败的场景
+#: 由主机级熔断负责，这里不管；两台 = 排除单台故障的可能。
+SITE_Fail_HOSTS = 2
 
 
 def _site_of(host: str) -> str:
@@ -1970,26 +1978,44 @@ def _site_of(host: str) -> str:
 
 
 def _site_down(host: str) -> bool:
-    """该主机所属站点是否已被本轮判定为不可达。"""
+    """该主机所属站点是否已被判定为不可达（至少 2 台不同主机失败过）。"""
     k = _site_of(host)
-    return bool(k) and _SITE_STRIKES.get(k, 0) >= SITE_FAIL_STRIKES
+    e = _SITE_STRIKES.get(k)
+    if not isinstance(e, dict):
+        return False
+    hosts = e.get("hosts")
+    return isinstance(hosts, dict) and len(hosts) >= SITE_Fail_HOSTS
 
 
 def _site_strike(host: str) -> None:
-    """记一次跨主机失败；到阈值时留一条**可发现**的日志。
+    """记一次跨主机失败；**不同主机到 2 台**时判定站点不可达。
 
     ⚠️ 必须留痕：否则"整个站点本轮不再请求"会表现为**数据静默缺失**，
     而排查时会以为是我们没去取（本仓库反复的那类缺陷）。
+
+    ⚠️ 必须**按主机去重**再判定：单台主机反复失败（判死快路径每页都会
+    碰到它）只说明这一台有问题 —— 那是主机级熔断的职责。只有**另一台**
+    主机也失败，才轮到站点级（今天就是两台同时 000）。
     """
     k = _site_of(host)
     if not k:
         return
-    n = _SITE_STRIKES.get(k, 0) + 1
-    _SITE_STRIKES[k] = n
-    if n == SITE_FAIL_STRIKES:
-        log(f"站点 {k} 连续 {n} 次跨主机失败 —— 判定为站点级不可达，"
-            f"本进程内不再重试该站点（含 firecrawl 兜底）；"
-            f"若确系出口被封，等解封后下一轮进程会重新尝试", "FEED")
+    e = _SITE_STRIKES.get(k)
+    if not isinstance(e, dict):
+        e = {"hosts": {}, "total": 0}
+    hosts = e["hosts"]
+    if not isinstance(hosts, dict):
+        hosts = {}
+    bare = host.split("/")[-1].split(":")[0] or host
+    hosts[bare] = int(hosts.get(bare) or 0) + 1
+    e["hosts"] = hosts
+    e["total"] = int(e.get("total") or 0) + 1
+    _SITE_STRIKES[k] = e
+    if len(hosts) >= SITE_Fail_HOSTS:
+        log(f"站点 {k} 有 {len(hosts)} 台不同主机失败 "
+            f"（累计 {e['total']} 次）—— 判定为站点级不可达，"
+            f"本进程内不再请求该站点（含 firecrawl 兜底），"
+            f"任一台成功即自动恢复", "FEED")
 
 
 def _site_reset(host: str) -> None:
@@ -3116,6 +3142,12 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
     if limit and _bare_host and _site_down(_bare_host):
         return SITE_DOWN
     if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):
+        # **判死早退同样累计站点连击**（2026-12-01 实测后补）：
+        # 生产上失败的 cj 99% 走这条快路径（主机已被判死 -> 直接兜底），
+        # 根本不进重试循环 —— 若不在这里累计，站点级短路一整天的封禁
+        # 里一次都不会触发。
+        if _bare_host:
+            _site_strike(_bare_host)
         return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
     # ⚠️ 配额闸门在**重试循环之内** —— 这是刻意的，不要"优化"到循环外。
     #
@@ -3254,7 +3286,12 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                             f"{url[:60]}")
             return None
         # 同样必须传裸主机名（见上方 `_bare_host` 的说明）
-        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+        _d = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+        if _d is None and _bare_host:
+            # 兜底也失败 = 直连与云端两条路都不通，这是更强的站点信号。
+            # 记一次：两台主机各自"判死 + 兜底失败"后即达阈值。
+            _site_strike(_bare_host)
+        return _d
     return None
 
 
