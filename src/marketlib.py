@@ -3142,12 +3142,6 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
     if limit and _bare_host and _site_down(_bare_host):
         return SITE_DOWN
     if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):
-        # **判死早退同样累计站点连击**（2026-12-01 实测后补）：
-        # 生产上失败的 cj 99% 走这条快路径（主机已被判死 -> 直接兜底），
-        # 根本不进重试循环 —— 若不在这里累计，站点级短路一整天的封禁
-        # 里一次都不会触发。
-        if _bare_host:
-            _site_strike(_bare_host)
         return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
     # ⚠️ 配额闸门在**重试循环之内** —— 这是刻意的，不要"优化"到循环外。
     #
@@ -3286,12 +3280,7 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                             f"{url[:60]}")
             return None
         # 同样必须传裸主机名（见上方 `_bare_host` 的说明）
-        _d = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
-        if _d is None and _bare_host:
-            # 兜底也失败 = 直连与云端两条路都不通，这是更强的站点信号。
-            # 记一次：两台主机各自"判死 + 兜底失败"后即达阈值。
-            _site_strike(_bare_host)
-        return _d
+        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
     return None
 
 
@@ -3365,6 +3354,18 @@ def _fallback_get(url, ref=None, host=None, timeout=20):
         #旁路标记：同上，health()据此区分「源通」与「靠兜底」
         _fb_mark(host)
         return _d
+    # **两条兜底都失败 = 站点级信号**（2026-12-01）。放在这里而不是
+    # `cj()` 的各个调用点，原因是：
+    #   · 语义更准 —— 直连与云端都不通才说明"不是某台主机的问题"；
+    #     只判直连失败会误伤（单台抖动但兜底成功，站点其实好好的）
+    #   · `cj()` 里那个 `_host_dead` 早退分支有一条**自检强制的结构约定**
+    #     （该 if 的 body 第一条必须是 `return _fallback_get(...)`），
+    #     我在那里插过一行 `_site_strike`，自检当场红：
+    #     「早退分支未接兜底（该 if 的下一行不是 return _fallback_get）」
+    #     —— 那条约定正是为了防止有人在兜底之前插入别的逻辑。
+    #   · 覆盖面反而更全：判死快路径与重试耗尽路径都会走到这里
+    if host:
+        _site_strike(host)
     return None
 
 # ---------- 日K 与关键位 ----------

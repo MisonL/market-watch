@@ -195,8 +195,12 @@ MUTANTS = [
      # （`_site_strike`，见站点级短路那节），然后才调兜底 —— 旧锚只到
      # `return _fallback_get(...)` 一行，与源码不再逐字一致。
      # 注入语义不变：把兜底调用换成 `return None`。
-     "if _bare_host:\n            _site_strike(_bare_host)\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
-     "if _bare_host:\n            _site_strike(_bare_host)\n        return None  # 注入：兜底链断",
+     # ⚠️ 2026-12-01：锚点回到原样。中途我曾在这个早退分支里插了一行
+     # `_site_strike(...)`，自检的 AST 断言当场红（「该 if 的下一行不是
+     # return _fallback_get」）—— 那条约定正是为了不让人在兜底之前插逻辑。
+     # 站点连击已改记在 `_fallback_get` 的失败出口，这里恢复单行。
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):\n        return None  # 注入：兜底链断",
      "cj() 的 _host_dead 早退分支兜底调用被切断",
      "兜底链断"),
 

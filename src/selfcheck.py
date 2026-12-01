@@ -2987,12 +2987,27 @@ def _main(ok_all):
                     return _subprocess.CompletedProcess(
                         args, 0, stdout="", stderr="")
                 _subprocess.run = _count_curl
-                _pd = sorted(M.PERMANENTLY_DEAD)[0] if M.PERMANENTLY_DEAD else None
-                if _pd is None:
-                    _ld.append("PERMANENTLY_DEAD 为空 —— 本项无从验证")
-                else:
-                    M.cj(f"https://{_pd}/api/qt/ulist.np/get?secids=1.000001",
-                         retries=3, timeout=2)
+                # ⚠️ 2026-12-01：改成**临时注入假成员**来测。
+                #
+                # 原来取 `sorted(PERMANENTLY_DEAD)[0]`，靠名单里有真主机。
+                # 我把 push2delay（最后一个成员）解封移出后集合为空，
+                # 该项直接报「PERMANENTLY_DEAD 为空 —— 本项无从验证」。
+                #
+                # 问题在于：这组断言验的是**闸门本身**（永久封锁的主机不该
+                # 被直连），与"名单里有哪几台"无关。让配置状态决定
+                # "这一项能不能验"，等于把守卫的可靠性绑到了运维动作上。
+                #
+                # 改成注入一个必然不存在的假域名：既不碰生产主机，
+                # 又能稳定地验证闸门（`cj()` 对它应发 0 次 curl）。
+                _perm_saved = set(M.PERMANENTLY_DEAD)
+                _perm_probe = "201.invalid.perm.dead.example"
+                try:
+                    M.PERMANENTLY_DEAD.add(_perm_probe)
+                    M.cj(f"https://{_perm_probe}/api/qt/ulist.np/get"
+                         f"?secids=1.000001", retries=3, timeout=2)
+                finally:
+                    M.PERMANENTLY_DEAD.clear()
+                    M.PERMANENTLY_DEAD.update(_perm_saved)
             finally:
                 _subprocess.run = _orig_run
                 _dh_restore()
