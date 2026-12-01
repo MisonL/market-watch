@@ -94,6 +94,22 @@ _h_ok = _hot("complete", 496, 496)
 _h_ok["members_unseen"] = 0
 check(_sector_coverage(_h_ok) == "", "全部评估过时仍加标注，成了噪音")
 
+# 3e. `_sector_meta` 必须由 `analyze()` 自己带上，不能靠 `analyze_cached` 补
+#     （2026-12-01：直接调 analyze() 的路径曾静默失去标注）
+import hot as _hot_mod  # noqa: E402
+_src = open(os.path.join(_ROOT, "src", "hot.py"), encoding="utf-8").read()
+_i = _src.index('"members_unseen":_unseen')
+_tail = _src[_i:_i + 900]
+check('"_sector_meta"' in _tail,
+      "analyze() 的返回值没带 _sector_meta —— 直接调 analyze() 的路径"
+      "会静默失去完整度标注（看起来完全正常）")
+
+# 3f. members() 一条都没拉到必须返回 None（不是空集）
+_m = _src.index("if not ids:")
+_mtail = _src[_m:_m + 400]
+check("return None" in _mtail,
+      "members() 空结果没返回 None —— 会被当成『成分股太少』踢出候选池")
+
 # 4. 段头真的带上了
 _lines = _chg_board(_hot("partial", 496, 2), "top_up", "今日涨幅 TOP3")
 check(bool(_lines), "涨跌榜没出内容")

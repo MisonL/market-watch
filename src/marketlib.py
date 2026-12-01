@@ -1851,6 +1851,27 @@ class _HostCircuit(_RateLimited):
 
 HOST_CIRCUIT = _HostCircuit()
 
+
+class _SiteDown(_RateLimited):
+    """**站点级不可达**哨兵（2026-12-01 加）。
+
+    与 `HOST_CIRCUIT` 的区别是**粒度**：那个是"这一台主机熔断了，换台试"，
+    这个是"整个站点都不通，别试了"。
+
+    `[实测]` 2026-12-01：东财对本机出口实施封禁，`push2` 与 `push2delay`
+    **同时**返回 000 空响应（腾讯/新浪/百度全部 200）。此时继续逐台试
+    只是把取数预算烧光 —— 而取数预算正是从 AI 的 240s 里扣的，
+    那一轮取数 136s / 上限 120s，AI 只剩地板值、退模板兜底。
+
+    做成 falsy 的哨兵（同 `_RateLimited`）：所有 `if d and d.get(...)`
+    写法的消费方会自动把它当"无数据"，不需要逐处改判断。
+    """
+    _instance = None
+    def __repr__(self): return "<SITE_DOWN>"
+
+
+SITE_DOWN = _SiteDown()
+
 #本轮取数是否**走过兜底层**（代理 / firecrawl），按主机记录。
 #
 # ##为什么需要这个标记
@@ -1907,6 +1928,75 @@ def _fb_clear():
 # 半开探测的进程内去重：同一轮里同一台主机只允许一次"试探"，
 # 避免一次取数（21 个标的）对同一台刚到期的主机连发 21 个探针包。
 _HALF_OPEN_TRIED = set()
+
+
+# ---------------------------------------------------------------------------
+# 站点级连击（2026-12-01 加）
+# ---------------------------------------------------------------------------
+# 主机级熔断（`_host_dead`）是**按主机**计的，缺一个更粗的判断：
+# 整个站点都不可达时，两台主机轮流失败会让每一页都重新试一遍。
+#
+# `[实测]` 2026-12-01 09:55–11:10：东财对本站 IP 实施了封禁 ——
+# `push2` 与 `push2delay` **同时**返回 `000`（空响应），而腾讯/新浪/百度
+# 全部 200。那一轮 `clist` 要翻 5~8 页、每页试 2 台主机 + firecrawl 兜底，
+# 取数耗时 136s（自身上限 120s），AI 只剩地板值 —— 而**这些请求注定失败**。
+#
+# 判据：同一站点域名下，**不同主机**在短窗口内都失败到阈值，就认为
+# "这不是某台主机的问题，是站点/出口的问题"，本进程内直接短路该站点的
+# 后续请求（不再逐台试、不再走 firecrawl 兜底）。
+#
+# ⚠️ 这里刻意**不落盘**、只在进程内有效：
+#   · 进程级最短命，进程一退就忘了 —— 下一轮（新进程）重新试，自愈及时
+#   · 落盘会让一次瞬时封禁变成跨进程的长时间盲区（`DEAD_TTL` 那次教训）
+#   · 代价上限是"本次进程内该站点数据缺失"，而它本来就取不到
+_SITE_STRIKES: dict[str, int] = {}
+#: 连续几次跨主机失败才判定站点不可达。取 4：
+#: 一轮 `clist` 至少试 2 台主机，两次失败 = 两台都挂过一次；
+#: 取 4 让它跨过"单台抖动 -> 换台成功"的正常路径。
+SITE_FAIL_STRIKES = 4
+
+
+def _site_of(host: str) -> str:
+    """取站点的注册域式末两段（`push2his.eastmoney.com` -> `eastmoney.com`）。
+
+    ⚠️ 不能用 `split(".")[0]`：那会得到 `push2his` / `push2` 两个不同的键，
+    而本函数存在的意义正是"多台主机属于同一站点"。
+    """
+    h = (host or "").strip().lower()
+    if not h or "." not in h:
+        return ""
+    parts = h.split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+
+def _site_down(host: str) -> bool:
+    """该主机所属站点是否已被本轮判定为不可达。"""
+    k = _site_of(host)
+    return bool(k) and _SITE_STRIKES.get(k, 0) >= SITE_FAIL_STRIKES
+
+
+def _site_strike(host: str) -> None:
+    """记一次跨主机失败；到阈值时留一条**可发现**的日志。
+
+    ⚠️ 必须留痕：否则"整个站点本轮不再请求"会表现为**数据静默缺失**，
+    而排查时会以为是我们没去取（本仓库反复的那类缺陷）。
+    """
+    k = _site_of(host)
+    if not k:
+        return
+    n = _SITE_STRIKES.get(k, 0) + 1
+    _SITE_STRIKES[k] = n
+    if n == SITE_FAIL_STRIKES:
+        log(f"站点 {k} 连续 {n} 次跨主机失败 —— 判定为站点级不可达，"
+            f"本进程内不再重试该站点（含 firecrawl 兜底）；"
+            f"若确系出口被封，等解封后下一轮进程会重新尝试", "FEED")
+
+
+def _site_reset(host: str) -> None:
+    """任一台主机成功即清零：说明站点是通的，之前的失败只是单台问题。"""
+    k = _site_of(host)
+    if k and k in _SITE_STRIKES:
+        _SITE_STRIKES.pop(k, None)
 
 
 def _host_dead(host, half_open=True):
@@ -3016,6 +3106,15 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
     # ⚠️ 说明必须放在 if **之前**：自检用 AST 断言这个早退分支的
     #     第一条语句就是 `return _fallback_get(...)`（防"兜底链断了"），
     #     把注释塞进 body 里会改变 body[0] 的行号关系而被判违规。
+    # **站点级短路**（2026-12-01）：整个站点都不可达时，不再逐台试、
+    # 也不再走 firecrawl 兜底 —— 那些请求注定失败，只会把取数预算烧光，
+    # 而取数预算就是从 AI 的 240s 里扣的（测得 136s/120s，AI 只剩地板值）。
+    # 判据与留痕见 `_site_strike` / `SITE_FAIL_STRIKES`。
+    #
+    # ⚠️ 放在 `_host_dead` 那道闸**之前**：站点不可达是更强的判断，
+    # 此时连"死了但可以兜底"也不该走（兜底同样是白发请求）。
+    if limit and _bare_host and _site_down(_bare_host):
+        return SITE_DOWN
     if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):
         return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
     # ⚠️ 配额闸门在**重试循环之内** —— 这是刻意的，不要"优化"到循环外。
@@ -3088,6 +3187,11 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                 # **连接级失败**才轮换边缘（见 _edge_fail 的边界说明）：
                 # 空响应 = rc!=0 / 被 reset / 超时，正是"这台边缘不行"。
                 _edge_fail(url)
+                # 站点级连击：这是**连接级**失败（空响应/rc!=0），
+                # 不是服务端明确拒绝 —— 正是"站点/出口不可达"的形态。
+                # 到阈值后本进程内不再试该站点的任何主机（见 `_site_strike`）。
+                if _bare_host:
+                    _site_strike(_bare_host)
                 raise ValueError("empty")
             d = json.loads(r.stdout)
             # ⚠️ 形状校验，与 proxy_json / firecrawl_json 同一判据。
@@ -3101,6 +3205,7 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                 raise ValueError(f"非对象 JSON: {type(d).__name__}")
             RL.ok()
             _edge_ok(url)          # 这台边缘可用：保持钉住
+            if _bare_host: _site_reset(_bare_host)   # 站点是通的，清零连击
             if host: _clear_dead(host)
             return d
         except Exception as _e:
@@ -4841,8 +4946,12 @@ def _fetch(host, ids, fields):
            f"&fields={f}&ut={UT}&fltt=2&invt=2")
     # 配额耗尽哨兵必须**原样穿透**给 _try_hosts —— 它据此避免把本地限流
     # 误记为主机故障。返回空 dict 会被当成"主机失败"而标记死亡。
-    if d is RATE_LIMITED or d is HOST_CIRCUIT:
-        return d          # 两种「本地未发包」哨兵都原样穿透给 _try_hosts
+    # 三种「本地未发包」哨兵都原样穿透给 `_try_hosts`：
+    # 配额耗尽 / 单台主机熔断 / **站点级不可达**（2026-12-01 加）。
+    # 漏掉任何一个，它都会被当成"主机给了数据但没一项可用" -> `_mark_dead`
+    # 把主机判死，于是恢复后还要多等一个 `DEAD_TTL` 才能回来。
+    if d is RATE_LIMITED or d is HOST_CIRCUIT or d is SITE_DOWN:
+        return d
     o = {}
     try:
         diff = d["data"]["diff"]
@@ -5007,6 +5116,15 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
             # 主机**永远不被调用**；若备用源也不覆盖板块，盘面就少一块。
             # 正确判据：**pending 全部拿到才收工**（`got` 以 secid 为键）。
             o = _fetch(host, sub, fields)
+            if o is SITE_DOWN:
+                # 站点级不可达（2026-12-01）：**整个站点**都别试了 ——
+                # 换下一台也是同一个域名下的另一台，同样会失败。
+                # 不判死主机（那是单台概念）、不记失败：
+                # 这是出口/站点问题，不是这台机器坏了。
+                _daily_log_once(hn, 'sitedown',
+                                f'站点 {_site_of(hn)} 判定不可达，'
+                                f'本轮跳过该站点全部主机（含 {hn}）')
+                return got
             if o is HOST_CIRCUIT:
                 # 主机熔断冷却中（会自愈）：**换下一台**，不判死、
                 # 不记失败、更不放弃整轮候选（2026-11-05 修，P1）。
@@ -5154,6 +5272,9 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                 elif o is HOST_CIRCUIT:
                     # 熔断冷却中：不是故障、也不是并发用尽 —— 不判死。
                     log("港股 EM 主机熔断冷却中，本轮不回退", "FEED")
+                elif o is SITE_DOWN:
+                    # 站点级不可达：不判死主机（那是单台概念）。
+                    log("东财站点判定不可达，港股 EM 回退本轮不试", "FEED")
                 elif not o:
                     # 空 dict / None 都算"主机给了数据但没一项可用" —— 仍标记死亡。
                     # 只有上面的 RATE_LIMITED（本地限流、零网络请求）才豁免。

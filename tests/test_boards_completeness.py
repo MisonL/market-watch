@@ -111,9 +111,24 @@ check("_LAST_SECTOR_META.update" in _src_hot,
       "fetch_sectors() 没有把完整度写出去 —— 取数端断了，API 再对也没用")
 check('_sec_meta["state"]' in _src_hot, "fetch_sectors() 没有区分三态")
 
+# 2026-12-01：meta 从 `analyze_cached` 挪到了 `analyze()` 本身。
+#
+# 原先只有 `analyze_cached()` 在拿到返回值后补一行
+# `r["_sector_meta"] = dict(_LAST_SECTOR_META)`，于是**任何直接调
+# `analyze()` 的路径都缺这个键**，而缺键在标注函数里的语义是
+# "这个调用方不参与完整度追踪"（刻意设计，为了不误报手搓夹具）——
+# 两者叠加 = 那条路径**静默失去完整度标注**，而它看起来完全正常。
+# `[实测]` 2026-12-01 11:30 冷启动：`analyze()` 返回 `_sector_meta=None`，
+# 而同一时刻 `fetch_sectors()` 明明算出了 complete/1058。
+#
+# 断言改成守**更上游的那一层**（analyze 自己带），`analyze_cached` 里的
+# 那行降级成幂等兜底，用 setdefault 即可 —— 所以这里只要求两者之一。
+_src_analyze = inspect.getsource(hot.analyze)
 _src_cached = inspect.getsource(hot.analyze_cached)
-check('r["_sector_meta"]' in _src_cached,
-      "analyze_cached() 没有把 meta 放进结果 —— 缓存里不会有它")
+check('"_sector_meta"' in _src_analyze,
+      "analyze() 的返回值没带 meta —— 直接调 analyze() 的路径会静默失去标注")
+check('_sector_meta' in _src_cached,
+      "analyze_cached() 也不再兜底 meta —— 缓存里不会有它")
 
 shutil.rmtree(_SANDBOX, ignore_errors=True)
 print(f"ALL PASS (板块榜完整度 {_ok} 个断言)")

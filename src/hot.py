@@ -267,6 +267,24 @@ def members(code):
     # 裸做 x["f12"] 在条目为 str/None/int 时 TypeError（实测 3 种都抛），
     # 而异常会冒到 analyze 的热点段 —— 该段整体消失，且无任何日志。
     ids={x["f12"] for x in got if isinstance(x, dict) and x.get("f12")}
+    # ⚠⚠ 2026-12-01（P1，实测）：**一条都没拉到 != 这个板块没有成分股**。
+    #
+    # 与上面"预算用尽返回 None"是同一个错，只是另一条路径：原先这里
+    # `ids` 为空就一路走到函数末尾 `return set()`，调用方判
+    # `len(ms) < 8/10: continue` —— 于是**取数失败的板块被当成"成分股太少"**
+    # 踢出候选池。
+    #
+    # `[实测]` 2026-12-01 11:25：东财对成分股端点限频，`b:BK1339` 连续
+    # 两次 000、第三次才 200。冷启动时没有任何成分股缓存（`members/` 目录
+    # 只剩 11 个旧文件），于是 40 个板块试下来 **ok=0、成分股不足=40**
+    # —— 热点榜候选池 `pool=2`，推送却照常写「今日涨幅 TOP3」。
+    #
+    # 返回 None = "没拉到"，与"拉到了但确实不足 8/10"区分开。
+    if not ids:
+        M._daily_log_once("hot", f"members-empty-{code}",
+                          f"成分股一条都没拉到（{code}）—— 该板块本轮无法评估，"
+                          f"不计入候选池（不是成分股太少）")
+        return None
     if ids:
         os.makedirs(CACHE,exist_ok=True)
         # ⚠️ 必须加锁 + 锁内重读（2026-10-11 审查）：这里原先直接
@@ -400,10 +418,10 @@ def analyze_cached(top=8, ttl=HOT_TTL, force=False):
         except Exception:
             pass
     r = analyze(top=max(top, 8))
-    # 板块名单完整度跟着结果走（2026-11-29）：`analyze()` 内部调的
-    # `fetch_sectors()` 已经把它算出来了，不带出来等于白算。
-    # 放在 `analyze()` 之后、写缓存之前，缓存和 API 都会带上。
-    r["_sector_meta"] = dict(_LAST_SECTOR_META)
+    # 2026-12-01：`analyze()` 自己已经带上 `_sector_meta`（见那里的注释），
+    # 这里保留一行**幂等兜底** —— 万一将来 analyze() 的返回值被重组，
+    # 缓存与 API 仍然带得到这个键。
+    r.setdefault("_sector_meta", dict(_LAST_SECTOR_META))
     if r.get("pool"):
         try:
             # mem 是 set，json 不可序列化 —— 必须剥离后再写，
@@ -958,7 +976,20 @@ def analyze(top=8):
             # 与 `pool` 一起决定热点榜是不是**子集结果** ——
             # 推送里据此标注，面板也可以展示。0 之外的值一定意味着
             # 候选池比"所有板块都能评估"时更小。
-            "members_unseen":_unseen}
+            "members_unseen":_unseen,
+            # **完整度跟着结果走，不靠调用方补**（2026-12-01）。
+            # 原先是 `analyze_cached()` 在拿到 `analyze()` 的返回值后再补一行
+            # `r["_sector_meta"] = dict(_LAST_SECTOR_META)` —— 于是**任何直接
+            # 调 `analyze()` 的路径都缺这个键**，而缺键在 `_sector_coverage`
+            # 里的语义是"这个调用方不参与完整度追踪"（刻意设计，为了不误报
+            # 手搓夹具）。两者叠加的后果：直接调 `analyze()` 的那条路径
+            # **静默失去完整度标注**，而它看起来完全正常。
+            # `[实测]` 2026-12-01 11:30 冷启动：`analyze()` 返回
+            # `_sector_meta=None`，而同一时刻 `fetch_sectors()` 明明算出了
+            # `{'state': 'complete', 'total': 1058}`。
+            #
+            # 放在 `analyze()` 里 = 生产路径必带；手搓夹具仍可缺（语义不变）。
+            "_sector_meta":dict(_LAST_SECTOR_META)}
 
 
 def _split_boards(kept_all):
