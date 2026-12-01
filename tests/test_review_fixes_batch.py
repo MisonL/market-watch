@@ -36,8 +36,21 @@ check(not M._host_dead(_https_key),
 check(M._host_dead(_http_key), "标死的 HTTP 主机自己没被判死")
 
 # PERMANENTLY_DEAD 仍按**纯主机名**判（与协议无关）
-check("push2delay.eastmoney.com" in M.PERMANENTLY_DEAD,
-      "PERMANENTLY_DEAD 指纹被改动（它必须与协议无关）")
+#
+# ⚠️ 2026-12-01：断言从「push2delay 在里面」改为「集合里的元素都是纯主机名」。
+#
+# 原断言把**具体成员**和**判据形状**混在了一起。而 `PERMANENTLY_DEAD` 是
+# 一个**运维开关**（源码注释原话：「站点解封后需要人工把它从这里删掉」），
+# 成员本来就会变 —— 2026-12-01 实测 push2delay 已解封、数值与 push2 一致，
+# 于是把它移出名单，这条断言就红了。红得没有信息量：它想守的是
+# 「键必须与协议无关」，而那次改动根本没碰这条。
+#
+# 改为守**形状**：集合里的每个元素都必须是裸主机名（不含 ://、不含路径）。
+# 这样加/减成员不会误报，而"有人把 https://xxx 塞进来"会立刻红。
+for _h in M.PERMANENTLY_DEAD:
+    check("://" not in _h and "/" not in _h and ":" not in _h,
+          f"PERMANENTLY_DEAD 里出现了非纯主机名 {_h!r}"
+          "（它必须与协议无关，用 `_host_of()` 比对）")
 
 # ---------- ② 主机熔断必须跨进程（落盘） ----------
 _rl1 = M.RateLimiter(min_interval=0.0, daily_cap=2000)
