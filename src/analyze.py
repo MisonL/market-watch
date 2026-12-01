@@ -2874,6 +2874,37 @@ def _sector_coverage(hot) -> str:
     return "（板块名单完整度未确认，名次仅供参考）"
 
 
+def _fmt_yi(v):
+    """把"元"渲染成「+x.x 亿」，**绝不让 -0.0 亿 上线**（2026-12-01）。
+
+    ## 为什么要有这个函数，而不是各处写 `f"{v/1e8:+.1f} 亿"`
+
+    同一段舍入逻辑已经被抄过两份：`_sector_rows` 渲染那处（约 8056 行）
+    防住了 `-0.0 亿`，而「机会」段的 `_amt3`（约 7951 行）**原样漏掉** ——
+    同一个教训只在一个地方落实，这是本仓库反复栽的跟头
+    （`PERMANENTLY_DEAD`、`_codes_for_host`、`_host_key` 都是同一形态）。
+
+    ## `-0.0 亿` 为什么危险
+
+    `+0.0` / `-0.0` 是一个**看起来完全正常**的数字：符号在、量级没了。
+    读者读成"确实只有这点资金"，而真相是"这轮没取到 f62"或"确实很小"，
+    两者无法区分。这正是同行复盘里那条「gap 不能冒充 0」的本地对应物 ——
+    缺数据必须看起来像缺数据，不能长得像 0。
+
+    处理：舍入为 0 时改用两位小数（`+0.04 亿`）；真为零才写 `0.0 亿`
+    且**不带符号**（「±0」本身没有方向可言）。
+    """
+    try:
+        v = float(v) / 1e8
+    except (TypeError, ValueError):
+        return None
+    s1 = f"{v:+.1f}"
+    if s1 in ("+0.0", "-0.0"):
+        s2 = f"{v:+.2f}"
+        return "0.0" if s2 in ("+0.00", "-0.00") else s2
+    return s1
+
+
 def _chg_board(hot, key, title, tag="", ind=1):
     """把 `hot[key]`（涨跌榜 TOP3）渲染成 brief 的行，追加进 hot 之外。
 
@@ -7948,9 +7979,12 @@ def _fallback_text(q, hits, slot, now, hot=None):
                     _p4 = _num(_x4.get("f184"))
                     if _p4 is not None and _p4 > 0:
                         _n_in += 1
-                _amt3 = (f"（{_f623/1e8:+.1f} 亿，占 {_p3:+.1f}%）"
-                         if _f623 is not None else
-                         f"（占 {_p3:+.1f}%）")
+                # ⚠️ 2026-12-01：原写 `{_f623/1e8:+.1f}` —— 与 `_sector_rows`
+                # 那处是同一个 `-0.0 亿` 缺陷，而那里修了、这里漏了。
+                # 现在两处共用 `_fmt_yi`，不会再出现"改一处漏一处"。
+                _yi3 = _fmt_yi(_f623) if _f623 is not None else None
+                _amt3 = (f"（{_yi3} 亿，占 {_p3:+.1f}%）" if _yi3 is not None
+                         else f"（占 {_p3:+.1f}%）")
                 if _n_in > 1:
                     opp.append(f"{_nm3} 相对占优{_amt3}"
                                f"—— 监控范围内 {_n_in} 个方向净流入")
@@ -8054,13 +8088,7 @@ def _fallback_text(q, hits, slot, now, hot=None):
             # 10-26/10-28 各有）。
             # 修法：舍入为 0 时改用**两位小数**（`+0.04 亿`），真为零才写
             # `0.0 亿`（不带符号 —— 「±0」本身就没有方向可言）。
-            _v62 = _x['f62'] / 1e8
-            _s62 = f"{_v62:+.1f}"
-            if _s62 in ("+0.0", "-0.0"):
-                _s62 = f"{_v62:+.2f}"
-                if _s62 in ("+0.00", "-0.00"):
-                    _s62 = "0.0"
-            _seg += f"（{_s62} 亿）"
+            _seg += f"（{_fmt_yi(_x['f62'])} 亿）"
         if M.isnum(_x.get("f62")) or M.isnum(_x.get("f184")):
             _any_fund = True
         if _pre_tag: _seg += _pre_tag
