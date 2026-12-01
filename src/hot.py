@@ -230,7 +230,24 @@ def members(code):
         M._daily_log_once("hot", "members-budget",
                           "members 预算用尽，本轮部分板块成分股未拉全"
                           "（热点榜为子集结果，本日首次）")
-        return set()        # 预算用尽：本轮跳过，下轮续拉
+        # ⚠⚠ 2026-12-01（P1，实测）：**预算用尽必须返回 None，不能返回空 set**。
+        #
+        # 调用方判的是 `if len(ms) < 8/10: continue` —— 空 set 长度 0，
+        # 于是**每个没来得及拉成分股的板块都被当成"成分股太少、不合格"
+        # 而踢出候选池**。而这两件事的后果天差地别：
+        #   · 真的成分股少 -> 这个板块确实不该进热点榜（过滤是对的）
+        #   · 预算用尽     -> 我们**根本不知道**它有几个成分股
+        # 被当成后者之后，候选池缩到 1 条，热点榜只剩一个板块，
+        # 而推送里照常写「今日涨幅 TOP3」—— 2026-12-01 10:05 就是这样。
+        #
+        # `[实测]` 2026-12-01：`push2` 被限流熔断期间，单个板块的
+        # `clist(b:BKxxxx)` 会排队等熔断冷却，耗时从 1.4s 涨到 20~40s；
+        # 40s 的 MEMBERS_BUDGET 只够 1~2 个板块，其余**全部**被这个
+        # 判据踢掉。熔断退去后同一请求只要 1.4s。
+        #
+        # 返回 None = "没拉到"，与 `members()` 里"缓存形状异常重新拉取"
+        # 那条路径区分开：那里是**拉到了但不合格**，这里是**没拉**。
+        return None         # 预算用尽：本轮跳过，下轮续拉（注意是 None 不是 set()）
     # ⚠️⚠️ 2026-10-27 修（P1）：**必须把剩余预算传给 `_clist`**。
     # 原先这里裸调 `_clist(f"b:{code}", "f12")` —— 预算只在**这个调用之前**
     # 判一次，而单次 `clist` 内部最多翻 12 页、每页 2 台主机各一次 `cj`，
@@ -658,6 +675,7 @@ def analyze(top=8):
     _mem_deadline[0] = time.time() + M.data_cap(MEMBERS_BUDGET, "members")
     raw=fetch_sectors()
     rows=[]
+    _unseen = 0          # 成分股没拉到（预算用尽）而无法评估的板块数
     for x in raw:
         # ⚠️ f14/f12 必须用 .get()：clist 偶发返回缺字段的行（接口改版、
         # 限流返回部分字段），裸下标会 KeyError 冒到 analyze() 顶层 ——
@@ -679,6 +697,14 @@ def analyze(top=8):
         _code = x.get("f12")
         if not _code: continue
         ms=members(_code)
+        # **没拉到 != 成分股太少**（2026-12-01）：预算用尽时 `members`
+        # 返回 None，此时我们对这个板块一无所知 —— 不能按"不合格"踢掉，
+        # 那会让候选池缩成几个、热点榜只剩一个板块却照常标"TOP3"。
+        # 正确处置是**当轮不纳入**（因为我们确实没有依据排序），
+        # 但必须**计数并留痕**，让"热点榜本轮是子集"这件事可被发现。
+        if ms is None:
+            _unseen += 1
+            continue
         # _tag 由 fetch_sectors() 无条件注入（第 67 行），故生产路径下必存在；
         # 但 .get() 与同函数里其它字段（f14/f3/f12/f134…）保持同一口径 ——
         # 少一个裸下标，就少一个"上游换实现时整轮热点榜全丢"的入口。
@@ -927,7 +953,12 @@ def analyze(top=8):
     top_dn, top_up = _split_boards(kept_all)
     return {"strong":kept[:top],"start":start[:top],
             "top_up":top_up, "top_dn":top_dn,
-            "pool":len(rows),"dedup":len(kept_all)}
+            "pool":len(rows),"dedup":len(kept_all),
+            # 本轮因"成分股没拉到"而无法评估的板块数（2026-12-01）。
+            # 与 `pool` 一起决定热点榜是不是**子集结果** ——
+            # 推送里据此标注，面板也可以展示。0 之外的值一定意味着
+            # 候选池比"所有板块都能评估"时更小。
+            "members_unseen":_unseen}
 
 
 def _split_boards(kept_all):

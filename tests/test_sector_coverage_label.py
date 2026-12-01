@@ -82,6 +82,18 @@ for _st in ("unknown", None):
 check(_sector_coverage(_hot(_MISSING, 0, 0)) == "",
       "缺键被打成「未确认」—— 夹具会被噪音淹没，标注失效")
 
+# 3c. 名单完整但成分股没取全：候选池仍是子集，名次依然不可信
+_h_partial = _hot("complete", 496, 496)
+_h_partial["members_unseen"] = 37
+_o = _sector_coverage(_h_partial)
+check("37" in _o, f"members_unseen 没进标注：{_o!r}")
+check("仅供参考" in _o or "不完整" in _o, f"没说清楚名次不可信：{_o!r}")
+
+# 3d. members_unseen=0 时仍要闭嘴（名单完整、全部评估过）
+_h_ok = _hot("complete", 496, 496)
+_h_ok["members_unseen"] = 0
+check(_sector_coverage(_h_ok) == "", "全部评估过时仍加标注，成了噪音")
+
 # 4. 段头真的带上了
 _lines = _chg_board(_hot("partial", 496, 2), "top_up", "今日涨幅 TOP3")
 check(bool(_lines), "涨跌榜没出内容")

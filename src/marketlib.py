@@ -4156,6 +4156,54 @@ def _host_stat_load():
             # 坏条目只影响它自己那台主机，其余照常载入
             continue
 
+#: 当日各行情源的取数次数。用来回答"这个数据到底来自哪台"。
+#: 状态文件放 cache 下（随 MW_DIR 走，测试不污染生产）。
+SOURCE_STAT_FILE = os.path.join(CACHE_DIR, "source_stat.json")
+
+
+def _source_bump(name: str, n: int = 1) -> None:
+    """记一笔某来源贡献了多少项行情（按日）。
+
+    ## 为什么需要（2026-12-01，来自同行的复盘教训）
+
+    本仓库已有 `_src` 字段（每行标出是哪台主机给的），但**只有丢弃陈旧行时
+    拿它打过一次日志**。没有分布监控的后果，对方的原话是：
+
+        接口一直 200，但 source 从 eastmoney 变成 tencent，
+        精度悄悄下降（金额 2077842937.27 → 2077840000）。
+        要监控 source 分布，不能只看状态码。
+
+    本仓库同一类事实的实测：`push2test` 是**测试环境**，它对同一批板块
+    给出的 f62 与真主机差 30 倍、f3 **符号相反**。它看起来完全健康
+    （有限正数、时间戳新鲜、无跳变），`_valid_quotes` 与新鲜度闸门都拦不住。
+    而它一旦被"顶上"（首选失败），推送里的数字就悄悄换了一套。
+
+    所以除了日志，还要有**可查的计数**：面板/自检能问"今天有多少项来自
+    非首选主机"。日志会轮转、会被噪音淹没（本文件记过一次：单日 99 行
+    "em_test 顶上"占了 FEED 的 98%），计数不会。
+    """
+    if not name:
+        return
+    day = time.strftime("%Y-%m-%d")
+    try:
+        def _mut(d):
+            if not isinstance(d, dict):
+                d = {}
+            # 只保留最近 7 天：这是个诊断用的旁路计数，不承担历史职责
+            for k in [k for k in d if k < day and len(d) > 7]:
+                d.pop(k, None)
+            row = d.get(day)
+            if not isinstance(row, dict):
+                row = {}
+            row[name] = int(row.get(name) or 0) + int(n)
+            d[day] = row
+            return d
+        _locked_update(SOURCE_STAT_FILE, _mut)
+    except Exception:
+        # 计数是旁路，坏了绝不影响取数（同 `_host_stat_bump` 的取舍）
+        pass
+
+
 def _host_stat_bump(host, ok):
     """记录一次请求结果。只记最近 200 次，避免历史包袱让主机永远翻不了身。
 
@@ -4955,6 +5003,9 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                 name = _host_name(host)
                 for x in good.values():
                     x["_src"] = name
+                # 按日计数：事后能回答"今天的数字来自哪台"，而不只是
+                # "首选失败时打一行日志"（见 `_source_bump` 的说明）。
+                _source_bump(name, len(good))
                 # ⚠️ 判据是「**发生了降级**」，不是「不是 em」。
                 # 原写 `if name != "em"` —— 那是"主源固定是 push2delay"
                 # 时代的写法。而 push2delay 已进 `PERMANENTLY_DEAD`，

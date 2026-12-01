@@ -2839,8 +2839,9 @@ def _sector_coverage(hot) -> str:
     if not isinstance(meta, dict):
         return ""
     state = meta.get("state")
-    if state == "complete":
-        return ""
+    # ⚠️ `complete` **不能**在这里直接 return ""：名单完整 ≠ 候选池完整。
+    # 「成分股没拉到、本轮无法评估」的板块不会进 `pool`，名次依然是子集里的
+    # （2026-12-01 实测，见下方 members_unseen 那段）。
     if state == "partial":
         total = meta.get("total") or 0
         got = hot.get("pool")
@@ -2850,6 +2851,25 @@ def _sector_coverage(hot) -> str:
             # 写法上让"我们只拿到这么点"成为主语，避免被读成"全市场就这么多"。
             return f"（仅取到 {got}/{total} 个板块，名次不完整）"
         return "（板块名单不完整，名次仅供参考）"
+
+    # **名单完整，但候选池仍是子集**（2026-12-01，实测）。
+    #
+    # `pool` 是「名单完整、过滤也过完了」的板块数；`members_unseen` 是
+    # 「成分股没拉到、本轮无法评估」的板块数。后者 >0 时 rank 只在能评估的
+    # 那部分里排 —— 名单本身没缺，但名次依然不完整。
+    #
+    # `[实测]` 2026-12-01 10:05：`push2` 被限流熔断，单个板块的 clist 排队
+    # 20~40s，40s 预算只够 1~2 个；熔断退去后同一请求 1.4s。
+    # 那一轮 `pool=1`，推送照常写「今日涨幅 TOP3」。
+    if state == "complete":
+        unseen = hot.get("members_unseen")
+        if isinstance(unseen, int) and unseen > 0:
+            pool = hot.get("pool")
+            if isinstance(pool, int) and pool > 0:
+                return (f"（成分股未取全，{unseen} 个板块未参与排序，"
+                        f"名次仅供参考）")
+            return "（成分股未取全，名次仅供参考）"
+        return ""              # 名单完整 + 全部评估过：闭嘴
     # unknown / 缺键：不知道更要说出来，否则和"确定完整"长得一样
     return "（板块名单完整度未确认，名次仅供参考）"
 
