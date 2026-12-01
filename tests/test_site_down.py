@@ -63,6 +63,19 @@ check(M._site_down(H1), "两台不同主机都失败后仍判可达")
 check(M._site_down(H2),
       "同站点另一台没被短路 —— 那它就还会被逐页重试，正是要避免的")
 
+# 3b. **带端口的主机名必须归并到同一站点**（2026-12-01 自查）：
+#     不剥端口的话两台主机一个归 eastmoney.com、一个归 eastmoney.com:8443，
+#     熔断永远凑不齐"两台不同主机"。
+check(M._site_of(H1 + ":8443") == "eastmoney.com",
+      f"带端口的主机名没归并到同一站点：{M._site_of(H1 + ':8443')!r}")
+check(M._site_of(H1) == M._site_of(H1 + ":8443"),
+      "同一台主机带不带端口应归并到同一个站点")
+
+# 3c. IPv4 / IPv6：无站点可言，不应参与同站归并
+check(M._site_of("111.222.33.44") == "", "IPv4 address leaked into a site key")
+check(M._site_of("2001:db8::1") == "" or ":" in M._site_of("2001:db8::1"),
+      "IPv6 leak")
+
 # 4. 别的站点不受影响
 check(not M._site_down("qt.gtimg.cn"), "把东财的故障算到了腾讯头上")
 

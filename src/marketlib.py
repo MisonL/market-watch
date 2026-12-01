@@ -1971,9 +1971,20 @@ def _site_of(host: str) -> str:
     而本函数存在的意义正是"多台主机属于同一站点"。
     """
     h = (host or "").strip().lower()
+    # ⚠️ 先剥端口（2026-12-01，自查）：调用方可能传带端口的裸主机名
+    # （如自定义代理源 `push2.eastmoney.com:8443`）。不剥的话，同站点的
+    # 两台主机一个归到 `eastmoney.com`、一个归到 `eastmoney.com:8443`，
+    # `_site_strike` 永远凑不齐"两台不同主机"，站点级熔断失效。
+    if ":" in h and not _is_fake_ip(h.split(":")[0]):
+        _hp = h.rpartition(":")
+        if _hp[2].isdigit():
+            h = _hp[0]
     if not h or "." not in h:
         return ""
     parts = h.split(".")
+    # IPv4：无站点可言，原样返回（不参与同站归并）
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return ""
     return ".".join(parts[-2:]) if len(parts) >= 2 else h
 
 
@@ -4353,9 +4364,22 @@ def _source_bump(name: str, n: int = 1) -> None:
         def _mut(d):
             if not isinstance(d, dict):
                 d = {}
-            # 只保留最近 7 天：这是个诊断用的旁路计数，不承担历史职责
-            for k in [k for k in d if k < day and len(d) > 7]:
-                d.pop(k, None)
+            # 只保留最近 7 天：这是个诊断用的旁路计数，不承担历史职责。
+            #
+            # ⚠️ 两个边界（2026-12-01 Codex 评审前的自查）：
+            #   ① key 形状：`k < day` 对非字符串（坏文件里 `"123": {...}` 还好，
+            #      但 `null`/数组做 key 时 JSON 不可能，主要是数字 key）会抛
+            #      TypeError —— 外层 except 会整笔吞掉，**计数静默失效**。
+            #      先 isinstance 判字符串再比。
+            #   ② 逐个删：`len(d) > 7` 必须在**每次 pop 后重算**，写成列表
+            #      推导时 `len(d)` 是循环开始前算好的快照，8 天 + 5 个旧日期
+            #      会一次删光（不是删到剩 7）。诊断数据删多点无害，但语义
+            #      不准，还是写对。
+            for k in sorted(k for k in d if isinstance(k, str)):
+                if len(d) <= 7:
+                    break
+                if k < day:
+                    d.pop(k, None)
             row = d.get(day)
             if not isinstance(row, dict):
                 row = {}

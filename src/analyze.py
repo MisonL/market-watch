@@ -8,6 +8,7 @@
 群聊安全：Python 侧 sanitize 兜底，Claude 侧由 prompt 约束。
 """
 import re
+import math
 import json, subprocess, sys, time, os, datetime, fcntl
 from typing import Any, NotRequired, TypedDict
 
@@ -2896,7 +2897,13 @@ def _fmt_yi(v):
     """
     try:
         v = float(v) / 1e8
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # ⚠️ 2026-12-01 (自查)：`float("nan")/inf` 不会抛异常，而
+    # `f"{nan:+.1f}"` = `"+nan"`、`f"{inf:+.1f}"` = `"+inf"` —— 会渲染成
+    # 「(+nan 亿)」进推送。多数调用方 `M.isnum()` 会挡，但 helper 作为
+    # 公共出口必须自己守死：非有限值一律当"没数据"返回 None。
+    if not math.isfinite(v):
         return None
     s1 = f"{v:+.1f}"
     if s1 in ("+0.0", "-0.0"):

@@ -1064,6 +1064,35 @@ def config_summary():
     }
 
 
+def _source_distribution():
+    """当日各行情来源贡献了多少项，供面板/自检查明"这数是谁给的"。
+
+    ## 为什么需要（2026-12-01，我自己的同类错误）
+
+    `marketlib._source_bump()` 一直在往 `source_stat.json` 写，但没有任何
+    读者 —— 这正是我反复犯的"机制加了没接线"（已记录四次：`.chat-ungrounded`
+    CSS、`.num-unverified` 死规则、`turns_truncated` 只加类型、`_sector_meta`
+    只在面板）。写了没人看 = 监控不存在。
+
+    对方（缅A竞技场）的原话就是这个教训：
+
+        「降级链会掩盖问题：接口一直 200，但 source 从 eastmoney 变成
+        tencent，精度悄悄下降。要监控 source 分布，不能只看状态码。」
+
+    ⚠️ 读失败一律返回空 dict，不抛异常（诊断信息不该拖垮面板）。
+    """
+    try:
+        import marketlib as M
+        d = read_json_obj(M.SOURCE_STAT_FILE)
+        if not isinstance(d, dict):
+            return {}
+        day = datetime.date.today().isoformat()
+        row = d.get(day)
+        return dict(row) if isinstance(row, dict) else {}
+    except Exception:
+        return {}
+
+
 def rate_info():
     r = read_json_obj(RATE)
     try:
@@ -2015,6 +2044,13 @@ def api(path, q):
             "launchd": list(lc.values()),
             "health": collect_health(),
             "rate": rate_info(),
+            # 当日行情来源分布（2026-12-01）：`_source_bump` 一直在写
+            # `source_stat.json`，但**没有任何消费者** —— 典型的
+            # "机制加了没接线"。 degradation 会悄悄换源（本仓库实测
+            # `push2test` 数值差 30 倍、f3 符号相反），不接进面板等于
+            # 这个监控不存在。前端不渲染也没关系：API 可查、自检可查，
+            # 比只躺在磁盘文件里强。
+            "sources": _source_distribution(),
             "config": config_summary(),
             "files": _file_list(),
         }

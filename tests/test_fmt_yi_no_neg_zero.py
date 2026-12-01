@@ -57,12 +57,19 @@ check(_fmt_yi(123456789) == "+1.2", f"1.23 亿应渲染 '+1.2'，实得 {_fmt_yi
 check(_fmt_yi(-987654321) == "-9.9", f"-9.88 亿应渲染 '-9.9'，实得 {_fmt_yi(-987654321)!r}")
 
 # 4. 坏输入返回 None（调用方据此不渲染这一段），不抛异常
-for _bad in (None, "x", "", object(), float("nan"), float("inf")):
+#    ⚠️ 特别地 nan/inf：浮点格式化不会抛异常，`f"{nan:+.1f}"` = "+nan"
+#    —— 会渲染成「(+nan 亿)」进推送。必须显式 isfinite 挡住。
+for _bad in (None, "x", "", object(), float("nan"), float("inf"), float("-inf")):
     try:
         _r = _fmt_yi(_bad)
     except Exception as _e:
         raise SystemExit(f"FAIL: _fmt_yi({_bad!r}) 抛了 {type(_e).__name__}")
-    check(_r is None or isinstance(_r, str), f"坏输入 {_bad!r} 返回了 {_r!r}")
+    # 必须**严格返回 None**。原先写 `_r is None or isinstance(_r, str)`
+    # 太松 —— `+nan` 是 str，于是去掉 isfinite 守卫后注入仍然绿，
+    # 守卫形同虚设。断言要能区分"正确降级"和"渲染出 +nan 亿"。
+    check(_r is None, f"坏输入 {_bad!r} 应返回 None，实得 {_r!r}"
+                      + ("（nan/inf 会渲染成 '+nan 亿' 进推送）"
+                         if isinstance(_bad, float) else ""))
 
 # 5. **不许再有第二份手写实现**：源码里不能再出现 `:+.1f} 亿` 直接渲染
 _src = io.open(os.path.join(_ROOT, "src", "analyze.py"), encoding="utf-8").read()
