@@ -1015,7 +1015,11 @@ def _snap_stubs():
                                  # "有限模式耗尽跳过"这一支）。桩了就必须
                                  # 进名单 —— 又一次「新增桩 → 忘进名单」，
                                  # 由 [桩泄漏] 的 AST 扫描当场抓出。
-                                 "AI_ROUND_BUDGET")),
+                                 "AI_ROUND_BUDGET",
+                                 # ⚠️ 2026-12-02：预算探针的 finally 现在
+                                 # **还原**它（原先快照收了却没还原）。快照
+                                 # 元组里出现这个符号后 AST 扫描即要求登记。
+                                 "_ROUND_DATA_MS")),
                 (_c, "collect", ("OUT", "_news", "_quotes", "_trend",
                                  "datetime", "_log")),
                 (_al, "alert", ("should_alert", "NONE_TS_FILE")),
@@ -5541,7 +5545,19 @@ def _main(ok_all):
                              _A_be.M.run_with_idle_watchdog,
                              _A_be.M.claude_bin,
                              list(_A_be._ROUND_AI_MS),
+                             _A_be._ROUND_DATA_MS,
                              _A_be.AI_ROUND_BUDGET)
+                # 还原目标原先写的是 `_be_old`（列表）—— 从未定义过，只是本
+                # 探针此前从不改 `_ROUND_AI_MS` 的内容，所以 finally 走到那行时
+                # 只要不抛异常就不会被读到；一旦有人给探针加"预置已用时间"
+                # 之类的用例（2026-12-02 试过），就变成 NameError 进
+                # 「预算耗尽行为检查异常」。这里把名字补上，并补还原
+                # `_ROUND_DATA_MS`（快照里收了它，原先却没还原）。
+                _be_old = list(_A_be._ROUND_AI_MS)
+                _be_old_data = _A_be._ROUND_DATA_MS
+                # finally 按位置解包 `_saved_be` —— 两处结构一旦分叉，异常
+                # 只会在 finally 里以 ValueError 冒出，看不出是快照写错了。
+                assert len(_saved_be) == 6, _saved_be
                 _be_path = os.path.join(DIR, "_sc_budget_probe.json")
                 _be_called = []
                 _be_kw = []
@@ -5604,9 +5620,11 @@ def _main(ok_all):
                 finally:
                     (_A_be.M._AI_FAIL_FILE, _A_be.M.run_with_idle_watchdog,
                      _A_be.M.claude_bin, _be_old,
+                     _be_old_data,
                      _A_be.AI_ROUND_BUDGET) = _saved_be
                     _A_be._ROUND_AI_MS.clear()
                     _A_be._ROUND_AI_MS.extend(_be_old)
+                    _A_be._ROUND_DATA_MS = _be_old_data
                     _rm_probe(_be_path)
             except Exception as _ebe:
                 _unverified[0] += 1
