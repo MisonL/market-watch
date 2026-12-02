@@ -8622,6 +8622,82 @@ def _struct_reason(txt, brief, slot=None):
     return None
 
 
+def _ensure_sector_gap(txt, q):
+    """AI 路径的「关注板块」缺失披露，与兜底模板**同口径**（2026-12-02）。
+
+    ## 为什么要有（实测）
+
+    prompt 允许"缺的板块直接省掉、不写占位句"，于是 AI 路径有两种形态：
+      · 部分缺失 → 只列有数据的板块，读者不知道清单不全
+      · **全部缺失 → 整段消失**，读者会以为这段被精简掉了
+        `[实测]` 2026-12-02 13:33「午后开局」：板块源整段失效，
+        推送里完全没有「关注板块」段，而 11:36 那条还有。
+    同一场景兜底模板写的是「数据暂缺 / （另有 N 个板块本轮无数据）」——
+    两条路径口径不一致（[[market-watch-fallback-path-parity]]）。
+
+    ## 只补"披露"，不补内容
+
+    判据用**数据事实**（q 里有没有 f2），不解析 brief 文案：
+      · 部分缺失且已有段 → 段尾补「（另有 N 个板块本轮无数据）」
+      · 全部缺失且无段   → 在「建议」段前补「**关注板块**\\n数据暂缺」
+    不逐项点名（运维口径不进群，与兜底模板同措辞）。兜底文本本身就带
+    这两句，守卫保证**不会重复**；q 完整时逐字不变。
+    """
+    if not isinstance(txt, str) or not txt.strip():
+        return txt
+    try:
+        _items = [_i for _seg, _i in _cfg_items("push") if _i.get("code")]
+    except Exception:
+        return txt
+    if not _items:
+        return txt
+    _miss = []
+    for _i in _items:
+        _code = _i.get("code")
+        # 必须走 `_pq`：q 的键是请求时的完整 secid，直接 q.get 短码会
+        # 静默返回 None，把"有数据"误判成"缺数据"（本文件的老坑）。
+        _x = _pq(q, M._sid(_code), _code)
+        if not isinstance(_x, dict) or not M.isnum(_x.get("f2")):
+            _miss.append(_i.get("name") or _code)
+    if not _miss:
+        return txt
+    _lines = txt.split("\n")
+    _hi = None
+    for _n, _ln in enumerate(_lines):
+        if _ln.strip().startswith("**关注板块**"):
+            _hi = _n
+            break
+    if _hi is None:
+        # 有数据却没写段 = 结构闸门该管的事，渲染层不替它补内容
+        if len(_miss) < len(_items):
+            return txt
+        _sec = ["**关注板块**", "数据暂缺"]
+        _bi = None
+        for _n, _ln in enumerate(_lines):
+            if _ln.strip().startswith("**建议**"):
+                _bi = _n
+                break
+        if _bi is not None:
+            _lines[_bi:_bi] = _sec + [""]
+        else:
+            _lines.extend([""] + _sec)
+        return "\n".join(_lines)
+    if len(_miss) == len(_items):
+        # 段在但全部无数据：段体已是占位，不再追加"另有"
+        return txt
+    if "另有" in txt and "个板块本轮无数据" in txt:
+        return txt
+    # 段尾 = 段头之后的第一条空行或下一个 `**` 段头
+    _end = len(_lines)
+    for _n in range(_hi + 1, len(_lines)):
+        _s = _lines[_n].strip()
+        if _s == "" or _s.startswith("**"):
+            _end = _n
+            break
+    _lines.insert(_end, f"（另有 {len(_miss)} 个板块本轮无数据）")
+    return "\n".join(_lines)
+
+
 def produce_text(brief, hits, plan, slot, q, now, hot=None):
     """生成最终推送文本：AI -> 命中禁用词则重写 -> 仍不行用安全模板。
 
@@ -8801,6 +8877,10 @@ def produce_text(brief, hits, plan, slot, q, now, hot=None):
     # 定位的处理看到的是**已删掉该段**的干净结构。
     txt = _collapse_empty_trigger(txt)
     txt = _norm_sectors(txt)
+    # 缺失披露与兜底路径对齐（2026-12-02）：见 `_ensure_sector_gap`。
+    # 放在 `_norm_sectors` 之后 —— 板块行已是统一形态，这里只按数据事实
+    # 补一句/补一段，不碰任何数字。
+    txt = _ensure_sector_gap(txt, q)
     # ⚠️ 紧接 `_norm_sectors`：那一步已经把板块行改成**统一形态**
     # （`名称 -1.06%（-64.5 亿）`），这里判"段内有没有非零涨跌幅"才不会
     # 被 AI 的自由排版（串行、漏括号）干扰。顺序反过来会漏判。
