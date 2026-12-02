@@ -2840,6 +2840,14 @@ def _sector_coverage(hot) -> str:
     if not isinstance(meta, dict):
         return ""
     state = meta.get("state")
+    # **降级源**（2026-12-02）：东财板块列表整段不可达时，热点涨跌榜改用
+    # 新浪行业（49 个粗分类）。这不是"名单不完整"，而是**换了一套分类口径**
+    # —— 不写清楚，读者会把"玻璃行业 +3.2%"当成东财细分板块的名次。
+    # 与 `partial` 分开措辞：那个是"同一个口径没取全"，这个是"口径变了"。
+    if state == "degraded":
+        total = meta.get("total") or 0
+        return (f"（板块名单降级自新浪行业 {total} 个粗分类，"
+                f"无资金/涨跌家数，名次仅供参考）")
     # ⚠️ `complete` **不能**在这里直接 return ""：名单完整 ≠ 候选池完整。
     # 「成分股没拉到、本轮无法评估」的板块不会进 `pool`，名次依然是子集里的
     # （2026-12-01 实测，见下方 members_unseen 那段）。

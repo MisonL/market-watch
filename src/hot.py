@@ -111,6 +111,27 @@ def fetch_sectors():
         # 19 次需要 127s —— 算术上就不可能取全。
         # 见 `marketlib.sector_rows` 上方的账。
         got, _tot, _complete = M.sector_rows(fs, max_pn=8)
+        # ⚠️ **源级降级**（2026-12-02，竞技场口径）：东财 clist 整段取不到时，
+        # 行业板块切新浪「行业」粗分类。只有热点的涨跌榜能消费它 ——
+        # `alert` 的板块资金扫描**不能**用（新浪没有 f62/f184，拿价格冒充
+        # 资金就是编数），所以降级行带 `_degraded/_flow_missing`，
+        # `analyze()` 只让它们进涨跌榜、不进热点/启动榜。
+        # 判据是 `not got`（整段为空），**不是**"不完整"：不完整时东财的
+        # 细分类与新浪的粗分类会同时存在，混在一起排名会误导。
+        if not got and fs == "m:90+t:2":
+            try:
+                import feeds as _F
+                _fb_rows = _F.sina_sector_rows()
+            except Exception as _fb_e:
+                _fb_rows = []
+                _log(f"新浪行业降级源异常: {type(_fb_e).__name__}: {_fb_e}",
+                     "FEED")
+            if _fb_rows:
+                got, _tot, _complete = _fb_rows, len(_fb_rows), False
+                _sec_meta["state"] = "degraded"
+                _sec_meta["source"] = "sina"
+                _log(f"板块列表降级到新浪行业（{_tot} 个粗分类；无主力净流入/"
+                     f"涨跌家数/60日涨幅）—— 东财 clist 本轮不可用", "FEED")
         # ⚠️ 2026-11-29（Codex P2）：这两个值原先被 `_` 丢弃。
         # 后果是「今日涨幅 TOP3」可能只在**部分名单**里排名，而面板上
         # 一个字都不说 —— 2026-11-28 用户报的「公交 +5.56% 占了涨幅和
@@ -693,6 +714,10 @@ def analyze(top=8):
     _mem_deadline[0] = time.time() + M.data_cap(MEMBERS_BUDGET, "members")
     raw=fetch_sectors()
     rows=[]
+    # 新浪降级行的单独池：只有当日涨跌幅/成交额，缺 f24/f62/f184/家数。
+    # **只在正常池为空时启用**（normal rows 非空时忽略），避免东财细分类
+    # 与新浪粗分类混在一起排名 —— 那是两套口径，混排比没有名次更误导。
+    _deg=[]
     _unseen = 0          # 成分股没拉到（预算用尽）而无法评估的板块数
     for x in raw:
         # ⚠️ f14/f12 必须用 .get()：clist 偶发返回缺字段的行（接口改版、
@@ -714,6 +739,16 @@ def analyze(top=8):
         # 过滤之前，冷启动时会为 1000 个板块各拉一次成分股
         _code = x.get("f12")
         if not _code: continue
+        # 新浪降级行：只有 f3/f6。**不补 f24/f62/f184 的 0** —— 补 0 等于
+        # 把「没有这个字段」伪装成「资金持平 / 位置为零」，正是竞技场复盘
+        # 里「gap 不是 0」的反例。这类行只进涨跌榜，见 `_deg` 的说明。
+        if x.get("_degraded"):
+            _deg.append(dict(tag=x.get("_tag") or "ind", code=_code, name=n,
+                             n=0, mem=set(), chg=chg, f24=None, pct=None,
+                             xlpct=None, vr=None, turn=None, inflow=None,
+                             amt=amt, f134=None, up=None, dn=None,
+                             breadth=None, lead="", _degraded=True))
+            continue
         ms=members(_code)
         # **没拉到 != 成分股太少**（2026-12-01）：预算用尽时 `members`
         # 返回 None，此时我们对这个板块一无所知 —— 不能按"不合格"踢掉，
@@ -756,6 +791,17 @@ def analyze(top=8):
             inflow=_num(x.get("f62")), amt=amt, f134=f134, up=up, dn=dn,
             breadth=up/(up+dn) if (up+dn) else 0.5, lead=x.get("f128") or ""))
     if not rows:
+        # 降级路径：正常池为空但拿到了新浪行业。只输出涨跌榜 ——
+        # strong/start 依赖 f24/量比/成分股/资金，降级行一个都没有，
+        # 拿它们排名就是编造。`_sector_meta.state="degraded"` 会进
+        # `_sector_coverage`，推送标题上明写"降级源、粗分类"。
+        if _deg:
+            _td, _tu = _split_boards(_deg)
+            _log(f"热点/启动榜本轮不可用（板块名单为新浪行业降级源，"
+                 f"无资金/家数/60日涨幅）—— 涨跌榜用 {len(_deg)} 个粗分类")
+            return {"strong":[],"start":[],"top_up":_tu,"top_dn":_td,
+                    "pool":0,"dedup":len(_deg),"members_unseen":0,
+                    "_sector_meta":dict(_LAST_SECTOR_META)}
         # ⚠️ 候选池为空有**两个完全不同的原因**，原日志只写「clist 可能被限流」
         # 把排查方向带偏了：
         #   ① clist 真的没取到数据（限流 / 接口故障）—— `raw` 为空；

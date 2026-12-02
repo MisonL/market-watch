@@ -2246,11 +2246,19 @@ def api(path, q):
             # 和 `partial`（确认少了）对读者是两件事，前者等下一轮、
             # 后者要查为什么少。压成 bool 就又回到"把未知当确定"。
             _state = None
+            _source = None
             _total = None
             if isinstance(_m, dict):
                 _s = _m.get("state")
-                if _s in ("complete", "partial", "unknown"):
+                # 第四态 `degraded`（2026-12-02）：东财板块列表不可达、
+                # 涨跌榜改用新浪行业粗分类。它不是"没取全"，是**换了一套
+                # 分类口径** —— 压成 unknown 会让面板与未知混为一谈，
+                # 读者也就看不到"这次数字来自新浪"。
+                if _s in ("complete", "partial", "unknown", "degraded"):
                     _state = _s
+                _src = _m.get("source")
+                if isinstance(_src, str) and _src:
+                    _source = _src
                 _t = _m.get("total")
                 if isinstance(_t, int) and not isinstance(_t, bool) and _t > 0:
                     _total = _t
@@ -2260,6 +2268,7 @@ def api(path, q):
                     "dedup": _d.get("dedup") if isinstance(
                         _d.get("dedup"), int) else None,
                     "sector_state": _state,
+                    "sector_source": _source,
                     "total": _total,
                     "rows": _rows}
         except Exception:

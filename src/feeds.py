@@ -143,6 +143,57 @@ def _curl(url, ref=None, timeout=12, enc="auto"):
     except UnicodeDecodeError:
         return raw.decode("gbk", "ignore")
 
+SINA_HY_URL = ("https://vip.stock.finance.sina.com.cn/q/view/"
+               "newSinaHy.php?param=block")
+
+
+def sina_sector_rows():
+    """新浪行业板块 —— 东财板块列表不可用时的**源级降级**（2026-12-02）。
+
+    照搬 ashare-arena（缅A竞技场）的降级口径：主源失败切备用源，结果的
+    来源必须标明，缺的字段写 gap、**绝不补 0**。本仓库原先只有**传输层**
+    兜底（代理 / firecrawl），源仍然是东财 —— 东财整站不可达时 clist
+    依旧全空，热点榜与涨跌榜整段消失。
+
+    覆盖边界（照实写在行上，不靠调用方记得）：
+      · 只有**行业**（49 个粗分类）；概念板块新浪没有对应源
+      · 无主力净流入（f62/f184）、无涨跌家数（f104/f105）、无 60 日涨幅（f24）
+      · 行带 `_degraded=True` / `_flow_missing=True` / `_src="sina"`，
+        下游只能拿它做「当日涨跌幅」类展示，不能当资金/位置依据
+
+    返回 clist 形状（f12/f14/f3/f6）。比真实 clist 少字段是**故意**的 ——
+    多补一个 0 就等于把「没数据」伪装成「数据是 0」。
+    """
+    txt = _curl(SINA_HY_URL, ref="https://finance.sina.com.cn/", enc="gbk")
+    if not txt or "=" not in txt:
+        return []
+    body = txt.split("=", 1)[1].strip().rstrip(";")
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    out = []
+    for key, raw in payload.items():
+        parts = str(raw).split(",")
+        if len(parts) < 8:
+            continue
+        try:
+            chg = float(parts[5])
+            amt = float(parts[7])
+        except (TypeError, ValueError):
+            continue
+        name = parts[1].strip()
+        if not name:
+            continue
+        out.append({
+            "f12": str(key), "f14": name, "f3": chg, "f6": amt,
+            "_src": "sina", "_degraded": True, "_flow_missing": True,
+        })
+    return out
+
+
 def from_tencent(codes):
     """codes: 腾讯代码列表。返回 {tencent_code: dict}"""
     out = {}
