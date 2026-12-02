@@ -106,6 +106,9 @@ RATE = p_state("rate.json")
 # 必须同步这里（已有自检项覆盖「面板常量与实现漂移」这一类）。
 HOT_CACHE_PATH = p_state("hot_cache.json")
 FEED_HEALTH_PATH = p_state("feed_health.json")
+# 板块源状态（2026-12-02，hot.fetch_sectors 每轮落盘）：与 hot_cache 分开，
+# 因为降级轮不写缓存 —— 只读缓存时面板会把几小时前的旧名单当成"当前"。
+SECTOR_HEALTH_PATH = p_state("sector_health.json")
 SECTORS = p_conf("sectors.json")
 CONFIG = p_conf("config.json")
 LOG = p_log("watch.log")
@@ -949,6 +952,42 @@ def feed_health():
     _dg = _raw.get("degraded")
     if isinstance(_dg, list):
         _out["degraded"] = [x for x in _dg if isinstance(x, str)][:4]
+    return _out
+
+
+def live_sector_health():
+    """**当前**板块源状态（state/source/total/age_s），与 hot_cache 无关。
+
+    为什么单独一个端点字段（2026-12-02）：`hot.analyze_cached` 在降级轮
+    （pool=0）**不写缓存**，于是 `/api/boards` 读到的 `sector_state` 是
+    几小时前那一轮的 —— 东财整段不可达时，面板会显示"部分名单"而不是
+    "已降级到新浪行业"，归因误导。这个文件由 `hot.fetch_sectors()`
+    **每轮**落盘，只描述数据源状态。
+
+    任何字段都可能缺失（文件还没生成 / 半截写入 / 旧 schema）；
+    逐字段守卫，坏值一律当未知 —— 与 `feed_health()` 同口径。
+    """
+    import time as _t_lsh
+    import math as _m_lsh
+    _raw = read_json(SECTOR_HEALTH_PATH, None)
+    _out = {"state": None, "source": None, "total": None, "age_s": None}
+    if not isinstance(_raw, dict):
+        return _out
+    _st = _raw.get("state")
+    if isinstance(_st, str) and _st in ("complete", "partial", "unknown",
+                                        "degraded"):
+        _out["state"] = _st
+    _src = _raw.get("source")
+    if isinstance(_src, str) and _src:
+        _out["source"] = _src
+    _tot = _raw.get("total")
+    if isinstance(_tot, int) and not isinstance(_tot, bool) and _tot >= 0:
+        _out["total"] = _tot
+    _ts = _raw.get("ts")
+    if (isinstance(_ts, (int, float)) and not isinstance(_ts, bool)
+            and _m_lsh.isfinite(_ts)
+            and 0 <= _ts <= _t_lsh.time() + 86400):
+        _out["age_s"] = max(0, int(_t_lsh.time() - _ts))
     return _out
 
 
@@ -2270,11 +2309,15 @@ def api(path, q):
                     "sector_state": _state,
                     "sector_source": _source,
                     "total": _total,
-                    "rows": _rows}
+                    "rows": _rows,
+                    # 当前板块源状态（与缓存无关）：降级轮不写缓存，
+                    # 只有它能说清"现在是不是新浪降级源"。
+                    "live": live_sector_health()}
         except Exception:
             # 面板端点**永不抛**：读失败一律回空榜，让其余段照常渲染
             return {"age_sec": None, "pool": None, "dedup": None,
                     "sector_state": None, "total": None,
+                    "live": live_sector_health(),
                     "rows": {"top_up": [], "top_dn": [], "strong": [],
                              "start": []}}
     return None
@@ -2628,15 +2671,28 @@ async function render(){
     // 后者不能说成"未取全" —— 那是把"不知道"讲成"知道缺少"。
     const inc = boards.sector_state === "partial";
     const unk = boards.sector_state === "unknown";
+    const deg = boards.sector_state === "degraded";
+    /* 当前板块源状态（2026-12-02）：降级轮不写 hot_cache，缓存里的
+       sector_state 可能是几小时前的。`live` 来自每轮都落盘的
+       state/sector_health.json —— 只有它能说清"现在"是不是降级源。
+       30 分钟内的记录才算"当前"（盘中每 5 分钟一轮）。 */
+    const live = boards.live || {};
+    const liveDeg = live.state === "degraded"
+        && (live.age_s == null || live.age_s <= 1800);
     const incTag = inc ? "（部分名单，名次仅供参考）"
-        : unk ? "（名单完整度未确认）" : "";
+        : unk ? "（名单完整度未确认）"
+        : deg ? "（降级源粗分类，名次仅供参考）" : "";
     h += `<div class="kv">榜单数据
-        <b class="${(stale||inc||unk)?"err":""}">${esc(ageTxt)}</b>
+        <b class="${(stale||inc||unk||deg||liveDeg)?"err":""}">${esc(ageTxt)}</b>
         <span style="font-size:11px">候选池 ${boards.pool==null?"—":boards.pool} 个板块${
           boards.dedup==null?"":`（去重后 ${boards.dedup}）`}${
           inc?` · ⚠ 板块名单未取全（服务端总数 ${boards.total==null?"?":boards.total}），`+
               "下面的名次只是在已取到的板块里排的，不代表全市场":""}${
           unk?" · 板块名单完整度未知（服务端未声明总数），名次可能不覆盖全市场":""}${
+          liveDeg?` · ⚠ 当前板块源已降级（${
+            live.source==="sina"?"新浪行业":esc(live.source||"未知源")}${
+            live.total==null?"":` ${live.total} 个粗分类`}，无资金/家数），`+
+            "榜单名次仅供参考":""}${
           stale?" · 疑似过期（盘中应每 10 分钟内更新）":""}</span></div>`;
     const boardRow = (r, cls) => `<span class="chip">${esc(r.name)}
         <b class="${cls}">${r.chg>=0?"+":""}${r.chg.toFixed(2)}%</b></span>`;

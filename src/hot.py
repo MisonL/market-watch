@@ -87,6 +87,30 @@ cj = _cj
 # 这个项目反复栽在"把未知呈现成确定"，这里不能再犯。
 _LAST_SECTOR_META = {"state": "unknown", "total": 0}
 
+# 本轮板块源状态的**独立落盘**（2026-12-02），供 `/api/boards` 在
+# hot_cache 过期时仍能说清"现在的板块源是什么状态"。
+#
+# 为什么不能只靠 hot_cache：降级轮 `pool=0` **不写缓存**（刻意 —— 避免把
+# 降级结果缓存 5 分钟、在源恢复后仍被推送复用）。于是东财整段不可达时，
+# 面板读到的还是几小时前的旧缓存，`sector_state=degraded` 那条透传链路
+# **在生产上不可达** —— 又一次"机制加了没接上消费端"。
+# 这个文件只描述**数据源状态**（不参与排名、不参与推送），写失败不影响取数。
+SECTOR_HEALTH = p_state("sector_health.json")
+
+
+def _write_sector_health(meta):
+    """落盘本轮板块源状态；任何失败都吞掉（可观测性不许拖垮取数）。"""
+    try:
+        M._atomic_write_json(SECTOR_HEALTH, {
+            "ts": int(time.time()),
+            "state": meta.get("state"),
+            "source": meta.get("source"),
+            "total": meta.get("total"),
+        })
+    except Exception:
+        pass
+
+
 
 def fetch_sectors():
     """拉全部行业+概念板块（含 f24=60日涨跌幅）"""
@@ -160,6 +184,7 @@ def fetch_sectors():
                 continue
             x["_tag"]=tag; out.append(x)
     _LAST_SECTOR_META.update(_sec_meta)
+    _write_sector_health(_sec_meta)
     return out
 
 MEMBERS_BUDGET = 40     # members 拉取的整轮时间上限（秒）。
