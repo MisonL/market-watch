@@ -8698,6 +8698,64 @@ def _ensure_sector_gap(txt, q):
     return "\n".join(_lines)
 
 
+def _ensure_rank_cov(txt, hot):
+    """涨跌榜段头补齐「名单完整度/降级源」标注（2026-12-02）。
+
+    ## 为什么（实测）
+
+    `_sector_coverage` 的标注已经写进 brief 与兜底模板，但 **AI 路径从来
+    不转述它**：`state/history/pushes.jsonl` 363 条推送里 `名次仅供参考`
+    出现 **0 次**。于是 2026-12-02 板块源降级那几轮，读者看到的是
+    「今日涨幅 TOP3 / 玻璃行业 +2.45%」—— 不知道这是新浪 48 个**粗分类**
+    的名次，也不知道名单并不完整；而 11-30 用户实报的正是这个问题
+    （pool=2 时"涨幅第一"只是仅有的两个之一）。
+
+    「格式完全确定 → 代码层做到 100%」是本仓库已确立的做法（见
+    `_norm_sectors`）：prompt 里 ⑥b 要求"逐字照抄"，实测 AI 只抄了段头、
+    丢了标注，所以补在代码层，而不是再去改 prompt 措辞。
+
+    ## 不做什么
+
+    · `_sector_coverage` 返回空串（名单完整且全部评估过）时**逐字不变**；
+    · 文本里已有该标注（兜底模板的形态）→ 不重复补；
+    · 只在**榜单段头行**上补，不碰任何条目数字。
+    """
+    if not isinstance(txt, str) or not txt.strip():
+        return txt
+    try:
+        _cov = _sector_coverage(hot)
+    except Exception:
+        return txt
+    if not _cov or _cov in txt:
+        return txt
+    _out, _hit = [], 0
+    for _ln in txt.split("\n"):
+        _h = _rank_hdr_of(_ln)
+        _st = _ln.strip()
+        if (not _h or _cov in _st
+                or "名次仅供参考" in _st or "名次不完整" in _st):
+            _out.append(_ln)
+            continue
+        _pos = _st.find(_h)
+        if _pos < 0:
+            # `_rank_hdr_of` 已按全角归一匹配，原文里找不到 ASCII 段头
+            # 说明模型用了别的写法 —— 不在猜的位置硬塞，留给人工发现。
+            _out.append(_ln)
+            continue
+        _head = _st[:_pos + len(_h)]
+        _rest = _st[_pos + len(_h):]
+        # 盘前标注紧跟段头（`（盘前参考价）`）：标注补在它**之后**，
+        # 与兜底模板 `【标题】{盘前}{完整度}` 的顺序一致。
+        _m = re.match(r"[（(][^）)]*[）)]", _rest)
+        if _m:
+            _head += _m.group(0)
+            _rest = _rest[_m.end():]
+        _lws = _ln[:len(_ln) - len(_ln.lstrip())]
+        _out.append(_lws + _head + _cov + _rest)
+        _hit += 1
+    return "\n".join(_out) if _hit else txt
+
+
 def produce_text(brief, hits, plan, slot, q, now, hot=None):
     """生成最终推送文本：AI -> 命中禁用词则重写 -> 仍不行用安全模板。
 
@@ -8881,6 +8939,9 @@ def produce_text(brief, hits, plan, slot, q, now, hot=None):
     # 放在 `_norm_sectors` 之后 —— 板块行已是统一形态，这里只按数据事实
     # 补一句/补一段，不碰任何数字。
     txt = _ensure_sector_gap(txt, q)
+    # 涨跌榜段头的完整度/降级源标注同理：brief 与兜底模板都写了，AI 路径
+    # 实测从不转述（363 条历史推送 0 次），见 `_ensure_rank_cov`。
+    txt = _ensure_rank_cov(txt, hot)
     # ⚠️ 紧接 `_norm_sectors`：那一步已经把板块行改成**统一形态**
     # （`名称 -1.06%（-64.5 亿）`），这里判"段内有没有非零涨跌幅"才不会
     # 被 AI 的自由排版（串行、漏括号）干扰。顺序反过来会漏判。
