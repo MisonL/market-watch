@@ -1021,7 +1021,11 @@ def _snap_stubs():
                                  # 元组里出现这个符号后 AST 扫描即要求登记。
                                  "_ROUND_DATA_MS")),
                 (_c, "collect", ("OUT", "_news", "_quotes", "_trend",
-                                 "datetime", "_log")),
+                                 "datetime", "_log",
+                                 # 2026-12-02：`[跨进程日志去重]` 的探针
+                                 # 现在重定向 FEED_HEALTH（原先写生产
+                                 # feed_health.json），桩了就要登记。
+                                 "FEED_HEALTH")),
                 (_al, "alert", ("should_alert", "NONE_TS_FILE")),
                 (_fd, "feeds", ("_curl", "backup_quotes")),
                 # ⚠️ 2026-10-11 审查：`fetch_news` 是 `_isolate_run_deps` 的
@@ -2878,6 +2882,15 @@ def _main(ok_all):
                 _saved_f5 = M._PERM_DEAD_LOG_FILE
                 _pf5 = os.path.join(CACHE_DIR, "_sc_dedup_collect_hits.json")
                 _out5 = os.path.join(CACHE_DIR, "_sc_collect_out.json")
+                # ⚠️ 2026-12-02：`_main()` 成功后会写 `FEED_HEALTH`（模块级
+                # 常量，不是 OUT）—— 不重定向就把**生产 feed_health.json**
+                # 覆盖成探针数据：时间戳是上面桩死的 2026-10-08 10:30、
+                # 状态是虚构的 21/21（真实板块源可能正 0/12 全挂）。
+                # `[实测]` 12-02 15:12 跑一次自检，面板随即显示
+                # 「板块 ok 12/12」，而同一时刻东财板块源整段不可达。
+                # 这正是本项要防的"自检改变被测系统"，且它会让
+                # [降级链会掩盖问题] 在用户可见层面**反向发生**。
+                _pfh5 = os.path.join(CACHE_DIR, "_sc_collect_feed.json")
                 _n5 = [0]
                 _ol5 = M.log
                 # ⚠️ collect.py 用 `from marketlib import log as _log`（导入时
@@ -2886,7 +2899,8 @@ def _main(ok_all):
                 # "日志丢失"而非"去重失效"（2026-10-08 元审查 P2）。
                 # 必须连 from-import 绑定一起桩。
                 _oc5 = getattr(_C5, "_log", None)
-                _o5 = (_C5.OUT, _C5._quotes, _C5._trend, _C5._news, _C5.datetime)
+                _o5 = (_C5.OUT, _C5.FEED_HEALTH, _C5._quotes, _C5._trend,
+                       _C5._news, _C5.datetime)
                 class _DT5(datetime.datetime):
                     @classmethod
                     def now(cls, tz=None):
@@ -2898,6 +2912,8 @@ def _main(ok_all):
                     if _oc5 is not None:
                         _C5._log = lambda *a, **k: _n5.__setitem__(0, _n5[0] + 1)
                     _C5.OUT = _out5
+                    _C5.FEED_HEALTH = _pfh5
+                    _rm_probe(_pfh5)
                     _C5.datetime = _t5.SimpleNamespace(
                         datetime=_DT5, date=datetime.date,
                         timedelta=datetime.timedelta, time=datetime.time)
@@ -2911,9 +2927,9 @@ def _main(ok_all):
                     if _oc5 is not None:
                         _C5._log = _oc5
                     M._PERM_DEAD_LOG_FILE = _saved_f5
-                    (_C5.OUT, _C5._quotes, _C5._trend, _C5._news,
-                     _C5.datetime) = _o5
-                    for _p5 in (_pf5, _out5):
+                    (_C5.OUT, _C5.FEED_HEALTH, _C5._quotes, _C5._trend,
+                     _C5._news, _C5.datetime) = _o5
+                    for _p5 in (_pf5, _out5, _pfh5):
                         _rm_probe(_p5)
                 if any(_x5 != "ok" for _x5 in _r5):
                     _ld.append(f"collect._main 探针未走到日志行（返回 {_r5}）"
@@ -20518,6 +20534,16 @@ def _main(ok_all):
                 # 的边界（见上方"守卫的覆盖面就是它的有效性边界"）。
                 ("alert.NONE_TS_FILE",
                  (("assign", "_AL.NONE_TS_FILE = _none_probe"),)),
+                # ⚠️ `collect.FEED_HEALTH`（2026-12-02 补）：`_main()` 探针
+                # 调三次 `collect._main()`，每次成功路径都会写这个常量 ——
+                # 原先它既不在重定向表也不在还原表，于是**每次自检都把
+                # 生产 feed_health.json 覆盖成探针数据**（时间 2026-10-08
+                # 10:30、虚构 21/21）。`[实测]` 12-02 15:12 自检后面板显示
+                # 「板块 ok 12/12」，而真实板块源 0/12。收盘后 collect
+                # 不再写（out_of_window 提前 return），假状态会一直留到
+                # 下一个交易日 —— 正是"自检改变被测系统"的最坏形态。
+                ("collect.FEED_HEALTH",
+                 (("assign", "_C5.FEED_HEALTH = _pfh5"),)),
         ):
             if _assigns is None:
                 break
@@ -20590,6 +20616,14 @@ def _main(ok_all):
             _alert_none_now = getattr(_ALsc, "NONE_TS_FILE", None)
         except Exception:
             _alert_none_now = None
+        # 同 `alert.NONE_TS_FILE`：`collect.FEED_HEALTH` 是**独立常量**，
+        # 指向生产 feed_health.json。探针重定向后必须指回去，否则
+        # 后续检查项与面板读到的都是探针数据。
+        try:
+            import collect as _Csc
+            _collect_feed_now = getattr(_Csc, "FEED_HEALTH", None)
+        except Exception:
+            _collect_feed_now = None
         _const_now = {
             "M.PENDING": _Msc.PENDING,
             "RL.RATE_FILE": _Msc.RL.RATE_FILE,
@@ -20619,6 +20653,7 @@ def _main(ok_all):
             # 教训同 `_isolate_dcache` 里那句：**同一份文件的每个常量都要
             # 一起重定向**，漏一个就等于没做 —— 所以这里也要进对账表。
             "alert.NONE_TS_FILE": _alert_none_now,
+            "collect.FEED_HEALTH": _collect_feed_now,
             # ⚠️ _AI_FAIL_FILE 原先同样既不在重定向表、也不在还原表 ——
             # 而 `[缺失数据的 AI 例外规则]` 的 prompt 拼装探针会调
             # `ai_analyze`，桩返回空正文 → 走"空输出→熔断"分支 →
@@ -20646,6 +20681,7 @@ def _main(ok_all):
             "_PERM_DEAD_LOG_FILE": p_cache("perm_dead_warn.json"),
             "_LEVELS_NONE_FILE": p_cache("none_ts.json"),
             "alert.NONE_TS_FILE": p_cache("none_ts.json"),
+            "collect.FEED_HEALTH": p_state("feed_health.json"),
             "_AI_FAIL_FILE": p_cache("ai_fail.json"),
         }
         for _cn, _cv in _const_now.items():

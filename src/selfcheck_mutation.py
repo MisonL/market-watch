@@ -915,6 +915,22 @@ MUTANTS = [
      "（实测会把真实盯盘 AI 关 10 分钟，日志却写'主备双败'指向网络）",
      "_AI_FAIL_FILE 的探针没有重定向"),
 
+    # --- 自检探针把生产 feed_health.json 覆盖成虚构状态 ---
+    # `[实测]` 2026-12-02 15:12：`[跨进程日志去重]` 的 `collect._main()`
+    # 探针跑三次，每次都写 FEED_HEALTH —— 而它原先既不在重定向表也不在
+    # 还原表。面板随即显示「板块 ok 12/12、时间 2026-10-08 10:30」，
+    # 同一时刻东财板块源 0/12 整段不可达。收盘后 collect 走
+    # out_of_window 提前返回、不再重写，假状态留到下一交易日。
+    # 本变异体把探针里的重定向摘掉 —— 静态契约锚必须报出
+    # "collect.FEED_HEALTH 的探针没有重定向"。
+    ("sc-collect-probe-writes-prod-feedhealth",
+     "selfcheck.py",
+     '                    _C5.FEED_HEALTH = _pfh5\n',
+     '                    pass  # 注入：探针不再重定向 feed_health\n',
+     "[自检对生产状态的副作用] 自检探针不得写生产 feed_health.json"
+     "（实测会把面板健康状态覆盖成虚构的 21/21，掩盖真实板块源故障）",
+     "collect.FEED_HEALTH 的探针没有重定向"),
+
     # --- 双败归因退化成"一律怪配置"（[AI 熔断与双败归因] 应抓）---
     # 真缺陷形态：`_dual_fail_verdict` 不分 stderr 内容、永远返回"查
     # modelOverrides"。这正是 2026-10-21 那 7 轮日志的**错误指引** ——
