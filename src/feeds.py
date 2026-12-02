@@ -10,7 +10,7 @@
   新浪 s_sh000001:   名称,现价,涨跌额,涨跌%,成交量(手),成交额(万)
   新浪 rt_hkHSI:     code,名称,今开,昨收,最高,最低,现价,涨跌额,涨跌%,...
 """
-import subprocess, json, os, sys
+import subprocess, json, os, sys, time
 
 # 允许 MW_DIR 覆盖：测试可在沙箱里跑而完全不碰线上状态文件
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # src/
@@ -146,6 +146,12 @@ def _curl(url, ref=None, timeout=12, enc="auto"):
 SINA_HY_URL = ("https://vip.stock.finance.sina.com.cn/q/view/"
                "newSinaHy.php?param=block")
 
+# 新浪行业板块的进程内缓存（2026-12-02）：`hot.fetch_sectors()` 一轮会被
+# 调两次（build_brief 一次、兜底渲染一次），不缓存就是两次同源请求 ——
+# 而备用源恰恰是"主源被封、请求量最该收敛"的场景。TTL 60s：远小于调度
+# 间隔，不会让两轮看到不同的名单。
+_SINA_HY_CACHE = [0.0, None]
+
 
 def sina_sector_rows():
     """新浪行业板块 —— 东财板块列表不可用时的**源级降级**（2026-12-02）。
@@ -164,6 +170,10 @@ def sina_sector_rows():
     返回 clist 形状（f12/f14/f3/f6）。比真实 clist 少字段是**故意**的 ——
     多补一个 0 就等于把「没数据」伪装成「数据是 0」。
     """
+    # 60s 进程内缓存：build_brief 与兜底渲染会各调一次，备用源不该被打两遍
+    if (_SINA_HY_CACHE[1] is not None
+            and time.time() - _SINA_HY_CACHE[0] < 60):
+        return [dict(x) for x in _SINA_HY_CACHE[1]]
     txt = _curl(SINA_HY_URL, ref="https://finance.sina.com.cn/", enc="gbk")
     if not txt or "=" not in txt:
         return []
@@ -191,6 +201,8 @@ def sina_sector_rows():
             "f12": str(key), "f14": name, "f3": chg, "f6": amt,
             "_src": "sina", "_degraded": True, "_flow_missing": True,
         })
+    _SINA_HY_CACHE[0] = time.time()
+    _SINA_HY_CACHE[1] = [dict(x) for x in out]
     return out
 
 

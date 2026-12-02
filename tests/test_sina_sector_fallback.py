@@ -59,6 +59,7 @@ _RAW = (
 
 # ---------- ① 解析：JS 赋值 -> clist 形状行 + 降级标记 ----------
 _saved_curl = feeds._curl
+feeds._SINA_HY_CACHE[0], feeds._SINA_HY_CACHE[1] = 0.0, None
 feeds._curl = lambda *a, **k: _RAW
 try:
     _rows = feeds.sina_sector_rows()
@@ -76,7 +77,16 @@ check(_r.get("_degraded") and _r.get("_flow_missing")
 check("f62" not in _r and "f184" not in _r and "f24" not in _r,
       "降级行补了不存在的字段 —— 下游会把它读成 0（gap 冒充 0）")
 
-# 响应不是预期形态 -> 空列表，不抛异常
+# 进程内缓存：60s 内第二次调用**不再打上游**（build_brief + 兜底各调一次）
+feeds._curl = lambda *a, **k: "<html>blocked</html>"
+try:
+    check(len(feeds.sina_sector_rows()) == 2,
+          "缓存未生效：第二次调用又打了上游（备用源被请求两遍）")
+finally:
+    feeds._curl = _saved_curl
+
+# 响应不是预期形态 -> 空列表，不抛异常（先清缓存，否则会命中上面的缓存）
+feeds._SINA_HY_CACHE[0], feeds._SINA_HY_CACHE[1] = 0.0, None
 feeds._curl = lambda *a, **k: "<html>blocked</html>"
 try:
     check(feeds.sina_sector_rows() == [], "非预期响应当返回空列表")
