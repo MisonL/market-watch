@@ -184,22 +184,33 @@ check(_s.feed(_line("text_delta", "更多正文")) is False,
 #   ② 线性：4MB 的耗时不得超过 1MB 的 8 倍（真 O(N²) 会是 16 倍）。
 #      比值判据本身仍受噪声影响，所以取**多轮最小值**压抖动，
 #      并把阈值放宽到 8 倍（留足 GC 余量，仍能把 16 倍挡在外面）。
+#
+# ⚠️⚠️ 第三次改判据（2026-12-02，全量套件下实测假红 19.4 倍）：
+# **计时必须用 `process_time()`（本进程 CPU 时间），不能用墙钟。**
+# 同一份代码在空闲机上实测：1MB/4MB 的**墙钟**比值 ~10 倍，而 **CPU**
+# 比值 4.2 倍（真实线性）—— 墙钟里那一大截是分配/缺页/调度等待，
+# 与算法复杂度无关；全量套件并发跑时它被放大到 19 倍，把线性实现
+# 判成 O(N²)。CPU 时间不计"等别的进程"，并行负载下稳定。
+# 判据不变：真 O(N²) 的 CPU 也会是 16 倍，仍会被 8 倍阈值挡住。
 def _chunk_of(n_lines=4):
     return b"".join(_line("thinking_delta", "y" * 300, key="thinking")
                     for _ in range(n_lines))        # ~1.5KB
 
 
 def _feed_incremental(mb, rounds=3):
-    """增量扫描：只扫新块。取多轮**最小值**（压制 GC 抖动）。"""
+    """增量扫描：只扫新块。取多轮**最小值**（压制 GC 抖动）。
+
+    计时用 CPU 时间 —— 见上方第三次改判据的说明。
+    """
     _chunk = _chunk_of()
     _n = int(mb * 1024 * 1024) // len(_chunk)
     _best = None
     for _ in range(rounds):
         _sc = M._StreamScanner()
-        _t0 = time.monotonic()
+        _t0 = time.process_time()
         for _ in range(_n):
             _sc.feed(_chunk)
-        _dt = time.monotonic() - _t0
+        _dt = time.process_time() - _t0
         _best = _dt if _best is None else min(_best, _dt)
     return _best
 
@@ -216,11 +227,11 @@ def _feed_quadratic(mb, rounds=3):
     _best = None
     for _ in range(rounds):
         _bufs = []
-        _t0 = time.monotonic()
+        _t0 = time.process_time()
         for _ in range(_n):
             _bufs.append(_chunk)
             M._ai_stream_kind(b"".join(_bufs))
-        _dt = time.monotonic() - _t0
+        _dt = time.process_time() - _t0
         _best = _dt if _best is None else min(_best, _dt)
     return _best
 

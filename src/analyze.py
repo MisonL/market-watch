@@ -8645,8 +8645,14 @@ def _ensure_sector_gap(txt, q):
     """
     if not isinstance(txt, str) or not txt.strip():
         return txt
+    # q 的生产路径永远是 dict（quotes() 的返回值），但本函数会被自检/
+    # 单测直接调用，`_pq(q, ...)` 在 q=None 时抛 AttributeError ——
+    # 类型守卫成本为零，与 `_norm_sectors` 的同款守卫一致。
+    if not isinstance(q, dict):
+        return txt
     try:
-        _items = [_i for _seg, _i in _cfg_items("push") if _i.get("code")]
+        _items = [_i for _seg, _i in _cfg_items("push")
+                  if isinstance(_i, dict) and _i.get("code")]
     except Exception:
         return txt
     if not _items:

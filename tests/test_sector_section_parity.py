@@ -111,6 +111,10 @@ try:
     _fb2 = _TEXT.replace("半导体 +1.00%（+1.0 亿）", "数据暂缺")
     _t6 = _run(_fb2, {})
     check(_t6 == _fb2, "兜底「数据暂缺」形态被重复补段")
+
+    # ---------- ⑦ 形状守卫：q=None / 非 dict 时不抛异常 ----------
+    _t7 = A._ensure_sector_gap(_TEXT, None)
+    check(_t7 == _TEXT, "q=None 时抛了异常或改动了文本")
 finally:
     A._cfg_items = _saved_cfg
 
