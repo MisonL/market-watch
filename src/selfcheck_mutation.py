@@ -5989,6 +5989,9 @@ def run(S, skip_ai=True):
     # 层的 webhook 守卫第二支（MW_DIR != DIR）在沙箱进程内是循环论证
     # （DIR 本来就等于 MW_DIR）—— 需要一个与检查逻辑无关的硬标记。
     env = dict(os.environ, MW_DIR=S, MW_MUT_SANDBOX="1",
+               # 探针不真的打 firecrawl/keenable：变异回归只验检查器逻辑，
+               # 不能把云端账号额度当燃料（w2 P1-2 的放大路径）。
+               MW_PROBE_NO_CLOUD="1",
                MW_LAUNCHAGENTS=os.path.join(S, "LaunchAgents"),
                # launchd 夹具：`[定时任务]` 的三支 rc 判定（0/设计内非零/真故障）
                # 从此在沙箱恒可达，不再随宿主机重启/bootstrap 归零而漂移。

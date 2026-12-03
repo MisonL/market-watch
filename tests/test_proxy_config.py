@@ -244,6 +244,35 @@ finally:
     M.firecrawl_json = _orig_fc3
     M.keenable_json = _orig_kc3
 
+# ⑧c `MW_PROBE_NO_CLOUD=1` 时探针不得打云端（变异回归的额度保护）
+_pcalls2 = []
+_orig_px4 = M.proxy_json
+_orig_fc4 = M.firecrawl_json
+_orig_kc4 = M.keenable_json
+_old_env4 = os.environ.get("MW_PROBE_NO_CLOUD")
+try:
+    M.set_data_deadline(None)
+    M.proxy_json = lambda *a, **k: None
+    M.firecrawl_json = lambda *a, **k: (
+        _pcalls2.append("fc"), None)[1]
+    M.keenable_json = lambda *a, **k: (
+        _pcalls2.append("kc"), None)[1]
+    os.environ["MW_PROBE_NO_CLOUD"] = "1"
+    M._fallback_get("http://h5.example/x", host="h5.example", probe=True)
+    check(not _pcalls2,
+          f"MW_PROBE_NO_CLOUD=1 时探针仍打了云端：{_pcalls2}")
+    M._fallback_get("http://h5.example/x", host="h5.example", probe=False)
+    check("fc" in _pcalls2 and "kc" in _pcalls2,
+          f"非探针请求不应被 MW_PROBE_NO_CLOUD 拦住：{_pcalls2}")
+finally:
+    M.proxy_json = _orig_px4
+    M.firecrawl_json = _orig_fc4
+    M.keenable_json = _orig_kc4
+    if _old_env4 is None:
+        os.environ.pop("MW_PROBE_NO_CLOUD", None)
+    else:
+        os.environ["MW_PROBE_NO_CLOUD"] = _old_env4
+
 # ⑨ 预算耗尽后本地代理有每进程次数上限
 _orig_pj2 = M.proxy_json
 try:

@@ -3921,6 +3921,11 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                         f"{url[:60]}")
         # 预算耗尽不是站点故障：照旧不记站点连击（与原先的早退语义一致）
         return None
+    if probe and os.environ.get("MW_PROBE_NO_CLOUD"):
+        # 变异回归/诊断语境：探针只验证本机直连与代理，不真的打云端。
+        # 否则 411 个变异体各跑一次 selfcheck，会把 keenable/firecrawl 的
+        # 账号级额度当成回归燃料（w2 P1-2 的同型放大）。
+        return None
     # ⚠⚠ 2026-11-11（审查，P2）：**firecrawl 不能硬编码自己的 90s**。
     # 原写 `timeout=FIRECRAWL_TIMEOUT`（固定 90s），而 `cj()` 的 `timeout` 参数
     # 已经贯穿了直连重试与代理两档 —— 只有末端这档不认账。
