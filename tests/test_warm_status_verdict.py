@@ -62,6 +62,27 @@ check(_v({"ts": _NOW + 3600, "rc": 0})[0] == "unverified",
 _s, _m = _v({"ts": _NOW - 37 * 3600, "rc": 0})
 check(_s == "fail" and "36h" in _m, f"37h 未跑应 fail：{_s}/{_m}")
 
+# ③b 超过 36h 但期间没有交易日（长假/周末）-> 不判失败
+_s, _m = _v({"ts": _NOW - 50 * 3600, "rc": 0}, trading_days_elapsed=0)
+check(_s == "ok" and "无交易日" in _m,
+      f"长假期间 50h 未跑应放行：{_s}/{_m}")
+_s, _m = _v({"ts": _NOW - 50 * 3600, "rc": 0}, trading_days_elapsed=1)
+check(_s == "fail", f"期间有 1 个交易日时 50h 未跑应 fail：{_s}/{_m}")
+
+# ③c 交易日计数：周六到周一 = 1；国庆 10-01..10-07 = 0
+import datetime as _dt
+_sat = _dt.datetime(2026, 12, 5, 8, 30).timestamp()
+_mon = _dt.datetime(2026, 12, 7, 9, 0).timestamp()
+check(SC._trading_days_between(_sat, _mon) == 1,
+      f"周六到周一应计 1 个交易日：{SC._trading_days_between(_sat, _mon)}")
+_oct1 = _dt.datetime(2026, 10, 1, 8, 30).timestamp()
+_oct7 = _dt.datetime(2026, 10, 7, 20, 0).timestamp()
+_oct8 = _dt.datetime(2026, 10, 8, 9, 0).timestamp()
+check(SC._trading_days_between(_oct1, _oct7) == 0,
+      f"国庆 10-01..10-07 不应计交易日：{SC._trading_days_between(_oct1, _oct7)}")
+check(SC._trading_days_between(_oct1, _oct8) == 1,
+      f"10-08 开市应计 1 个交易日：{SC._trading_days_between(_oct1, _oct8)}")
+
 # ④ rc 非 0
 _s, _m = _v({"ts": _NOW - 3600, "rc": 2, "reason": "proxy not configured"})
 check(_s == "fail" and "rc=2" in _m and "marketwarm.err" in _m,

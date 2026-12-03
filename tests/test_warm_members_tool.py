@@ -134,6 +134,17 @@ _lim_l = [_n.lineno for _n in _ast2.walk(_t2)
 check(_guard_l and _lim_l and min(_guard_l) < min(_lim_l),
       "`--limit` 截断排在 <900 完整性守卫之前 —— 调试参数会被误判中止")
 
+# ⑦a2 非交易日跳过判据：只有“非交易日 + 缓存仍新鲜”才跳过
+_NOWT = 1_800_000_000.0
+check(WM._nontrading_skip(True, _NOWT - 3600, now=_NOWT) is False,
+      "交易日不应跳过")
+check(WM._nontrading_skip(False, _NOWT - 3600, now=_NOWT) is True,
+      "非交易日 + 1h 前缓存应跳过")
+check(WM._nontrading_skip(False, _NOWT - 6 * 86400, now=_NOWT) is False,
+      "非交易日但缓存 6 天应继续预热（接近 TTL）")
+check(WM._nontrading_skip(False, None, now=_NOWT) is False,
+      "缓存缺失时不应跳过")
+
 # ⑦b 每次完整运行落状态；`--limit` 调试运行不覆盖生产状态
 import json as _json
 _td_st = _tf.mkdtemp(prefix="mw_wst_")

@@ -28,6 +28,7 @@
 同构（同一把锁、同一格式）。
 """
 import argparse
+import datetime
 import json
 import os
 import shutil
@@ -45,6 +46,20 @@ _MAINT_LOGS = ("marketwarm.out", "marketwarm.err",
 # 每次**完整**预热落一份状态，供 selfcheck 在 08:4x 直接判红。
 # 只写完整运行（`--limit` 调试运行不写，否则会用 rc=0 掩盖当天失败）。
 _LAST_LIMIT = 0
+_LAST_REASON = "ok"
+
+
+def _nontrading_skip(is_td, newest_mtime, now=None, fresh_s=5 * 86400):
+    """非交易日且缓存仍新鲜 -> 跳过本轮（不发 1058 个请求）。
+
+    缓存 TTL 是 7 天；5 天内必然还有至少一个交易日能刷新，因此非交易日
+    不必为了“保持新鲜”而空打一轮。缓存缺失/接近 TTL 时仍预热。
+    """
+    if is_td:
+        return False
+    if newest_mtime is None:
+        return False
+    return ((time.time() if now is None else now) - newest_mtime) < fresh_s
 
 
 def _status_path():
@@ -140,7 +155,7 @@ def _paged_codes(fetch, fs, max_pn=20, pz=100, with_meta=False):
 
 
 def _run(argv=None):
-    global _LAST_LIMIT
+    global _LAST_LIMIT, _LAST_REASON
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--workers", type=int, default=6,
                     help="并发抓取数（默认 6）")
@@ -148,6 +163,7 @@ def _run(argv=None):
                     help="只预热前 N 个板块（0 = 全部，调试用）")
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
     _LAST_LIMIT = int(a.limit or 0)
+    _LAST_REASON = "ok"
 
     # 维护任务（本预热任务 + SSH 隧道）的 launchd 日志没有 app 脚本轮转，
     # 由本工具每天跑的时候顺手做一次单代轮转（阈值 512KB，与 selfcheck 同）。
@@ -185,6 +201,26 @@ def _run(argv=None):
     M.set_data_deadline(None)
     hot.CACHE = os.path.join(_ROOT, "state", "cache", "members")
     hot._mem_deadline[0] = 0                 # 不设预算
+
+    # 非交易日且缓存新鲜 -> 跳过（w3 P2-8：周末/节假日仍打 1058 个请求，
+    # 集中同一出口会加大东财风控面）。缓存接近 TTL 时仍预热。
+    try:
+        _is_td = bool(M.is_trading_day(datetime.date.today(), warn=False))
+    except Exception:
+        _is_td = True                        # 日历不可用时不拦，宁可多跑
+    _newest_mt = None
+    try:
+        _mfs = [os.path.join(hot.CACHE, f) for f in os.listdir(hot.CACHE)]
+        _mfs = [f for f in _mfs if os.path.isfile(f)]
+        if _mfs:
+            _newest_mt = max(os.path.getmtime(f) for f in _mfs)
+    except Exception:
+        pass
+    if _nontrading_skip(_is_td, _newest_mt):
+        print("非交易日且成分股缓存最新一份 <5 天，跳过本轮预热",
+              flush=True)
+        _LAST_REASON = "non-trading-day, cache fresh"
+        return 0
 
     _t2, _ok2 = _paged_codes(M.proxy_json, "m:90+t:2", with_meta=True)
     _t3, _ok3 = _paged_codes(M.proxy_json, "m:90+t:3", with_meta=True)
@@ -251,9 +287,10 @@ def main(argv=None):
         raise
     if _LAST_LIMIT == 0:
         try:
-            _write_status(_sp, rc, {0: "ok",
-                                    1: "list/members incomplete",
-                                    2: "proxy not configured"}.get(rc, "failed"))
+            _write_status(_sp, rc, (_LAST_REASON if rc == 0 else
+                                    {1: "list/members incomplete",
+                                     2: "proxy not configured"}.get(
+                                         rc, "failed")))
         except Exception as e:
             print(f"警告：预热状态写入失败: {type(e).__name__}: {e}",
                   file=sys.stderr)

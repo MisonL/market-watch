@@ -274,4 +274,20 @@ check(M._proxy_from_conf() == "socks5h://10.9.8.7:1080",
 check("_env_proxy is None" in _src3 and "_proxy_from_conf()" in _src3,
       "PROXY 解析没有区分“未设置”与“空串” —— MW_PROXY= 无法停用代理")
 
+# ⑫ 默认 config.json 坏 JSON：返回 ""、按日留痕一次（review P2）
+with open(_conf_default, "w", encoding="utf-8") as _f:
+    _f.write('{"proxy": "socks5h://x",}')      # 尾逗号 = 坏 JSON
+_orig_log = M.log
+_logs = []
+M.log = lambda m, tag="": _logs.append((m, tag))
+try:
+    check(M._proxy_from_conf() == "", "坏 config.json 应返回空代理")
+    check(len(_logs) == 1 and _logs[0][1] == "CFG"
+          and "解析失败" in _logs[0][0],
+          f"坏 config.json 没有按日留痕：{_logs}")
+    M._proxy_from_conf()                          # 同日第二次不应重复记
+    check(len(_logs) == 1, f"同日重复记了 {len(_logs)} 次")
+finally:
+    M.log = _orig_log
+
 print(f"ALL PASS ({_ok} 断言)")

@@ -494,11 +494,40 @@ def _delivery_day_pick(rows, today):
 _WARM_STATUS_MAX_AGE = 36 * 3600
 
 
-def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE):
+def _trading_days_between(ts_start, ts_end, cap=60):
+    """`(ts_start, ts_end]` 之间有几个交易日；日历不可用返回 None。
+
+    只数**起始日之后**的日期：状态/缓存的时刻当天本身不算“错过”。
+    cap 防止机器长时间关机后逐日循环过大。
+    """
+    try:
+        import marketlib as _Mtd
+        _d0 = datetime.date.fromtimestamp(float(ts_start))
+        _d1 = datetime.date.fromtimestamp(float(ts_end))
+    except Exception:
+        return None
+    if _d1 < _d0:
+        return 0
+    _n, _steps = 0, 0
+    _d = _d0
+    while _d < _d1 and _steps < cap:
+        _d += datetime.timedelta(days=1)
+        _steps += 1
+        try:
+            if _Mtd.is_trading_day(_d, warn=False):
+                _n += 1
+        except Exception:
+            return None
+    return _n if _steps < cap else cap
+
+
+def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
+                         trading_days_elapsed=None):
     """返回 `(state, message)`；state ∈ ok / fail / unverified。
 
     判据顺序：先判“有没有可用状态”（缺文件/坏形状 -> unverified，不伪造
-    失败），再判时间（>36h 视为任务未运行/睡眠错过），最后判 rc。
+    失败），再判时间（>36h 且期间有交易日 -> 任务未运行/睡眠错过；期间
+    全是非交易日则不算失败），最后判 rc。
     """
     if not isinstance(payload, dict):
         return ("unverified", "预热任务尚无状态记录（下次完整运行后生效）")
@@ -511,6 +540,9 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE):
     if _age < -300:
         return ("unverified", f"预热状态时间戳在未来（{-_age:.0f}s）")
     if _age > max_age:
+        if trading_days_elapsed == 0:
+            return ("ok", f"上次预热 {_age / 3600:.1f}h 前，期间无交易日"
+                          f" —— 无需运行")
         return ("fail", f"上次完整预热已是 {_age / 3600:.1f}h 前"
                         f"（>{max_age / 3600:.0f}h）—— 任务可能未运行/"
                         f"被睡眠错过")
@@ -522,6 +554,17 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE):
         _rs = str(payload.get("reason") or "failed")
         return ("fail", f"上次预热 rc={_rc}（{_rs}）—— 看 logs/marketwarm.err")
     return ("ok", f"上次完整预热 {_age / 3600:.1f}h 前成功")
+
+
+def _proxy_job_verdict(configured, loaded, alive):
+    """代理隧道任务状态；未配置代理时返回 skip（不制造假红）。"""
+    if not configured:
+        return ("skip", "未配置代理，跳过隧道检查")
+    if not loaded:
+        return ("fail", "代理隧道未加载 —— 东财被出口封禁时没有备用通道")
+    if not alive:
+        return ("fail", "代理隧道未运行（ssh 进程不在）—— 备用通道不可用")
+    return ("ok", "代理隧道运行中")
 
 
 # 当日「模板兜底轮数占真调 AI 轮数」的告警阈值（2026-11-03 加，P1）。
@@ -7765,8 +7808,12 @@ def _main(ok_all):
             _mem_ttl = 7 * 86400
         _exp = [p for p in _mfs
                 if _nowm - os.path.getmtime(p) > _mem_ttl]
-        _newest_age = ((_nowm - max(os.path.getmtime(p) for p in _mfs))
-                       if _mfs else None)
+        _newest_mtime = (max(os.path.getmtime(p) for p in _mfs)
+                         if _mfs else None)
+        _newest_age = ((_nowm - _newest_mtime)
+                       if _newest_mtime is not None else None)
+        _td_since_mem = (_trading_days_between(_newest_mtime, _nowm)
+                         if _newest_mtime is not None else None)
         if not _mfs:
             # 空缓存 = 预热从未成功或目录被清：热点榜只能按子集运行。
             # 这是**可行动**的维护故障，置红（rc=1 → webhook），不能只
@@ -7774,7 +7821,8 @@ def _main(ok_all):
             print("  ❌ 成分股缓存为空 —— 热点榜会以子集运行；"
                   "跑 `python3 tools/warm_members.py` 预热")
             ok_all = False
-        elif _newest_age is not None and _newest_age > 3 * 86400:
+        elif (_newest_age is not None and _newest_age > 3 * 86400
+              and (_td_since_mem is None or _td_since_mem >= 1)):
             # 每日 08:30 都会跑 warm；最新一份超过 3 天说明维护任务已失效。
             print(f"  ❌ 成分股缓存最新一份已是 "
                   f"{_newest_age / 86400:.1f} 天前 —— 预热任务可能失效；"
@@ -7805,7 +7853,16 @@ def _main(ok_all):
                 _wst_payload = _json_wst.load(_f_wst)
         except FileNotFoundError:
             _wst_payload = None
-        _wst_state, _wst_msg = _warm_status_verdict(_wst_payload)
+        _wst_ts = None
+        if isinstance(_wst_payload, dict):
+            try:
+                _wst_ts = float(_wst_payload.get("ts"))
+            except (TypeError, ValueError):
+                _wst_ts = None
+        _wst_tde = (_trading_days_between(_wst_ts, time.time())
+                    if _wst_ts is not None else None)
+        _wst_state, _wst_msg = _warm_status_verdict(
+            _wst_payload, trading_days_elapsed=_wst_tde)
         if _wst_state == "ok":
             print(f"  ✅ {_wst_msg}")
         elif _wst_state == "fail":
@@ -16768,6 +16825,30 @@ def _main(ok_all):
             _parts = _ln.split("\t")
             if _parts:
                 _labels[_parts[-1].strip()] = _parts[0].strip()
+        # 代理隧道不在 _jobs 的“脚本名/调度间隔”对账表里（它是 ssh 命令行），
+        # 单独查 loaded + running；出口可用性仍由 [网络降级链] 覆盖。
+        _px_label = ((_ldp + "proxy") if _ldp and _ldp != "com.mison.market"
+                     else "com.mison.marketproxy")
+        try:
+            import marketlib as _Mpx
+            _px_on = bool(_Mpx.PROXY)
+        except Exception:
+            _px_on = False
+        _px_alive = False
+        if _px_label in _labels:
+            try:
+                _px_alive = int(_labels.get(_px_label, "-")) > 0
+            except (TypeError, ValueError):
+                _px_alive = False
+        _px_state, _px_msg = _proxy_job_verdict(
+            _px_on, _px_label in _labels, _px_alive)
+        if _px_state == "fail":
+            print(f"  ❌ {_px_msg}")
+            ok_all = False
+        elif _px_state == "ok":
+            print(f"  ✅ {_px_msg}")
+        else:
+            print(f"  ℹ️  {_px_msg}")
         for label in _jobs:
             running = label in _labels
             if not running: ok_all = False

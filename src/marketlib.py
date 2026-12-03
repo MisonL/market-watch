@@ -2402,9 +2402,32 @@ def _clear_dead(host):
 # 支持 `http://` 与 `socks5h://`（后者把 DNS 交给代理解析 —— 本机 TUN
 # 是 fake-IP 时用普通 socks5 会把 198.18.x 发给代理，必然超时）。
 def _proxy_from_conf(path=None):
-    """读 conf/config.json 的 `proxy`；空/非字符串/文件坏一律返回 ""。"""
+    """读 conf/config.json 的 `proxy`；空/非字符串/文件坏一律返回 ""。
+
+    默认路径解析失败时按日留痕一次（审查 P2）：手工编辑漏逗号会让代理
+    静默失效，整晚退回纯直连/云端计费，watch.log 里却什么都没有。
+    """
     try:
         _p = path if path is not None else p_conf("config.json")
+        if path is None and os.path.exists(_p):
+            try:
+                with open(_p, encoding="utf-8") as _f_cf:
+                    _raw_cf = _f_cf.read()
+                if _raw_cf.strip():
+                    json.loads(_raw_cf)
+            except Exception as _e_cf:
+                try:
+                    _wf_cf = p_cache("conf_warn.json")
+                    _w_cf = _load_json(_wf_cf, {}) or {}
+                    _today_cf = time.strftime("%Y-%m-%d")
+                    if _w_cf.get("last") != _today_cf:
+                        _atomic_write_json(_wf_cf, {"last": _today_cf})
+                        log(f"conf/config.json 解析失败，proxy 配置被忽略"
+                            f"（本轮按未配置代理处理）: "
+                            f"{type(_e_cf).__name__}: {str(_e_cf)[:100]}",
+                            "CFG")
+                except Exception:
+                    pass
         _d = _load_json(_p, {}) or {}
         _v = _d.get("proxy") if isinstance(_d, dict) else None
         return _v.strip() if isinstance(_v, str) and _v.strip() else ""
