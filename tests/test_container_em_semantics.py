@@ -60,12 +60,18 @@ finally:
 	os.unlink(_fx)
 	del os.environ["MW_HEALTH_FIXTURE"]
 
-# ----------②探测只打 real前两台（源码接线）----------
+# ----------②探测按健康度逐个探、成功即停（源码接线）----------
 with open(os.path.join(ROOT, "src", "feeds.py"), encoding="utf-8") as _f:
 	_src = _f.read()
-check("_ordered_real_em_hosts()[:2]" in _src,
-	"health 的 EM探测没走 _ordered_real_em_hosts()[:2]"
-	"（会探到测试环境 push2test 或全量四台耗配额）")
+check("_ordered_real_em_hosts()" in _src,
+	"health 的 EM探测没走 _ordered_real_em_hosts()"
+	"（会探到测试环境 push2test）")
+# ⚠️ 2026-12-03（TUN 宿主机适配）：固定 `[:2]` 会把“前两台 HTTPS 全被
+# RST、第三台明文 HTTP 可通”判成源不可用（实测推了告警）。改为逐个探、
+# 成功即停；这里断言不再截断前两台。
+check("_ordered_real_em_hosts()[:2]" not in _src,
+	"health 又固定只探前两台了 —— TUN 宿主机上 HTTPS 全灭、"
+	"明文 HTTP 备用主机可通时会误报 eastmoney ❌")
 check("retries=1" in _src,
 	"health探测的 retries 不为1（探活不该付3 重试的代价）")
 check('secids=1.000001&fields=f2' in _src.replace('\n', '').replace(' ', '') or

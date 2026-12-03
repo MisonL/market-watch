@@ -2085,7 +2085,10 @@ def _main(ok_all):
         # 哪天某个元数据键取 False 就会凭空多报一个「源不可用」。
         # 变异体的夹具注释里已经踩过这个坑（`eastmoney_backup` 写 False
         # 会让基线恒带 1 条 ❌），这里把判据补齐：元数据只做说明，不算源。
-        _meta_keys = {"eastmoney_backup", "eastmoney_fallback"}
+        # 2026-12-03：新增 `eastmoney_http_only`（本轮经明文 HTTP 备用
+        # 主机取到，HTTPS 候选未通）—— 同样是说明，不是源。
+        _meta_keys = {"eastmoney_backup", "eastmoney_fallback",
+                      "eastmoney_http_only"}
         for k, v in h.items():
             if k in _meta_keys:
                 continue
@@ -2108,8 +2111,32 @@ def _main(ok_all):
                 # 标记只回答"是否走了兜底层"，不回答"走的哪一档"。
                 print(" →本次数据来自**兜底链**（直连不通，经代理或 firecrawl）"
                  " ——该源直连已失效，兜底额度/代理耗尽时会整体不可用")
+            # ⚠️2026-12-03（TUN 宿主机适配）：HTTPS 候选全不通、靠明文
+            # HTTP 备用主机取到数时必须说清 —— 否则读者看到 ✅ 会以为
+            # 主路径健康，而板块（90.BKxxxx）等 HTTPS-only 端点其实取不到。
+            # 不计入 `_unverified`、不置 ok_all：源确实取到数了。
+            if k == "eastmoney" and v and h.get("eastmoney_http_only"):
+                print(" → 本轮经**明文 HTTP** 备用主机取到（HTTPS 候选未通）"
+                      " —— TUN/透明代理宿主机上常见：HTTPS 被 RST 而 HTTP 可达；"
+                      "板块等仅走 HTTPS 的端点仍可能缺失")
             if k == "eastmoney" and not v and not _quota_out:
                 print("      → 主源不可用，走备用行情主机/腾讯/新浪")
+            # ⚠️2026-12-03：东财有任何异常迹象时，先排除**环境**因素。
+            # 宿主机开 TUN（Clash/Surge fake-IP 模式）时，域名解析全是
+            # `198.18.x.x`，直连成败由代理规则决定，与东财可用性无关。
+            # 不把这条说清楚，告警会把运维引向"东财挂了/本仓库坏了"。
+            if k == "eastmoney" and (
+                    h.get("eastmoney_fallback")
+                    or h.get("eastmoney_http_only")
+                    or (not v and not _quota_out)):
+                try:
+                    if M.dns_fake_ip("push2.eastmoney.com"):
+                        print("      → 本机 DNS 把东财解析到 fake-IP 网段"
+                              "（198.18.x.x）—— 宿主机在 TUN/透明代理下，"
+                              "直连结果取决于代理规则，"
+                              "失败不代表东财不可用")
+                except Exception:
+                    pass
         # ⚠️ 逐源的 `❌` 必须**影响结论**，不能只打印。
         # `[实测]` 2026-09-29：`feeds.from_baidu` 因 `float("--")` 抛
         # ValueError（百度对当日未形成字段返回字符串 `"--"`，而

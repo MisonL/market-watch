@@ -199,8 +199,11 @@ MUTANTS = [
      # `_site_strike(...)`，自检的 AST 断言当场红（「该 if 的下一行不是
      # return _fallback_get」）—— 那条约定正是为了不让人在兜底之前插逻辑。
      # 站点连击已改记在 `_fallback_get` 的失败出口，这里恢复单行。
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):\n        return None  # 注入：兜底链断",
+     # ⚠️ 2026-12-03：条件里新增 `(not probe and _host_dead(host))` ——
+     # 自检探针（`probe=True`）要能绕过死主机冷却做恢复检测。锚点同步；
+     # 注入语义不变：把兜底调用换成 `return None`。
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return None  # 注入：兜底链断",
      "cj() 的 _host_dead 早退分支兜底调用被切断",
      "兜底链断"),
 
@@ -543,8 +546,10 @@ MUTANTS = [
     # --- JSON 形状契约：502 页当成功（[JSON 形状契约] 应抓）---
     ("json-shape-502",
      "marketlib.py",
-     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):",
-     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):\n    return {'data': {'diff': []}}  # 注入：恒定返回空形状",
+     # ⚠️ 2026-12-03：签名新增 `probe=False`（自检探针绕过死主机冷却），
+     # 锚点同步。注入语义不变：cj 恒返回合法空形状。
+     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):",
+     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):\n    return {'data': {'diff': []}}  # 注入：恒定返回空形状",
      "cj 恒返回合法空形状 → 掩盖真实失败"),
 
     # --- 安全闸门放行禁用词（[安全闸门] 应抓）---

@@ -2020,7 +2020,11 @@ _HALF_OPEN_TRIED = set()
 #   · 进程级最短命，进程一退就忘了 —— 下一轮（新进程）重新试，自愈及时
 #   · 落盘会让一次瞬时封禁变成跨进程的长时间盲区（`DEAD_TTL` 那次教训）
 #   · 代价上限是"本次进程内该站点数据缺失"，而它本来就取不到
-#: {站点: {"hosts": {失败过的主机: 次数}, "total": 总失败次数}}
+#: {站点+协议: {"hosts": {失败过的主机: 次数}, "total": 总失败次数}}
+#:
+#: ⚠️ 2026-12-03：键由「站点」扩为「协议://站点」（见 `_site_key`）。
+#: TUN/透明代理宿主机上 HTTPS 与 HTTP 的连通性可以完全相反，用同一个桶
+#: 会让一方的失败误杀另一方。
 #:
 #: ⚠️ 2026-12-01 修订：原先只记 total 一个数，判据是"总失败 >= 4"。
 #: 但生产上失败的 `cj()` 调用 99% 走的是"主机判死 -> 直接 _fallback_get"
@@ -2059,9 +2063,34 @@ def _site_of(host: str) -> str:
     return ".".join(parts[-2:]) if len(parts) >= 2 else h
 
 
+def _site_key(host: str) -> str:
+    """站点连击键：`协议://注册域`（主机不带协议时协议段为空）。
+
+    ⚠️ 2026-12-03：**协议必须进键**。原键只有站点，于是 HTTPS 主机在
+    连接层失败（TUN/透明代理宿主机上 TLS 被 RST 是常态）会把整个站点
+    判死，连**从未试过的明文 HTTP 候选**一起跳过 —— 而实测那台机器上
+    `http://push2his` 恰恰是唯一能应答的（见 `_site_strike` 的长注释）。
+    分键后 HTTPS 的失败只短路 HTTPS，明文候选照常尝试（反向同理）。
+
+    传裸主机名时协议段为空串：那是一条独立的键，不会与任何一个协议
+    桶混在一起 —— 测试与旧调用方仍可用裸名，但不代表"所有协议都死了"。
+    """
+    h = (host or "").strip().lower()
+    scheme = ""
+    if "://" in h:
+        scheme, h = h.split("://", 1)
+    h = h.split("/", 1)[0]
+    site = _site_of(h)
+    if not site:
+        return ""
+    return f"{scheme}://{site}"
+
+
 def _site_down(host: str) -> bool:
-    """该主机所属站点是否已被判定为不可达（至少 2 台不同主机失败过）。"""
-    k = _site_of(host)
+    """该主机所属**站点+协议**是否已被判定为不可达（≥2 台不同主机失败）。"""
+    k = _site_key(host)
+    if not k:
+        return False
     e = _SITE_STRIKES.get(k)
     if not isinstance(e, dict):
         return False
@@ -2070,16 +2099,23 @@ def _site_down(host: str) -> bool:
 
 
 def _site_strike(host: str) -> None:
-    """记一次跨主机失败；**不同主机到 2 台**时判定站点不可达。
+    """记一次跨主机失败；**同协议下不同主机到 2 台**时判定站点不可达。
 
     ⚠️ 必须留痕：否则"整个站点本轮不再请求"会表现为**数据静默缺失**，
     而排查时会以为是我们没去取（本仓库反复的那类缺陷）。
 
     ⚠️ 必须**按主机去重**再判定：单台主机反复失败（判死快路径每页都会
     碰到它）只说明这一台有问题 —— 那是主机级熔断的职责。只有**另一台**
-    主机也失败，才轮到站点级（今天就是两台同时 000）。
+    主机也失败，才轮到站点级（2026-12-01 就是两台同时 000）。
+
+    ⚠️ 2026-12-03（TUN 宿主机适配）：键里带协议。`[实测]` 宿主机开
+    FlClash TUN（fake-IP）时，`https://push2` 与 `https://push2delay`
+    都被 RST，而 `http://push2his` 返回 200 —— 旧键（只看站点）会因两台
+    HTTPS 失败把整站判死，明文候选与 firecrawl 兜底一起被跳过，最后整轮
+    退到新浪。协议分键后，HTTPS 的失败只影响 HTTPS 候选；任一台成功
+    也只清零**它自己的协议桶**（HTTP 通不代表 HTTPS 的 TLS 路径恢复了）。
     """
-    k = _site_of(host)
+    k = _site_key(host)
     if not k:
         return
     e = _SITE_STRIKES.get(k)
@@ -2088,21 +2124,31 @@ def _site_strike(host: str) -> None:
     hosts = e["hosts"]
     if not isinstance(hosts, dict):
         hosts = {}
-    bare = host.split("/")[-1].split(":")[0] or host
+    bare = (host or "").split("://")[-1].split("/")[0].split(":")[0] or host
     hosts[bare] = int(hosts.get(bare) or 0) + 1
     e["hosts"] = hosts
     e["total"] = int(e.get("total") or 0) + 1
     _SITE_STRIKES[k] = e
-    if len(hosts) >= SITE_Fail_HOSTS:
+    # ⚠️ 2026-12-03：只在**跨过阈值的那一次**留痕。
+    # 原实现每次 `_site_strike` 都打一行 —— 站点短路后 `_fallback_get`
+    # 仍会被调用（现在还会为 TUN 宿主机保留兜底），每次失败继续累计，
+    # 于是同一进程里一秒内能刷出十几行「累计 N 次」。
+    # `[实测]` 2026-12-03 10:11:18 单秒 10+ 行，把真正的诊断信息挤掉。
+    if len(hosts) >= SITE_Fail_HOSTS and not e.get("announced"):
+        e["announced"] = True
         log(f"站点 {k} 有 {len(hosts)} 台不同主机失败 "
-            f"（累计 {e['total']} 次）—— 判定为站点级不可达，"
-            f"本进程内不再请求该站点（含 firecrawl 兜底），"
-            f"任一台成功即自动恢复", "FEED")
+            f"（累计 {e['total']} 次）—— 判定为该站点该协议不可达，"
+            f"本进程内不再直连该协议的候选（另一协议与云端兜底仍会尝试），"
+            f"同协议任一台成功即自动恢复", "FEED")
 
 
 def _site_reset(host: str) -> None:
-    """任一台主机成功即清零：说明站点是通的，之前的失败只是单台问题。"""
-    k = _site_of(host)
+    """某台主机成功即清零**它所属的站点+协议桶**。
+
+    只清同一个桶：站点可达不等于另一条协议路径也恢复了（TUN 宿主机上
+    HTTP 通而 HTTPS 被 RST 是常态），反之亦然。
+    """
+    k = _site_key(host)
     if k and k in _SITE_STRIKES:
         _SITE_STRIKES.pop(k, None)
 
@@ -3173,9 +3219,18 @@ def firecrawl_json(url, timeout=None):
     return d
 
 
-def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
+def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     """curl 取 JSON（python urllib 会被东财封，必须用 curl 子进程）。
-    带限流、指数退避、熔断。直连全败时经 firecrawl 云端兜底。"""
+    带限流、指数退避、熔断。直连全败时经 firecrawl 云端兜底。
+
+    `probe=True`：**只读可达性探测**（供 `feeds.health()` 检测源是否恢复）。
+    · 绕过 `_host_dead` 的冷却放行一次直连 —— 否则指数退避封顶 1 小时，
+      源恢复后自检还要盲报 ❌ 一小时（`[实测]` 2026-12-03 10:00：4 台里
+      3 台直连 200，health 仍因死主机冷却 + firecrawl 冷却报 ❌）；
+    · 失败时**不写死亡戳、不计主机失败、不记站点连击** —— 探针不该把
+      生产熔断状态推得更深；
+    · 成功路径照常 `_clear_dead()` / `_site_reset()`，这样恢复能被立刻发现。
+    """
     # ⚠⚠ 2026-11-17（Codex 审查 + 本地复核）：**判死键必须与 `_host_key()`
     # 同源**。原实现是 `url.split("/")[2]`（**裸主机名，不含协议**），
     # 而候选排序/健康度用的是 `_host_key()`（协议 + 主机名）。
@@ -3225,16 +3280,29 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
     # ⚠️ 说明必须放在 if **之前**：自检用 AST 断言这个早退分支的
     #     第一条语句就是 `return _fallback_get(...)`（防"兜底链断了"），
     #     把注释塞进 body 里会改变 body[0] 的行号关系而被判违规。
-    # **站点级短路**（2026-12-01）：整个站点都不可达时，不再逐台试、
-    # 也不再走 firecrawl 兜底 —— 那些请求注定失败，只会把取数预算烧光，
-    # 而取数预算就是从 AI 的 240s 里扣的（测得 136s/120s，AI 只剩地板值）。
-    # 判据与留痕见 `_site_strike` / `SITE_FAIL_STRIKES`。
+    # **站点级短路**（2026-12-01）：同一站点、同一协议下已有多台主机失败时，
+    # 不再逐台直连 —— 那些请求注定失败，只会把取数预算烧光（测得 136s/120s，
+    # AI 只剩地板值）。判据与留痕见 `_site_strike`。
     #
     # ⚠️ 放在 `_host_dead` 那道闸**之前**：站点不可达是更强的判断，
-    # 此时连"死了但可以兜底"也不该走（兜底同样是白发请求）。
-    if limit and _bare_host and _site_down(_bare_host):
-        return SITE_DOWN
-    if limit and host and (_bare_host in PERMANENTLY_DEAD or _host_dead(host)):
+    # 直连连"死了但可以兜底"也不该走。
+    #
+    # ⚠⚠ 2026-12-03（TUN 宿主机适配）：**短路的是直连，不是云端兜底**。
+    # 原实现在这里 `return SITE_DOWN`，把 firecrawl 一起跳过了。这个前提
+    # 只在"东财封了本机出口 IP"时成立；而 TUN/透明代理宿主机上失败发生在
+    # **本机到站点的那段路径**（TLS 被 RST），firecrawl 的出口与本机无关，
+    # 往往照样取得到。`[实测]` 2026-12-03 本机：`https://push2` 与
+    # `https://push2delay` 全 RST，经 firecrawl 取 clist 成功 496 行。
+    # 所以这里先走兜底链；兜底也失败才返回 `SITE_DOWN`（而不是 None ——
+    # 调用方据此不把主机判死）。兜底自己的冷却（firecrawl 120s 起递增）
+    # 保证重复调用是廉价的。
+    #
+    # ⚠️ `probe=True` 也绕过这一层：自检探针要逐台验证，不能被本进程内
+    # 由探针自身攒出的连击提前挡住（否则第三台恢复的主机永远不会被探到）。
+    if limit and _bare_host and not probe and _site_down(host or _bare_host):
+        _sd = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+        return _sd if _sd is not None else SITE_DOWN
+    if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):
         return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
     # ⚠️ 配额闸门在**重试循环之内** —— 这是刻意的，不要"优化"到循环外。
     #
@@ -3308,9 +3376,12 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                 _edge_fail(url)
                 # 站点级连击：这是**连接级**失败（空响应/rc!=0），
                 # 不是服务端明确拒绝 —— 正是"站点/出口不可达"的形态。
-                # 到阈值后本进程内不再试该站点的任何主机（见 `_site_strike`）。
-                if _bare_host:
-                    _site_strike(_bare_host)
+                # 到阈值后本进程内不再直连该站点**该协议**的候选
+                # （协议分键的原因见 `_site_key`：TUN 宿主机上 HTTPS 被
+                # RST 而 HTTP 可通，不能互相连累）。
+                # ⚠️ `probe=True` 不记连击：探针失败不该把生产熔断推得更深。
+                if _bare_host and not probe:
+                    _site_strike(host or _bare_host)
                 raise ValueError("empty")
             d = json.loads(r.stdout)
             # ⚠️ 形状校验，与 proxy_json / firecrawl_json 同一判据。
@@ -3324,11 +3395,14 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                 raise ValueError(f"非对象 JSON: {type(d).__name__}")
             RL.ok()
             _edge_ok(url)          # 这台边缘可用：保持钉住
-            if _bare_host: _site_reset(_bare_host)   # 站点是通的，清零连击
+            if _bare_host: _site_reset(host or _bare_host)   # 同协议桶清零（见 _site_reset）
             if host: _clear_dead(host)
             return d
         except Exception as _e:
-            RL.fail(host)
+            # ⚠️ `probe=True` 不计主机失败：探针（自检的源可达性检测）
+            # 不该把生产熔断/退避推得更深。
+            if not probe:
+                RL.fail(host)
             # ⚠️ 失败后**立即停止重试**，不等 retries 耗尽。
             #
             # 原先无论什么原因失败都要把 retries(3) 走满、每轮退避
@@ -3350,7 +3424,9 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True):
                 break                        # 网关错误页：重试无意义
             if i < retries - 1:
                 time.sleep(0.5 * (2 ** i))   # 指数退避 0.5/1/2
-    if host: _mark_dead(host)
+    # ⚠️ `probe=True` 不判死：这次失败是自检探针，不该重置冷却计时
+    # （否则每 5 分钟探一次就把指数退避永久钉在最高档）。
+    if host and not probe: _mark_dead(host)
     # ---- 最后一道兜底：直连全部失败时，改从 firecrawl 云端抓 ----
     # 走到这里说明重试已耗尽（curl 空响应 / 解析失败 / 主机被判死）。
     # 请求由 firecrawl 的服务器发出，绕开本机网络 —— 用于
@@ -3383,7 +3459,14 @@ def _fallback_get(url, ref=None, host=None, timeout=20):
     顺序按代价：代理在本机局域网内（实测 0.19s、不耗外部额度），
     firecrawl 是云服务（实测 2.3s、消耗额度）。
     返回与 `cj()` 同构的 dict，或 None。
+
+    ⚠️ 2026-12-03：站点连击的记账也在这里（成功清零、失败累计）。
+    键带协议，从 `url` 里取（不新增参数，避免调用方漏传 —— 裸 `host`
+    参数按设计只用于 `PERMANENTLY_DEAD` 与日志）。
     """
+    # 站点连击用的键：`协议://站点`。`url` 永远带协议；万一没有，
+    # 退回裸 host（`_site_key` 会给出独立的空协议桶）。
+    _sited = _host_key(url) if "//" in (url or "") else host
     # 永久封锁的主机：连兜底也不试 —— 见 PERMANENTLY_DEAD 的说明。
     # 这是本函数**唯一**的提前返回，且它省下的是最贵的那部分
     # （两次外部请求）。只记一次日志，避免每轮刷屏。
@@ -3425,6 +3508,9 @@ def _fallback_get(url, ref=None, host=None, timeout=20):
         _proxy_fallback_log_once(host)
         #旁路标记：让 health()知道这次是兜底拿到的，不是直连
         _fb_mark(host)
+        # 兜底成功同样证明**站点可达**（只是出口不同）：清零连击，
+        # 否则直连的失败会攒到阈值、把后续请求的兜底也一起关掉。
+        _site_reset(_sited)
         return _d
     # ⚠⚠ 2026-11-11（审查，P2）：**firecrawl 不能硬编码自己的 90s**。
     # 原写 `timeout=FIRECRAWL_TIMEOUT`（固定 90s），而 `cj()` 的 `timeout` 参数
@@ -3446,6 +3532,9 @@ def _fallback_get(url, ref=None, host=None, timeout=20):
                         f"（本日首次，同主机后续不再重复）")
         #旁路标记：同上，health()据此区分「源通」与「靠兜底」
         _fb_mark(host)
+        # 云端能取到 = 站点没坏，坏的是本机到站点的那段路径
+        # （TUN/代理宿主机上常见）。清零连击，避免直连失败把兜底关掉。
+        _site_reset(_sited)
         return _d
     # **两条兜底都失败 = 站点级信号**（2026-12-01）。放在这里而不是
     # `cj()` 的各个调用点，原因是：
@@ -3458,7 +3547,9 @@ def _fallback_get(url, ref=None, host=None, timeout=20):
     #     —— 那条约定正是为了防止有人在兜底之前插入别的逻辑。
     #   · 覆盖面反而更全：判死快路径与重试耗尽路径都会走到这里
     if host:
-        _site_strike(host)
+        # 键带协议：直连与云端都失败的只是**这一条协议路径 + 云端出口**，
+        # 另一条协议（TUN 宿主机上常见的 HTTP）还没被证伪，必须留给它机会。
+        _site_strike(_sited or host)
     return None
 
 # ---------- 日K 与关键位 ----------
@@ -4609,6 +4700,43 @@ def _is_fake_ip(ip: str) -> bool:
     return any(ip.startswith(p) for p in _FAKE_IP_NETS)
 
 
+#: `dns_fake_ip()` 的进程内缓存（域名 -> bool）。自检每轮新进程，
+#: 且一次自检只问一两个域名，不存在陈旧问题。
+_DNS_FAKE_CACHE: dict[str, bool] = {}
+
+
+def dns_fake_ip(host: str) -> bool:
+    """该域名的**系统解析**是否落入代理的 fake-IP 网段。
+
+    用途只有诊断：宿主机开着 TUN/透明代理（Clash/Surge 的 fake-IP 模式）时，
+    所有域名都会被解析到 `198.18.x.x`，直连能否成功完全取决于代理规则。
+    这时东财取数失败**不代表**东财不可用，也不代表本仓库坏了 ——
+    自检把这句话打出来，运维才不会朝错误方向排查。
+
+    ⚠️ 只读、失败一律 False：诊断信息绝不能反过来影响取数。
+    """
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h in _DNS_FAKE_CACHE:
+        return _DNS_FAKE_CACHE[h]
+    _r = False
+    try:
+        import socket
+        for fam, _t, _p, _c, sa in socket.getaddrinfo(h, None):
+            # ⚠️ 只用 TUN/fake-IP 网段（198.18/15、240/4）判断，
+            # 不用 `_is_fake_ip` 的全集：那里还含 127./0.（边缘钉住时
+            # "不要钉本机地址"），拿它做诊断会把 hosts 文件映射也报成 TUN。
+            if fam == socket.AF_INET and str(sa[0]).startswith(
+                    ("198.18.", "198.19.", "240.")):
+                _r = True
+                break
+    except Exception:
+        _r = False
+    _DNS_FAKE_CACHE[h] = _r
+    return _r
+
+
 def _resolve_via_doh(host: str) -> list[str]:
     """经 DoH 拿**真实** A 记录（可选，`MW_EDGE_DOH=1` 开启）。
 
@@ -5266,14 +5394,21 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
             # 正确判据：**pending 全部拿到才收工**（`got` 以 secid 为键）。
             o = _fetch(host, sub, fields)
             if o is SITE_DOWN:
-                # 站点级不可达（2026-12-01）：**整个站点**都别试了 ——
-                # 换下一台也是同一个域名下的另一台，同样会失败。
-                # 不判死主机（那是单台概念）、不记失败：
-                # 这是出口/站点问题，不是这台机器坏了。
-                _daily_log_once(hn, 'sitedown',
-                                f'站点 {_site_of(hn)} 判定不可达，'
-                                f'本轮跳过该站点全部主机（含 {hn}）')
-                return got
+                # 站点级不可达（2026-12-01）：该站点**该协议**本轮不再直连
+                # —— 换下一台同协议主机也是同样的出口路径，同样会失败。
+                # 不判死主机（那是单台概念）、不记失败：这是出口/站点问题。
+                #
+                # ⚠️ 2026-12-03（TUN 宿主机适配）：**continue 而不是 return**。
+                # 原实现直接收工，把**另一条协议**的候选也跳过了 —— 而
+                # `[实测]` TUN 宿主机上 HTTPS 全被 RST、`http://push2his`
+                # 却是通的。分协议后，同协议主机的**直连**由 cj 本地短路
+                # 跳过（兜底链仍会试，冷却期内几乎零成本）；另一条协议
+                # 必须继续试。
+                _daily_log_once(_site_key(hn), 'sitedown',
+                                f'站点 {_site_of(hn)} 的该协议判定不可达，'
+                                f'本轮跳过同协议主机（含 {hn}），'
+                                f'其它协议候选仍会尝试')
+                continue
             if o is HOST_CIRCUIT:
                 # 主机熔断冷却中（会自愈）：**换下一台**，不判死、
                 # 不记失败、更不放弃整轮候选（2026-11-05 修，P1）。

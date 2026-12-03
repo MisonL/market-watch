@@ -705,10 +705,18 @@ def health():
     #   ② 探活结论与真实可用性脱节：`eastmoney` 键的含义是"东财能不能
     #      取到数"，而代码先问了一台**按设计不该问**的主机。
     # `_ordered_em_hosts()` 把永久封锁的排末位、按滚动成功率排前面，
-    # 正好是 health() 想要的语义；取前两台即可（health 只是布尔探活，
-    # 不需要把四台全打一遍 —— 那是纯耗配额）。
+    # 正好是 health() 想要的语义。
+    #
+    # ⚠⚠ 2026-12-03（TUN 宿主机适配）：**探到第一台成功为止，不再只看前两台**。
+    # 原实现固定 `[:2]`。TUN/透明代理宿主机上 HTTPS 与 HTTP 的连通性可以
+    # 完全相反：`[实测]` 本机 `https://push2`、`https://push2delay` 全被
+    # RST，而 `http://push2his` 返回 200 —— 前两台恰好都是 HTTPS，于是
+    # `eastmoney` 报 ❌、推了告警，而明文备用主机其实一直能取数。
+    # 改为按健康度顺序逐个探：同协议内成功即止，但**每种协议至少探一台**。
+    # 典型健康轮次打 2 个包（http/https 各一），前几台失败时最多把 4 台
+    # 真实主机（已剔除 push2test）走完。
     try:
-        _em_hosts = M._ordered_real_em_hosts()[:2]
+        _em_hosts = M._ordered_real_em_hosts()
         # ⚠️2026-11-22：**区分「源通」与「靠兜底通」**，且**逐台**取溯源。
         #
         # `cj()` 的返回不区分数据是直连拿到的还是代理/firecrawl 兜底拿到的，
@@ -723,22 +731,59 @@ def health():
         # http/https 两台共用同一个 key，不清就会串到下一台。
         ok = False
         _fb_prov = False
+        _used_h = ""
+        # ⚠️ 2026-12-03：**每种协议至少探一台**，成功后只跳过同协议的其余主机。
+        # 只探到第一台成功就收工会让另一种协议的死亡戳永远得不到验证：
+        # `[实测]` 10:00 明文主机的滚动成功率最高、排第一，探活一成功就
+        # 收工 —— 而 `https://push2` 其实已恢复（curl 200），却仍带着
+        # 1 小时的死亡戳，板块（仅走 HTTPS）继续被迫依赖 firecrawl。
+        # 每种协议各留一次探针，恢复就能在 5 分钟内被发现；代价最多每轮
+        # 多一台的请求量（探针失败不写死亡戳，见 cj 的 probe 说明）。
+        _scheme_done = set()
+        _https_tried = False
+        _https_ok = False
         for _hi, _h in enumerate(_em_hosts):
+            _is_https = str(_h).startswith("https://")
+            _sch = "https" if _is_https else "http"
+            if _sch in _scheme_done:
+                continue
             M._fb_clear()
+            # ⚠️ 2026-12-03：`probe=True` —— 探针**绕过死主机冷却**的直连闸门。
+            # 否则指数退避封顶 1 小时，源恢复后自检仍报 ❌ 一小时：
+            # `[实测]` 10:00 四台里三台直连 200，health 却因
+            # 「死主机冷却 + firecrawl 冷却」返回 false。探针失败不写死亡戳、
+            # 不记主机失败，所以不会把生产熔断推得更深。
             d = M.cj(f"{_h}/ulist.np/get?secids=1.000001&fields=f2"
-                      f"&ut={M.UT}&fltt=2&invt=2", timeout=8, retries=1)
+                      f"&ut={M.UT}&fltt=2&invt=2", timeout=8, retries=1,
+                      probe=True)
+            if _is_https:
+                _https_tried = True
             if not _em_usable(d):
                 continue
             ok = True
-            # 只认**这台真正通过判据的响应**的溯源，不聚合别的探测
-            _fb_prov = M._fb_used(M._host_of(_h)) or M._fb_used(_h)
-            if _hi > 0:
-                # 第一台不通、改由第二台应答 —— 记录"还有备用主机可用"
-                res["eastmoney_backup"] = True
-            break
+            if _is_https:
+                _https_ok = True
+            if not _used_h:
+                _used_h = _h
+                # 只认**这台真正通过判据的响应**的溯源，不聚合别的探测
+                _fb_prov = M._fb_used(M._host_of(_h)) or M._fb_used(_h)
+                if _hi > 0:
+                    # 首选不通、改由后面的主机应答 —— 记录"还有备用主机可用"
+                    res["eastmoney_backup"] = True
+            _scheme_done.add(_sch)
+            if len(_scheme_done) >= 2:
+                break
         res["eastmoney"] = ok
         if ok and _fb_prov:
             res["eastmoney_fallback"] = True
+        # 2026-12-03：成功的是**明文 HTTP** 主机、且 HTTPS 候选确实试过并
+        # 失败时单独标注 —— 说明 HTTPS 那条路当前不通，但源仍能取到数
+        # （板块等 HTTPS-only 端点会缺）。自检据此给出 TUN/代理环境的提示。
+        # ⚠️ 必须要求 `_https_tried`：若 HTTPS 只是没有被选中（排名靠后），
+        # 不能谎称"HTTPS 未通"。
+        if ok and _https_tried and not _https_ok \
+                and str(_used_h).startswith("http://"):
+            res["eastmoney_http_only"] = True
     except Exception:
         res["eastmoney"] = False
     # 腾讯

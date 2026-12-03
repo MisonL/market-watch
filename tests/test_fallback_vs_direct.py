@@ -141,12 +141,15 @@ with io.open(os.path.join(ROOT, "src", "selfcheck.py"),
 # 对 `eastmoney` 的补充说明。原实现直接遍历 `h.items()` 打印，
 # 面板上会多出 `✅ eastmoney_fallback`，读者以为多了两个源；
 # `_dead` 也把它们当源，某个元数据键取 False 就凭空多报一个「源不可用」。
-check('_meta_keys = {"eastmoney_backup", "eastmoney_fallback"}' in _sc,
-      "selfcheck 没有把兜底/备用元数据键排除在「源」之外 —— "
-      "面板会多打一行 ✅ eastmoney_fallback，_dead 也会把它们当源")
-_i_meta = _sc.find('_meta_keys = {"eastmoney_backup", "eastmoney_fallback"}')
+_i_meta = _sc.find('_meta_keys = {')
+check(_i_meta > 0, "selfcheck 里找不到 `_meta_keys = {`（结构变了）")
 _i_dead = _sc.find('_dead = sorted(', _i_meta)
 check(_i_dead > _i_meta, "_dead 判据没有排除元数据键")
+check(all(_k in _sc[_i_meta:_i_dead]
+          for _k in ("eastmoney_backup", "eastmoney_fallback",
+                     "eastmoney_http_only")),
+      "selfcheck 没有把兜底/备用/明文回退元数据键排除在「源」之外 —— "
+      "面板会多打一行 ✅ eastmoney_fallback，_dead 也会把它们当源")
 check('k not in _meta_keys' in _sc[_i_dead:_i_dead + 120],
       "_dead 仍会把 eastmoney_fallback 之类元数据键当成不可用源")
 check("eastmoney_fallback" in _sc,
