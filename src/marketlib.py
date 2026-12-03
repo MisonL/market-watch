@@ -3374,14 +3374,27 @@ def keenable_get(url, timeout=None):
         out = (r.stdout or "").strip()
         if not (r.returncode != 0 or not out):
             break                              # 成功出包，去解析
-        # CLI 失败时错误 JSON 在 stderr（首行），第二行是给人看的 error: …
+        # ⚠️⚠️ 2026-12-03（实测）：失败时 keenable 把**错误 JSON 打在
+        # stdout**，stderr 只有一行给人看的 `error: …`：
+        #   stdout: {"error":"Bad gateway","type":"target_error",
+        #            "code":"target_unreachable",...}   rc=6
+        #   stderr: error: Bad gateway: The target page could not be reached...
+        # 原实现只解析 stderr 首行 → json 解析失败 → `_typ` 恒为空，
+        # 于是 target_error 的特殊处置在生产里是**死代码**：每次失败都按
+        # 通道故障罚 120s（12:29/12:40/13:00 的板块缺失都是这条链）。
+        # 解析顺序：stdout 优先，stderr 兜底（不同版本/包装脚本可能换流）。
         _typ = ""
-        try:
-            _ej = json.loads((r.stderr or "").strip().splitlines()[0])
+        for _src_txt in (out, (r.stderr or "").strip()):
+            if not _src_txt:
+                continue
+            try:
+                _ej = json.loads(_src_txt.splitlines()[0])
+            except Exception:
+                continue
             if isinstance(_ej, dict):
                 _typ = str(_ej.get("type") or _ej.get("code") or "")
-        except Exception:
-            pass
+                if _typ:
+                    break
         # ⚠️ 2026-12-03：`target_unreachable` 是**这个 URL** 的问题
         # （云端出口到目标站），不是 keenable 通道故障。处置必须分两层：
         #   · 就地重试一次（错误体自己写 "retrying is reasonable"）；

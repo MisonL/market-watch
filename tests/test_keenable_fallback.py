@@ -102,8 +102,9 @@ try:
 
     # ③ 失败：rc!=0（stderr 是错误 JSON）-> None + 递增冷却（落盘）
     _reset_state()
-    _stub_exec(6, "", '{"error":"rate limited","type":"rate_limited"}\n'
-                       'error: rate limited')
+    # ⚠️ 真实形态：错误 JSON 在 **stdout**，stderr 只有一行 error: …
+    _stub_exec(6, '{"error":"rate limited","type":"rate_limited"}',
+               'error: rate limited')
     check(M.keenable_get("http://x/y") is None, "rc!=0 未返回 None")
     _fail = json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
     check(int(_fail.get("n") or 0) >= 1 and float(_fail.get("until") or 0) > 0,
@@ -117,7 +118,8 @@ try:
     # ③b target_error 就地重试一次；其余错误不重试
     _reset_state()
     _sink = []
-    _stub_exec(6, "", '{"error":"Bad gateway","type":"target_error"}', sink=_sink)
+    _stub_exec(6, '{"error":"Bad gateway","type":"target_error"}',
+               'error: Bad gateway', sink=_sink)
     check(M.keenable_get("http://x/y") is None, "target_error 未返回 None")
     check(len(_sink) == 2,
           f"target_error 应就地重试 1 次（共 2 次调用），实际 {len(_sink)} 次")
@@ -130,7 +132,8 @@ try:
     # 通道级失败（鉴权）不重试、且要记账冷却
     _reset_state()
     _sink = []
-    _stub_exec(6, "", '{"error":"bad key","type":"auth_error"}', sink=_sink)
+    _stub_exec(6, '{"error":"bad key","type":"auth_error"}',
+               'error: bad key', sink=_sink)
     check(M.keenable_get("http://x/y") is None and len(_sink) == 1,
           f"鉴权类失败不该重试，实际调用 {len(_sink)} 次")
     check(float(json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
@@ -139,7 +142,7 @@ try:
 
     # ④ 恢复后成功要清计数（否则失败罚时会永久停在最大值）
     _reset_state()
-    _stub_exec(6, "", '{"error":"Bad gateway"}')
+    _stub_exec(6, '{"error":"Bad gateway"}', 'error: Bad gateway')
     M.keenable_get("http://x/y")            # 先制造一次失败（n=1）
     # 模拟"冷却已到期"：保留 n，只把 until 拨回过去（真实进程要等 120s）
     _fd = json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
