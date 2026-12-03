@@ -38,7 +38,7 @@
 
 跑法：`MW_DIR=$(mktemp -d) python3 tests/test_inflight_ts_rollback.py`
 """
-import os, sys, tempfile, atexit, shutil, datetime as dt, io, contextlib
+import os, sys, tempfile, atexit, shutil, datetime as dt, io, contextlib, json
 
 if "MW_DIR" not in os.environ:
     _td = tempfile.mkdtemp(prefix="mw_t_")
@@ -82,6 +82,9 @@ def _st(**kw):
     return _b
 
 
+_SAVES = []
+
+
 def _stub(urgent_hit=False, push_ok=True):
     _orig = (analyze._quotes_from_snapshot, analyze._quotes, analyze._trend,
              analyze.detect, analyze.build_brief, analyze.produce_text,
@@ -96,7 +99,12 @@ def _stub(urgent_hit=False, push_ok=True):
     analyze.build_urgent = lambda u, now: "U"
     analyze.push = lambda t, slot=None, kind="push": push_ok
     analyze.hourly_slot = lambda now, st: None
-    analyze.save_st = lambda s: True
+    # ⚠️ 2026-12-03：必须记录**落盘快照**，不能只返回 True。原先桩成
+    # `lambda s: True` 只断言内存 st —— 而 urgent 分支的回退曾经写在
+    # save_st 之后、随后直接 return，内存对、盘上仍是归零值，测试全绿。
+    _SAVES.clear()
+    analyze.save_st = lambda s: (_SAVES.append(
+        json.loads(json.dumps(s, ensure_ascii=False))) or True)
     AL.should_alert = (lambda now, st, news_fn=None, quotes_fn=None:
                        (True, [{"key": "K", "type": "index", "name": "T",
                                 "chg": 5.0, "news": []}], "")
@@ -153,12 +161,23 @@ def check():
     # ① urgent 推送成功：残迹的时钟不得被归零
     o = _stub(urgent_hit=True, push_ok=True)
     try:
-        st = _run(_st(), urgent=[{"key": "K"}])
+        # 真实时序：urgent 键在 run() 的认领块里已进 inflight
+        _st1 = _st(); _st1["inflight"].append("K")
+        st = _run(_st1, urgent=[{"key": "K"}])
     finally:
         _restore(o)
     assert st.get("inflight_ts") == _TS0, (
         f"urgent 成功路径把 inflight_ts 从 {_TS0} 刷成了 "
         f"{st.get('inflight_ts')} —— 未发出残迹的 45 分钟清理时钟被归零")
+    assert _SAVES and _SAVES[-1].get("inflight_ts") == _TS0, (
+        f"回退只改了内存：最后落盘快照的 inflight_ts 仍是 "
+        f"{_SAVES[-1].get('inflight_ts') if _SAVES else '无落盘'} —— "
+        f"urgent 分支随后 return，finally 不会再补写")
+    assert any("K" in (s.get("inflight") or [])
+               and "K" in (s.get("inflight_sent") or [])
+               for s in _SAVES), (
+        "urgent 成功路径没有先把 inflight_sent 落盘 —— 最终 save 失败时 "
+        "load_st 45 分钟后会把已发消息当未发，允许重复推送")
 
     # ② urgent 推送失败：同样不得归零
     o = _stub(urgent_hit=True, push_ok=False)

@@ -394,6 +394,8 @@ TH: Thresholds = {
     # 本条注释上方的规矩（重校准后必须手工同步本表 + 三处字面默认值）
     # 这次**又被漏做**，是 `[阈值兜底一致性]` 当场抓出来的 ——
     # 说明"靠人记得"这个机制不可靠，但当前结构只能如此（配置是活真值）。
+    # ⚠️ 2026-11-25 再同步：盘中再创新低 **3367.15**，配置与本文
+    # 已同步到该值（连续第三次重校准，同一规矩再次适用）。
     "hstech_down": 3367.15,
     "hstech_drop": -1.5,      # 恒生科技单日跌幅（原先硬编码在 analyze.py）
     # 存储冲高回落
@@ -444,7 +446,11 @@ def _rotate_log():
     """
     try:
         with _open_lockfile(LOG + ".lock") as _lk:
-            fcntl.flock(_lk, fcntl.LOCK_EX)
+            # ⚠ 2026-12-03：拿锁带超时。拿不到就**本轮跳过轮转**（下一行
+            # 日志再试）—— 无锁轮转正是上面注释里"上一代整份丢失"的成因，
+            # 不能为了"照做"而退回无锁。这里也不能写日志（正处在 log() 内）。
+            if not _flock_bounded(_lk, timeout_s=2.0):
+                return
             try:
                 if os.path.exists(LOG) and os.path.getsize(LOG) > LOG_MAX:
                     os.replace(LOG, LOG + ".1")
@@ -862,6 +868,32 @@ def ai_model_args(model=None):
 #   代价：stream-json 的 stdout 是事件流，调用方必须解析 JSONL 才能拿到
 #   正文 —— 由 `ai_extract_text()` 统一收口，不让每个调用点各写一套。
 AI_OUTPUT_MODE = "stream-json"
+# 仅支持这两态。第三值会让**参数与解析分叉**：`ai_output_args()` 会把
+# 任意值原样传给 CLI（如 `--output-format json`），而 `ai_extract_text()`
+# 只认 "stream-json"，其余全按 text 处理 —— 整段 JSON 会被当正文推给闸门。
+# 统一走 `ai_output_mode()` 合法化，不在两个消费点各判一次。
+_AI_OUTPUT_MODES = ("text", "stream-json")
+
+
+def ai_output_mode() -> str:
+    """`AI_OUTPUT_MODE` 的**唯一合法化入口**：非法值按 `stream-json` 处理并告警一次。
+
+    （2026-12-03 审查，P2-7：原先 `ai_output_args()` 无条件透传、
+    `ai_extract_text()` 用 `!= "stream-json"` 判 text —— 两个消费点对
+    "第三值"的行为相反，改常量的人无从知道该配套改哪边。）
+    """
+    _m = AI_OUTPUT_MODE
+    if _m in _AI_OUTPUT_MODES:
+        return _m
+    if not globals().get("_ai_bad_mode_warned"):
+        globals()["_ai_bad_mode_warned"] = True
+        try:
+            log(f"AI_OUTPUT_MODE={_m!r} 不受支持（仅 text/stream-json），"
+                f"已按 stream-json 处理 —— 否则 CLI 参数与解析链分叉",
+                "ERR")
+        except Exception:
+            pass
+    return "stream-json"
 # stream-json 事件流里"真的开始产出正文"的标志。
 #
 # ⚠️ 为什么闸门必须认这个、而不是认"任意字节"（2026-10-23 实测）：
@@ -1056,9 +1088,10 @@ def ai_output_args() -> list[str]:
     "模型在产出"这一语义。extractor 只收 assistant 的 text 块，
     partial 事件不影响正文内容。
     """
-    if AI_OUTPUT_MODE == "text":
+    _mode = ai_output_mode()
+    if _mode == "text":
         return []
-    return ["--output-format", AI_OUTPUT_MODE, "--verbose",
+    return ["--output-format", _mode, "--verbose",
             "--include-partial-messages"]
 
 
@@ -1161,7 +1194,7 @@ def ai_extract_text(raw: str) -> str:
     """
     if not isinstance(raw, str):
         return raw
-    if AI_OUTPUT_MODE != "stream-json":
+    if ai_output_mode() != "stream-json":
         _out = []
         for _ln in raw.split("\n"):
             if _ln.startswith("[claude-code:"):
@@ -1182,6 +1215,7 @@ def ai_extract_text(raw: str) -> str:
     _deltas: list[str] = []
     _deltas_by_idx: dict[int, list[str]] = {}
     _res_err: str | None = None
+    _res_ok: str | None = None          # 成功 result 事件里的正文（2026-12-03）
     for _ln in raw.split("\n"):
         _ln = _ln.strip()
         if not _ln.startswith("{"):
@@ -1229,10 +1263,20 @@ def ai_extract_text(raw: str) -> str:
                     if not isinstance(_di, int) or isinstance(_di, bool):
                         _di = 0
                     _deltas_by_idx.setdefault(_di, []).append(_dl["text"])
-        elif _ty == "result" and _d.get("is_error"):
+        elif _ty == "result":
             _r = _d.get("result")
             if isinstance(_r, str) and _r.strip():
-                _res_err = _r
+                if _d.get("is_error"):
+                    # ⚠️ 2026-12-03（Codex P2-5）：错误正文只有 `API Error`
+                    # 前缀时才被 `ai_is_error_text` 认出。真实渠道可能返回
+                    # `Error: insufficient quota…` 等其它前缀 —— 统一补上
+                    # 前缀，避免错误串被当正文并清掉熔断。
+                    _res_err = (_r if _r.lstrip().startswith(AI_ERROR_PREFIX)
+                                else AI_ERROR_PREFIX + ": " + _r)
+                else:
+                    # 2026-12-03（Codex P2-6）：CLI 降级/改版可能只给
+                    # result 而不发 assistant 块；此时 result 就是正文。
+                    _res_ok = _r
     # ⚠️ 已产出的正文**优先于**错误文本（2026-10-25 审查实测）：
     # 原先 `if _res_err: return _res_err` 会丢掉 assistant 事件里已经拿到的
     # 完整正文 —— 实测 `{"type":"assistant",…"正常正文内容"}` +
@@ -1282,7 +1326,7 @@ def ai_extract_text(raw: str) -> str:
         _joined = "".join(_deltas)
         if _joined.strip():
             return _joined
-    return _res_err or ""
+    return _res_err or _res_ok or ""
 
 
 # `result.is_error` 的错误正文**形如** `API Error: 503 …`（CLI 固定前缀）。
@@ -1679,6 +1723,30 @@ def _open_lockfile(p):
         "a", encoding="utf-8")
 
 
+def _flock_bounded(fd, timeout_s=10.0):
+    """`LOCK_EX` 带截止时间：拿到返回 True，超时返回 False。
+
+    ⚠️ 2026-12-03（审查，P2）：裸 `fcntl.flock(fd, LOCK_EX)` **永远不会失败**，
+    只会一直等。持锁方若是被 SIGSTOP/调试器挂住、卡在磁盘或网络上的进程，
+    本进程就跟着无限期挂死 —— 而这些锁都落在**日志/心跳/统计**这类每轮必经
+    的路径上，挂死等于整条链路停摆，且现场没有任何日志（因为它就卡在写日志
+    的锁上）。改为 `LOCK_NB` + 短等待，超时由调用方决定降级行为。
+    """
+    _dl = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= _dl:
+                return False
+            time.sleep(0.05)
+        except OSError:
+            # 非"被占用"类错误（如底层文件系统不支持 flock）→ 视为未持有，
+            # 由调用方走无锁降级；绝不能在这里抛出去拖垮调用链。
+            return False
+
+
 def _locked_update(path, mutate, indent=None):
     """跨进程安全的「读-改-写 JSON」：排他 flock 内**重新读盘** -> mutate -> 原子写。
 
@@ -1693,7 +1761,10 @@ def _locked_update(path, mutate, indent=None):
     """
     try:
         with _open_lockfile(path + ".lock") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+            _held = _flock_bounded(lk)
+            if not _held:
+                log(f"锁等待超时，转无锁读改写：{os.path.basename(path)}"
+                    f"（并发时可能丢更新）", "ERR")
             try:
                 d = _load_json(path, None)
                 if not isinstance(d, dict):
@@ -2319,7 +2390,18 @@ def proxy_get(url, ref=None, timeout=12, enc=None):
         except UnicodeDecodeError:
             raw = raw.decode("gbk", "ignore").encode("utf-8")
     _proxy_fail_reset(_hk)       # 成功一次就清该主机的计数，它立即恢复可用
-    return raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else raw
+    if not isinstance(raw, bytes):
+        return raw
+    # ⚠️ 2026-12-03（Codex P1）：显式 `enc`（如新浪的 gbk）原先被忽略，
+    # 一律按 utf-8 解码 —— GBK 中文被 `errors="ignore"` 吞掉大半，返回的
+    # 是一串缺字的乱码，而调用方仍当正常文本解析。只在代理路径发生，
+    # 生产未配代理时是潜伏缺陷。非 auto 的 enc 必须照它解码。
+    if enc and enc != "auto":
+        try:
+            return raw.decode(enc, "ignore")
+        except (LookupError, TypeError):
+            pass
+    return raw.decode("utf-8", "ignore")
 
 
 def proxy_json(url, ref=None, timeout=12):

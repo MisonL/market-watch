@@ -81,6 +81,16 @@ try:
         out = M.proxy_get("https://example.com/")
     check(out == '{"ok":1}', f"正常响应没被返回: {out!r}")
     check(time.time() >= M._proxy_fail_get("example.com"), "成功之后仍处于冷却")
+
+    # ④ 显式 enc（新浪行业页是 GBK）必须按 gbk 解码
+    # 2026-12-03 Codex P1：原先除 auto 外一律按 utf-8 decode(ignore)，
+    # GBK 中文被吞成乱码而调用方仍当正常文本。
+    _clear_all()
+    _gbk = "玻璃行业".encode("gbk")
+    with patch.object(M.subprocess, "run", return_value=_run(_gbk)):
+        out = M.proxy_get("https://example.com/", enc="gbk")
+    check(out == "玻璃行业",
+          f"enc=gbk 的响应没有按 GBK 解码: {out!r}")
 finally:
     M.PROXY = _SAVED[0]
     _clear_all()

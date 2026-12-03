@@ -31,6 +31,10 @@ tests/
 agent/
 *.log
 .DS_Store
+# 本机安全工具的缓存/应急目录（可能含扫描结果与隔离文件）
+.cache_ggshield/
+.emergency/
+conf/launchd/
 
 # ---- 文档与工具（镜像里不需要） ----
 CONTRIBUTING.md

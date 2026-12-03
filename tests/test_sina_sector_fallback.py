@@ -36,6 +36,9 @@ import analyze as A
 import feeds
 import hot
 
+# 本文件的夹具只造 2 行，用于解析/降级链断言；默认最小行数阈值另测。
+feeds.SINA_HY_MIN_ROWS = 2
+
 _ok = 0
 
 
@@ -92,6 +95,19 @@ try:
     check(feeds.sina_sector_rows() == [], "非预期响应当返回空列表")
 finally:
     feeds._curl = _saved_curl
+
+# 半截响应（行数低于阈值）不得当权威降级源 —— 否则漏掉大半行业还标"已降级"
+_seed_min = feeds.SINA_HY_MIN_ROWS
+feeds.SINA_HY_MIN_ROWS = 20
+feeds._SINA_HY_CACHE[0], feeds._SINA_HY_CACHE[1] = 0.0, None
+feeds._curl = lambda *a, **k: _RAW
+try:
+    check(feeds.sina_sector_rows() == [],
+          "只有 2 行时仍被当成降级源 —— 最小行数阈值没生效")
+finally:
+    feeds._curl = _saved_curl
+    feeds.SINA_HY_MIN_ROWS = _seed_min
+    feeds._SINA_HY_CACHE[0], feeds._SINA_HY_CACHE[1] = 0.0, None
 
 # ---------- ② fetch_sectors：仅行业整段为空时启用 ----------
 _sv_sr = hot.M.sector_rows
@@ -167,5 +183,19 @@ _cov = A._sector_coverage({"pool": 0,
 check("降级自新浪行业" in _cov and "49" in _cov,
       f"推送标注没写明降级源/粗分类: {_cov!r}")
 check("无资金" in _cov, f"推送标注没说明缺资金字段: {_cov!r}")
+
+# ---------- ⑥ 降级行不受正常池 3 亿成交额门槛影响 ----------
+# 盘前 f6=0（或极低）是常态；3 亿门槛只适用于东财正常池的微型板块过滤，
+# 若先于 _degraded 分流，整条降级链会在盘前静默消失（2026-12-03 Codex P1）。
+_sv6 = hot.fetch_sectors
+hot.fetch_sectors = lambda: [dict(_rows[0], f6=0.0, _tag="ind"),
+                             dict(_rows[1], f6=0.0, _tag="ind")]
+try:
+    _res6 = hot.analyze(top=8)
+finally:
+    hot.fetch_sectors = _sv6
+_names6 = [x["name"] for x in _res6["top_up"] + _res6["top_dn"]]
+check("玻璃行业" in _names6 and "船舶制造" in _names6,
+      f"f6=0 的降级行被成交额门槛滤掉了: {_names6}")
 
 print(f"ALL PASS (板块列表源级降级 {_ok} 个断言)")

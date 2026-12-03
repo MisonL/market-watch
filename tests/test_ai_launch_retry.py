@@ -40,6 +40,16 @@ def check(cond, msg):
         print(f"  ❌ {msg}")
 
 
+def _no_breaker(path):
+    """熔断文件不存在，或已写成 until=0（清除态）—— 都算「没被当通道故障」。"""
+    if not os.path.exists(path):
+        return True
+    try:
+        return float(json.load(open(path, encoding="utf-8")).get("until", 0)) <= 0
+    except Exception:
+        return False
+
+
 calls = {"n": 0}
 # ⚠️ 2026-11-17（测试提速）：`ai_analyze()` 在启动失败后**真的**
 # `time.sleep(2)` 再重试（analyze.py:4800），本文件两个场景各走一次 =
@@ -74,7 +84,8 @@ with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
     # 等待时长是契约：写死 2 秒，别让它被悄悄改成 0 或 30
     check(sleeps == [2], f"重试前的等待应为 [2]，实际 {sleeps}")
     check("可用正文OK" in out, f"重试成功却没拿到正文，实际 {out!r}")
-    check(not os.path.exists(A.M._AI_FAIL_FILE), "启动失败被写成了通道熔断")
+    check(not os.path.exists(A.M._AI_FAIL_FILE)
+          or _no_breaker(A.M._AI_FAIL_FILE), "启动失败被写成了通道熔断")
 
 # 连续失败 → 放弃但不熔断
 calls["n"] = 0
@@ -88,6 +99,27 @@ with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
     out2 = A.ai_analyze("事实", [], "", slot="11:30")
     check(out2 == "", f"一直起不来应返回空串，实际 {out2!r}")
     check(not os.path.exists(A.M._AI_FAIL_FILE), "持续启动失败被写成了通道熔断")
+
+# 重试返回错误正文（非 Popen 失败）→ 必须走 is-error 熔断，不能当产出
+calls["n"] = 0
+
+
+def _wd_err(*a, **k):
+    calls["n"] += 1
+    if calls["n"] == 1:
+        return (None, "", "Popen 失败: Exec format error", False)
+    return (0, "API Error: insufficient quota for this token", "", False)
+
+
+with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
+     patch.object(A.M, "run_with_idle_watchdog", side_effect=_wd_err), \
+     patch.object(A.time, "sleep", side_effect=_fake_sleep), \
+     patch.object(A.M, "_AI_FAIL_FILE", os.path.join(os.environ["MW_DIR"], "f3.json")):
+    A._ROUND_AI_MS[:] = []
+    out3 = A.ai_analyze("事实", [], "", slot="11:30")
+    check(out3 == "", f"重试返回 API Error 却被当正文采用: {out3!r}")
+    check(not _no_breaker(A.M._AI_FAIL_FILE),
+          "重试返回 API Error 没有写熔断 —— 持续配额错误会每轮照烧两次")
 
 
 assert bad == 0, f"{bad} 处不符合预期"

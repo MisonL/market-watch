@@ -146,10 +146,16 @@ def _curl(url, ref=None, timeout=12, enc="auto"):
 SINA_HY_URL = ("https://vip.stock.finance.sina.com.cn/q/view/"
                "newSinaHy.php?param=block")
 
-# 新浪行业板块的进程内缓存（2026-12-02）：`hot.fetch_sectors()` 一轮会被
-# 调两次（build_brief 一次、兜底渲染一次），不缓存就是两次同源请求 ——
-# 而备用源恰恰是"主源被封、请求量最该收敛"的场景。TTL 60s：远小于调度
-# 间隔，不会让两轮看到不同的名单。
+# 降级源至少要有这么多行才可信（2026-12-03）。新浪行业正常是 49 个粗分类；
+# 返回 1~2 行通常意味着上游半截/改版，拿它当「全市场行业榜」比没有更误导。
+SINA_HY_MIN_ROWS = 20
+
+# 新浪行业板块的进程内缓存（2026-12-02）。⚠️ 2026-12-03 修正注释：
+# 当时以为 `fetch_sectors()` 一轮会被调两次，实际上 `build_brief` /
+# `_fallback_text` 都接收 hot 参数、不重取，生产每轮只调一次
+# （`analyze.run -> HOT.analyze_cached(force=True) -> analyze -> fetch_sectors`）。
+# 缓存因此很少命中，保留它是给未来同轮多次调用留的便宜保险。
+# TTL 60s 远小于调度间隔，不会让两轮看到不同的名单。
 _SINA_HY_CACHE = [0.0, None]
 
 
@@ -170,19 +176,25 @@ def sina_sector_rows():
     返回 clist 形状（f12/f14/f3/f6）。比真实 clist 少字段是**故意**的 ——
     多补一个 0 就等于把「没数据」伪装成「数据是 0」。
     """
-    # 60s 进程内缓存：build_brief 与兜底渲染会各调一次，备用源不该被打两遍
+    # 60s 进程内缓存：同轮多次调用时不重复打备用源（正常路径每轮一次）
     if (_SINA_HY_CACHE[1] is not None
             and time.time() - _SINA_HY_CACHE[0] < 60):
         return [dict(x) for x in _SINA_HY_CACHE[1]]
     txt = _curl(SINA_HY_URL, ref="https://finance.sina.com.cn/", enc="gbk")
     if not txt or "=" not in txt:
+        M._daily_log_once(SINA_HY_URL, "sina-hy-empty",
+                          "新浪行业降级源返回空/非预期文本 —— 本轮不降级")
         return []
     body = txt.split("=", 1)[1].strip().rstrip(";")
     try:
         payload = json.loads(body)
-    except ValueError:
+    except ValueError as _je:
+        M._daily_log_once(SINA_HY_URL, "sina-hy-json",
+                          f"新浪行业降级源 JSON 解析失败: {_je}")
         return []
     if not isinstance(payload, dict):
+        M._daily_log_once(SINA_HY_URL, "sina-hy-shape",
+                          f"新浪行业降级源顶层不是对象: {type(payload).__name__}")
         return []
     out = []
     for key, raw in payload.items():
@@ -201,6 +213,13 @@ def sina_sector_rows():
             "f12": str(key), "f14": name, "f3": chg, "f6": amt,
             "_src": "sina", "_degraded": True, "_flow_missing": True,
         })
+    if len(out) < SINA_HY_MIN_ROWS:
+        # 半截响应不能当「全市场行业榜」：既会漏掉大半行业，又会让下游
+        # 以为降级源可用。宁可本轮不降级（按 unknown 披露）。
+        M._daily_log_once(SINA_HY_URL, "sina-hy-few",
+                          f"新浪行业降级源仅 {len(out)} 行（阈值 "
+                          f"{SINA_HY_MIN_ROWS}）—— 本轮不降级")
+        return []
     _SINA_HY_CACHE[0] = time.time()
     _SINA_HY_CACHE[1] = [dict(x) for x in out]
     return out

@@ -147,12 +147,31 @@ except Exception as _imp_e:
                 try:
                     _lk = os.open(_rn + ".lock", os.O_CREAT | os.O_RDWR,0o600)
                     _fc2 = __import__("fcntl")
-                    _fc2.flock(_lk, _fc2.LOCK_EX)
+                    # ⚠ 2026-12-03（审查，P2）：裸 LOCK_EX 会无限等。这条路径
+                    # 本来就只在"依赖导入失败"时走，持锁方一挂住，兜底日志也
+                    # 跟着卡死。5s 拿不到就放弃本轮截尾（raise 进 except，
+                    # 绝不在未持锁时改写运行流水）。
+                    _dl = time.monotonic() + 5.0
+                    while True:
+                        try:
+                            _fc2.flock(_lk, _fc2.LOCK_EX | _fc2.LOCK_NB)
+                            break
+                        except OSError:
+                            if time.monotonic() >= _dl:
+                                raise TimeoutError("runs.jsonl 截尾锁超时")
+                            time.sleep(0.05)
                     with open(_rn, "r", encoding="utf-8", errors="replace") as _tf:
                         _all = _tf.readlines()
                     _keep = _all[len(_all) //2:]
                     _tmp = _rn + ".tmp"
-                    with open(_tmp, "w", encoding="utf-8") as _wf:
+                    # ⚠ 2026-12-03（审查，P2）：tmp 必须 os.open(..., 0o600)。
+                    # 原实现用 `open(_tmp, "w")`，权限走 umask（实测 022 → 0644），
+                    # 随后 `os.replace(_tmp, _rn)` 把 runs.jsonl 从 600 **降级成
+                    # 644** —— 这条截尾路径恰好在依赖导入失败的诊断场景才走到，
+                    # 事后没人会去查文件权限为什么变了。600 与 runlog._append 对齐。
+                    _tfd = os.open(_tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC,
+                                   0o600)
+                    with os.fdopen(_tfd, "w", encoding="utf-8") as _wf:
                         _wf.writelines(_keep)
                         _wf.flush()
                         os.fsync(_wf.fileno())
@@ -452,6 +471,13 @@ def evaluate(q, sg, now, watch_items=None, fund_pct=None):
         # collect 与 analyze.detect 都没调用。
         _c0 = M._cfg_id(item, "code")
         if not _c0: continue
+        # ⚠ 2026-12-03（审查，P1）：`no_trigger` 条目只取数、不判异动。
+        # BK0465（化学制药）在 watch 里的用途是「医药取数的备用口径」，
+        # 其 note 早写了"不单独触发"，但那是**给人看的文字**：代码照样
+        # 按 |f184| 产出 fund_ 事件 —— 一条本不该存在的推送随时可能出现。
+        # 与 analyze.detect 的同一字段配套（sectors.json 可编辑，字段缺失
+        # 即保持旧行为）。
+        if item.get("no_trigger"): continue
         c = M._sid(_c0); nm = item.get("name") or _c0
         # ⚠️ 必须走 _q 这个**唯一取值入口**，不能裸 q.get ——
         # _q 负责"值不是 dict 就当没取到"，裸 .get 会把非 dict 原样交给
@@ -614,6 +640,17 @@ def _pending_lock(path):
                 if time.monotonic() >= _dl:
                     try: os.close(_fd)
                     except Exception: pass
+                    # ⚠ 2026-12-03（审查，P2）：超时转无锁**必须留痕**。
+                    # 无锁读改写会丢 hist / 清空事件去重表（重复推送），
+                    # 而此前这条路径一行日志都没有——事后只能看到「历史少了
+                    # 几条」却查不到原因。保持「采集不能因锁停摆」的取舍不变，
+                    # 只把归因写出来。
+                    try:
+                        _log(f"pending.json 锁等待超时（{_PENDING_LOCK_WAIT}s），"
+                             f"本轮转无锁读改写——并发时可能丢历史/重复推送",
+                             "ERR")
+                    except Exception:
+                        pass
                     return None
                 time.sleep(0.2)
     except Exception:
@@ -650,6 +687,8 @@ def _main():
     去改 plist 的调度时段 —— 那样反而会让"launchd 是否正常"失去证据。
     """
     _pnd_lk = None          # pending.json 跨进程锁 fd（见下方读改写处）
+    # 本轮开始时刻：feed_health 并发定序用它而不是写盘时刻（2026-12-03 审查）
+    _round_t0 = time.time()
     now = datetime.datetime.now()
     if now.weekday() >= 5 or now.date().isoformat() in HOLIDAYS:
         return "not_trading_day"
@@ -729,7 +768,8 @@ def _main():
         _sec_ok = len(_uniq & _sec_den)
         _write_feed_health("no_data", _valid, len(_den),
                            _idx_ok, len(_idx_den), _sec_ok, len(_sec_den),
-                           which="本轮整轮跳过（沿用上一轮快照）")
+                           which="本轮整轮跳过（沿用上一轮快照）",
+                           ts=_round_t0)
         _which = ("指数/港股源正常、**板块源单独失效**"
                   if _idx_ok * 2 >= len(_idx_den) else "指数与板块均失效")
         _log(f"全源失效（有效 {_valid}/{len(_den)} 个标的，q 键 {len(q)} 个"
@@ -1029,12 +1069,14 @@ def _main():
     if _wok:
         _write_feed_health("ok", _valid, len(_den),
                            len(_uniq & _idx_den), len(_idx_den),
-                           len(_uniq & _sec_den), len(_sec_den))
+                           len(_uniq & _sec_den), len(_sec_den),
+                           ts=_round_t0)
     else:
         _write_feed_health("error", _valid, len(_den),
                            len(_uniq & _idx_den), len(_idx_den),
                            len(_uniq & _sec_den), len(_sec_den),
-                           which="快照写入失败，面板数据仍是上一轮")
+                           which="快照写入失败，面板数据仍是上一轮",
+                           ts=_round_t0)
     _pending_unlock(_pnd_lk)
     if not _wok:
         _log("pending.json 写入失败")
@@ -1065,7 +1107,8 @@ def _src_state(ok, den):
     return "failed"
 
 
-def _write_feed_health(status, valid, den, idx_ok, idx_den, sec_ok, sec_den, which=""):
+def _write_feed_health(status, valid, den, idx_ok, idx_den, sec_ok, sec_den,
+                       which="", ts=None):
     """把本轮取数完整性**落盘**，供 /api/health 与面板显示。
 
     为什么必须落盘、而不是只写日志：
@@ -1090,17 +1133,65 @@ def _write_feed_health(status, valid, den, idx_ok, idx_den, sec_ok, sec_den, whi
         # 只要**没取全**就列进来（含 partial）：读者需要知道"缺了一部分"，
         # 不只是"彻底挂了"。
         _degraded = [k for k, v in _states.items() if v in ("partial", "failed")]
-        _ok_w = M._atomic_write_json(FEED_HEALTH, {
-            "ts": int(time.time()),
-            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "status": status,
-            "valid": valid, "den": den,
-            "index": {"ok": idx_ok, "den": idx_den},
-            "sector": {"ok": sec_ok, "den": sec_den},
-            "states": _states,
-            "degraded": _degraded,
-            "which": which,
-        }, indent=1)
+        # ⚠ 2026-12-03（审查，P2）：并发 collect 时按**轮次开始时刻**定序。
+        # 原先 `ts` 取写盘时刻，且写前不比较已有记录 —— no_data 早退路径
+        # 发生在 pending 锁之外，慢的旧轮可能后写，把新轮的 ok 覆盖成
+        # 「本轮整轮跳过（沿用上一轮快照）」，面板显示的比实际更糟且无从发现。
+        # 现在：每轮把自己的开始时刻传进来，锁内比较 —— 更晚开始的轮次已
+        # 写过就不再覆盖。ok/error 两条路径仍在 pending 锁内调用本函数，
+        # feed_health 自己的锁永远不反向取 pending 锁，不会死锁。
+        _ts_n = int(ts if ts is not None else time.time())
+        _f_lk = None
+        _fcw = None
+        try:
+            import fcntl as _fcw
+            _f_dl = time.monotonic() + 5
+            while True:
+                try:
+                    _f_lk = os.open(FEED_HEALTH + ".lock",
+                                    os.O_CREAT | os.O_RDWR, 0o600)
+                except OSError:
+                    # 锁文件都建不出来（state/ 不存在/只读）→ 不必空转 5s，
+                    # 直接无锁写；写失败自会走 _ok_w 的留痕分支。
+                    _f_lk = None
+                    break
+                try:
+                    _fcw.flock(_f_lk, _fcw.LOCK_EX | _fcw.LOCK_NB)
+                    break
+                except OSError:
+                    try: os.close(_f_lk)
+                    except Exception: pass
+                    _f_lk = None
+                    if time.monotonic() >= _f_dl:
+                        break           # 锁拿不到也照写（观测文件不许卡住采集）
+                    time.sleep(0.1)
+            _prev = M._load_json(FEED_HEALTH, None)
+            # ⚠ 2026-12-03：只在**磁盘上的 ts 可信**时才用它拦截。手工编辑/
+            # 时钟跳变可能留下未来时间戳（test_feed_health ⑩ 正是这种形态），
+            # 若照单全收，新状态会永远写不进去（而且连"写失败"日志都不打）。
+            _now_w = time.time()
+            if (isinstance(_prev, dict)
+                    and isinstance(_prev.get("ts"), (int, float))
+                    and not isinstance(_prev.get("ts"), bool)
+                    and _ts_n < _prev["ts"] <= _now_w + 60):
+                return              # 更晚开始的轮次已发布，旧轮不得回退
+            _ok_w = M._atomic_write_json(FEED_HEALTH, {
+                "ts": _ts_n,
+                "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "status": status,
+                "valid": valid, "den": den,
+                "index": {"ok": idx_ok, "den": idx_den},
+                "sector": {"ok": sec_ok, "den": sec_den},
+                "states": _states,
+                "degraded": _degraded,
+                "which": which,
+            }, indent=1)
+        finally:
+            if _f_lk is not None and _fcw is not None:
+                try: _fcw.flock(_f_lk, _fcw.LOCK_UN)
+                except Exception: pass
+                try: os.close(_f_lk)
+                except Exception: pass
         # 写失败必须留痕：否则面板会**一直显示上一轮的状态**，
         # 而日志里什么也没有——"状态没更新"看起来和"状态一直很好"一样。
         if not _ok_w:
@@ -1166,6 +1257,12 @@ def _maybe_stall_alert():
     # 不回退到 argv 写法，宁可不发这条告警。
     _cfg_f = None
     _sent = False
+    # ⚠ 2026-12-03（审查，P2）：`ok` 必须在这里初始化。原代码只在 `_sent`
+    # 为真时才赋值，curl 超时/异常（`_sent=False`）后走到 `if ok:` 会抛
+    # UnboundLocalError —— 被 `_boot` 的 try/except 吞掉，于是**最需要告警的
+    # 场景（推送链路本身坏了）反而一条都发不出去**，日志里也只有一条
+    # 「发送失败」都没有的沉默。
+    ok = False
     try:
         import tempfile as _tf
         _cfg_fd, _cfg_f = _tf.mkstemp(prefix=".hookcfg.", suffix=".txt",

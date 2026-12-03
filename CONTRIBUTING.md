@@ -23,7 +23,7 @@ MW_FULL=1 python3 src/selfcheck_mutation.py
 ```
 
 它的逻辑是：**往源码里注入一个已知缺陷，看自检能不能抓住**。
-379 个变异体，每个都是一条 `(name, file, old, new, desc, must_contain)`：
+411 个变异体，每个都是一条 `(name, file, old, new, desc, must_contain)`：
 
 ```python
 ("hk-calendar-emptied",
@@ -38,7 +38,7 @@ MW_FULL=1 python3 src/selfcheck_mutation.py
 **`old` 是逐字匹配的**。所以：
 
 - 改缩进、改空格、改换行位置 → 锚点失配 → 回归报「锚点未匹配」
-- 全库有 **177 条**锚含换行（跨行锚），改相关代码时必然一起动
+- 全库有 **189 条**锚含换行（跨行锚），改相关代码时必然一起动
 
 ### 因此：不要直接跑 `black src/`
 
@@ -46,7 +46,7 @@ MW_FULL=1 python3 src/selfcheck_mutation.py
 black --check src/    # 12 个文件全都要重排
 ```
 
-跑完 `black` 会让 177 条锚点集体失配。**本项目刻意不做全量格式化**。
+跑完 `black` 会让 189 条锚点集体失配。**本项目刻意不做全量格式化**。
 
 要格式化新写的文件，请只对**新文件**用 black，或手工遵守周边代码风格
 （两空格缩进、紧凑赋值这类既有习惯优先于 black 默认值）。
@@ -93,7 +93,10 @@ MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 
 ## 数据源相关的改动
 
-- 板块数据（`90.BKxxxx`）**只有东财提供**，没有替代源
-- 资金流字段 `f62`/`f184` 是东财独有加工数据
+- 板块数据（`90.BKxxxx`）**以东财为主源**；其板块列表整段不可达时，
+  涨跌榜降级到新浪行业（`feeds.sina_sector_rows`，49 个粗分类，无
+  `f62`/`f184`/`f104`/`f105`）。降级口径由 `hot.fetch_sectors` 的分段
+  状态机统一产出（`_sector_meta`），不要在渲染层另判一套
+- 资金流字段 `f62`/`f184` 是东财独有加工数据，降级源没有
 - 降级链改动请先读 `marketlib.py` 里 `DEAD_TTL` / `_host_dead` / `_fallback_get`
   的长注释 —— 那里记录了 2026-11-17 一次真实事故的教训

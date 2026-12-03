@@ -30,6 +30,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
 COPY conf/*.example.* ./conf/
+# ⚠️ sectors.json 是**唯一随镜像发布**的配置文件（无可执行凭据，
+# 见 docker/entrypoint.sh 的校验段）。原先漏了这行 —— 镜像里根本没有
+# 这个文件，于是「不挂载 conf」的默认用法一启动就被 entrypoint 判缺文件；
+# 而 entrypoint 的文案又写着"唯一随镜像发布"，两处自相矛盾。
+COPY conf/sectors.json ./conf/
 COPY README.md LICENSE ./
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 # ⚠️ 必须显式 755，不能只 `chmod +x`。

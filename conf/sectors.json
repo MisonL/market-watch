@@ -1,5 +1,5 @@
 {
- "_说明": "盯盘板块配置。watch=固定监控（抓数+触发判断），push=推送必带，algo_top=算法选热点取前N，deadline_dates=计划窗口最后一日。改此文件即时生效，无需重启。thresholds 支持日期专用覆盖：加 hstech_up_MMDD（如 hstech_up_0925）即为该日单独设触发线，当日优先于通用的 hstech_up，过期后自动失效。",
+ "_说明": "盯盘板块配置。watch=固定监控（抓数+触发判断），push=推送必带，algo_top=算法选热点取前N，deadline_dates=计划窗口最后一日。改此文件即时生效，无需重启。watch 条目可加 no_trigger:true —— 表示只取数、不单独产出异动事件（如 BK0465 仅作备用口径）。thresholds 支持日期专用覆盖：加 hstech_up_MMDD（如 hstech_up_0925）即为该日单独设触发线，当日优先于通用的 hstech_up，过期后自动失效。",
  "watch": [
   {
    "code": "90.BK1036",
@@ -39,7 +39,8 @@
   {
    "code": "90.BK0465",
    "name": "化学制药",
-   "note": "仅作医药取数的备用口径，不单独触发"
+   "note": "仅作医药取数的备用口径，不单独触发",
+   "no_trigger": true
   },
   {
    "code": "90.BK0732",

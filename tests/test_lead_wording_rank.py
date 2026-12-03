@@ -146,8 +146,20 @@ def check():
     assert ("走强" in _t3 or "走弱" in _t3), (
         f"不居首时应改用不声称排名的措辞；标题实得：{_t3}")
 
+    # ⑥ 指数有数、只是关注板块全缺 → 标题不得说「数据本轮不可用」
+    # （2026-12-03 Codex P1；11-23 10:15 实推形态）
+    _idx_codes = [i.get("code") for i in (_CFG.get("index") or [])
+                  if isinstance(i, dict) and i.get("code")]
+    _q_idx = {c: {"f2": 3500.0, "f3": 0.5, "f14": c} for c in _idx_codes}
+    _t6 = _fallback_text(_q_idx)
+    _ttl6 = next((l for l in _t6.split("\n") if l.startswith(">")), _t6)
+    assert "数据本轮不可用" not in _ttl6, (
+        f"指数正常时标题仍写整轮数据不可用：{_ttl6}")
+    assert ("板块数据缺失" in _ttl6 or "方向待确认" in _ttl6), (
+        f"板块缺失没有被单独说明：{_ttl6}")
+
     check_extra()
-    print("ALL PASS (领涨/领跌排名核验 5+2 个断言)")
+    print("ALL PASS (领涨/领跌排名核验 5+3 个断言)")
 
 
 if __name__ == "__main__":

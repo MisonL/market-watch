@@ -62,6 +62,8 @@ _d = json.loads(open(_PATH, encoding="utf-8").read())
 check(_d.get("state") == "degraded", f"降级轮 state 应为 degraded: {_d}")
 check(_d.get("source") == "sina", f"降级轮 source 应为 sina: {_d}")
 check(_d.get("total") == 1, f"降级轮 total 应为 1: {_d}")
+check(_d.get("sina_total") == 1 and _d.get("concept_rows") == 0,
+      f"降级轮分源计数错误: {_d}")
 check(isinstance(_d.get("ts"), int) and _d["ts"] > 0, "缺 ts")
 
 # 面板读到的"当前状态"必须是降级
@@ -81,8 +83,9 @@ finally:
 
 _d2 = json.loads(open(_PATH, encoding="utf-8").read())
 check(_d2.get("state") == "complete", f"正常轮 state 应为 complete: {_d2}")
-check(_d2.get("source") is None, f"正常轮不应带 source: {_d2}")
+check(_d2.get("source") == "eastmoney", f"正常轮 source 应为 eastmoney: {_d2}")
 check(_d2.get("total") == 992, f"正常轮 total 应为两段之和 992: {_d2}")
+check(_d2.get("sina_total") == 0, f"正常轮 sina_total 应为 0: {_d2}")
 
 # ---------- ③ 写盘失败不影响取数 ----------
 os.unlink(_PATH)
@@ -111,6 +114,7 @@ for _bad, _name in (
         ([1, 2], "list"),
         ({"state": "bogus", "ts": "x", "total": "y", "source": 3}, "全坏字段"),
         ({"state": "degraded", "ts": float("inf")}, "ts=inf"),
+        ({"state": "degraded", "ts": 10 ** 400}, "ts=超大整数"),
 ):
     open(_PATH, "w", encoding="utf-8").write(json.dumps(_bad, allow_nan=True))
     try:

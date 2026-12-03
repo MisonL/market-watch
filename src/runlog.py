@@ -749,7 +749,21 @@ def beat(job):
             _lk_fd = os.open(BEAT_FILE + ".lock",
                              os.O_CREAT | os.O_RDWR, 0o600)
             _lk = os.fdopen(_lk_fd, "a+")
-            fcntl.flock(_lk.fileno(), fcntl.LOCK_EX)
+            # ⚠ 2026-12-03（审查，P2）：裸 LOCK_EX 永远不会失败，只会一直等。
+            # 持锁方被挂住（SIGSTOP/卡 IO）时，beat() 会把调用进程一起挂死，
+            # 而它是 collect/analyze 每轮必经的心跳路径。改为 10s 截止，
+            # 超时退回无锁写 —— 与下方既有取舍一致：心跳不能因锁而丢。
+            _dl = time.monotonic() + 10.0
+            while True:
+                try:
+                    fcntl.flock(_lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= _dl:
+                        _lk.close()     # 未持锁，关闭 fd 走无锁写
+                        _lk = None
+                        break
+                    time.sleep(0.05)
         except Exception:
             _lk = None
         try:

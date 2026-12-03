@@ -27,7 +27,11 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
+    <!-- ⚠️ 必须是 **3.11+**。macOS 自带的 /usr/bin/python3 是 3.9，
+         本项目用到 typing.NotRequired，3.9 下 import 即失败，
+         launchd 只会静默记一条异常（logs/ 里什么都看不到）。
+         Homebrew（Intel）/opt/homebrew（Apple Silicon）路径二选一。 -->
+    <string>/usr/local/bin/python3</string>
     <string>___HOME___/.market-watch/src/analyze.py</string>
   </array>
 

@@ -97,18 +97,34 @@ _LAST_SECTOR_META = {"state": "unknown", "total": 0}
 # 这个文件只描述**数据源状态**（不参与排名、不参与推送），写失败不影响取数。
 SECTOR_HEALTH = p_state("sector_health.json")
 
+# ⚠ 2026-12-03（审查，P2）：`--dry` 演练也走真实的取数与排名，但
+# `sector_health.json` / `hot_cache.json` 是**面板状态**，演练不该改面板所见
+# （「dry 一个字节都不写」的同一契约，与 analyze.load_st(persist=) 配套）。
+# analyze._run_after_inflight 在 dry 轮临时置 False 并在 finally 还原。
+PERSIST = True
+
 
 def _write_sector_health(meta):
-    """落盘本轮板块源状态；任何失败都吞掉（可观测性不许拖垮取数）。"""
+    """落盘本轮板块源状态；失败不拖垮取数，但必须留痕（2026-12-03）。"""
+    if not PERSIST:
+        return
     try:
-        M._atomic_write_json(SECTOR_HEALTH, {
+        _ok = M._atomic_write_json(SECTOR_HEALTH, {
             "ts": int(time.time()),
             "state": meta.get("state"),
             "source": meta.get("source"),
             "total": meta.get("total"),
+            # 分源计数（2026-12-03）：行业降级、概念仍正常时，面板不能把
+            # 概念行也说成「新浪粗分类」。
+            "sina_total": meta.get("sina_total"),
+            "concept_rows": meta.get("concept_rows"),
         })
-    except Exception:
-        pass
+        if _ok is False:
+            # 写失败时旧文件会留着，面板会把上一轮状态当「当前」——
+            # 至少让日志能解释这件事。
+            _log("板块源状态写盘失败 —— 面板的「当前源」将停在旧值", "ERR")
+    except Exception as _e:
+        _log(f"板块源状态写盘异常: {type(_e).__name__}: {_e}", "ERR")
 
 
 
@@ -116,7 +132,11 @@ def fetch_sectors():
     """拉全部行业+概念板块（含 f24=60日涨跌幅）"""
     F=("f2,f3,f6,f8,f10,f12,f14,f20,f21,f24,f62,f66,f69,f104,f105,f128,f134,f184")
     out=[]
-    _sec_meta = {"state": "complete", "total": 0}
+    # 每段的源状态分开记（2026-12-03 Codex P1）：行业/概念是两个独立请求，
+    # 可能一段降级、另一段正常。原先共用一个 state，概念段的 partial 会
+    # 覆盖行业段的 degraded，total 也把新浪条数与东财声明总数混加 ——
+    # 文案会把正常的概念榜说成「新浪 N 个粗分类」。
+    _segments = []
     # pz=500：行业496个/概念504个，一页取全，避免分页把请求数放大11倍
     for fs,tag in (("m:90+t:2","ind"),("m:90+t:3","con")):
         # `budget_s`：单次板块列表的总耗时上限（见 marketlib.clist 的说明）。
@@ -142,38 +162,46 @@ def fetch_sectors():
         # `analyze()` 只让它们进涨跌榜、不进热点/启动榜。
         # 判据是 `not got`（整段为空），**不是**"不完整"：不完整时东财的
         # 细分类与新浪的粗分类会同时存在，混在一起排名会误导。
+        _from_sina = False
         if not got and fs == "m:90+t:2":
-            try:
-                import feeds as _F
-                _fb_rows = _F.sina_sector_rows()
-            except Exception as _fb_e:
-                _fb_rows = []
-                _log(f"新浪行业降级源异常: {type(_fb_e).__name__}: {_fb_e}",
-                     "FEED")
-            if _fb_rows:
-                got, _tot, _complete = _fb_rows, len(_fb_rows), False
-                _sec_meta["state"] = "degraded"
-                _sec_meta["source"] = "sina"
-                _log(f"板块列表降级到新浪行业（{_tot} 个粗分类；无主力净流入/"
-                     f"涨跌家数/60日涨幅）—— 东财 clist 本轮不可用", "FEED")
-        # ⚠️ 2026-11-29（Codex P2）：这两个值原先被 `_` 丢弃。
-        # 后果是「今日涨幅 TOP3」可能只在**部分名单**里排名，而面板上
-        # 一个字都不说 —— 2026-11-28 用户报的「公交 +5.56% 占了涨幅和
-        # 跌幅两个榜」正是这一类：名单不完整时排出来的名次不可信，
-        # 但看起来和完整时一模一样。
-        # 这里只负责把事实带出去，怎么展示由面板决定。
-        _sec_meta["total"] += _tot or 0
-        if not got:
+            # 降级源同样受全局取数预算约束（2026-12-03 Codex P2）：东财
+            # 整段失败时预算往往已耗尽，再叠 12s 直连 + 代理 + 90s firecrawl
+            # 会突破 DATA_BUDGET。超预算就不降级，按 unknown 如实披露。
+            if M.data_expired():
+                _log("东财行业列表为空，但取数预算已耗尽 —— "
+                     "本轮跳过新浪降级源", "FEED")
+            else:
+                try:
+                    import feeds as _F
+                    _fb_rows = _F.sina_sector_rows()
+                except Exception as _fb_e:
+                    _fb_rows = []
+                    _log(f"新浪行业降级源异常: {type(_fb_e).__name__}: {_fb_e}",
+                         "FEED")
+                if _fb_rows:
+                    got, _tot, _complete = _fb_rows, len(_fb_rows), False
+                    _from_sina = True
+                    _log(f"板块列表降级到新浪行业（{_tot} 个粗分类；无主力净流入/"
+                         f"涨跌家数/60日涨幅）—— 东财 clist 本轮不可用", "FEED")
+        if _from_sina:
+            _seg_state = "degraded"
+            _seg_total = len(got)
+        elif not got:
             # 一个都没取到：既不能说完整，也不能说"少了多少"
-            if _sec_meta["state"] == "complete":
-                _sec_meta["state"] = "unknown"
+            _seg_state, _seg_total = "unknown", _tot
         elif _complete is False:
             # 只有"服务端声明了总数、实到少于它"才算**确认**不完整；
             # 总数未知时只能是 unknown（clist 允许 total=None 并正常结束）
             if _tot is not None and len(got) < _tot:
-                _sec_meta["state"] = "partial"
-            elif _sec_meta["state"] == "complete":
-                _sec_meta["state"] = "unknown"
+                _seg_state = "partial"
+            else:
+                _seg_state = "unknown"
+            _seg_total = _tot
+        else:
+            _seg_state, _seg_total = "complete", _tot
+        _segments.append({"tag": tag, "state": _seg_state, "got": len(got),
+                          "total": _seg_total,
+                          "source": "sina" if _from_sina else "eastmoney"})
         for x in got:
             # ⚠️ 必须判 dict。clist() 会把 diff 里的元素**原样透传**，而
             # diff 的形状由上游决定（可能是 list 含字符串/None），
@@ -183,6 +211,30 @@ def fetch_sectors():
             if not isinstance(x, dict):
                 continue
             x["_tag"]=tag; out.append(x)
+    # 聚合口径（2026-12-03）：
+    #   · degraded 优先，且绝不被后段的 partial 覆盖（两段独立失败）；
+    #   · total 保持「参与排名的东财总量 + 新浪粗分类数」，另给
+    #     sina_total / concept_rows 让文案能分源说清，而不是把概念行
+    #     也说成「新浪粗分类」。
+    _states = [s["state"] for s in _segments]
+    _state = ("degraded" if "degraded" in _states else
+              "partial" if "partial" in _states else
+              "unknown" if "unknown" in _states else "complete")
+    _ind = next((s for s in _segments if s["tag"] == "ind"), {})
+    _con = next((s for s in _segments if s["tag"] == "con"), {})
+    _sina_n = _ind.get("got", 0) if _ind.get("state") == "degraded" else 0
+    _em_total = sum((s["total"] or 0) for s in _segments
+                    if s["state"] != "degraded")
+    _sec_meta = {
+        "state": _state,
+        "total": _em_total + _sina_n,
+        "source": "sina" if _sina_n else "eastmoney",
+        "sina_total": _sina_n,
+        "concept_rows": (_con.get("got", 0)
+                         if _con.get("state") != "degraded" else 0),
+        "concept_state": _con.get("state"),
+        "ind_state": _ind.get("state"),
+    }
     _LAST_SECTOR_META.update(_sec_meta)
     _write_sector_health(_sec_meta)
     return out
@@ -468,7 +520,7 @@ def analyze_cached(top=8, ttl=HOT_TTL, force=False):
     # 这里保留一行**幂等兜底** —— 万一将来 analyze() 的返回值被重组，
     # 缓存与 API 仍然带得到这个键。
     r.setdefault("_sector_meta", dict(_LAST_SECTOR_META))
-    if r.get("pool"):
+    if r.get("pool") and PERSIST:
         try:
             # mem 是 set，json 不可序列化 —— 必须剥离后再写，
             # 否则 json.dump 抛 TypeError 被静默吞掉，缓存永不生效。
@@ -756,24 +808,29 @@ def analyze(top=8):
         if not M.isnum(chg): continue
         # 注：此处不能用 f24 过滤 —— 备用主机的 f24 不可信（实测偏差达 32pp）。
         # 真正的"已涨完"过滤在自算 ret63 之后（见 analyze 尾部）。
+        # ⚠️ 2026-12-03（Codex P1）：`_degraded` 行必须在成交额门槛**之前**分流。
+        # 新浪降级行只有 f3/f6，盘前 f6=0（甚至可能缺失）—— 若先走正常池的
+        # `amt < 3e8`，整批粗分类会被滤光：`_deg` 为空 → 走普通空池分支，
+        # 涨跌榜与降级披露一起消失，而 `_LAST_SECTOR_META` 还写着 degraded。
+        # 降级池本来就不参与资金/占比类指标，3 亿门槛对它没有意义。
+        _code = x.get("f12")
+        if not _code: continue
+        if x.get("_degraded"):
+            _deg.append(dict(tag=x.get("_tag") or "ind", code=_code, name=n,
+                             n=0, mem=set(), chg=chg, f24=None, pct=None,
+                             xlpct=None, vr=None, turn=None, inflow=None,
+                             amt=_num(x.get("f6")), f134=None, up=None, dn=None,
+                             breadth=None, lead="", _degraded=True))
+            continue
         amt=_num(x.get("f6"))
         if amt < 3e8: continue          # 成交额<3亿：微型板块会劫持占比类指标
         f134=x.get("f134")
         if M.isnum(f134) and f134>=800: continue  # 宽基/统计口径兜底
         # members 要发一次请求，必须放在所有免费过滤之后 —— 原先排在成交额
         # 过滤之前，冷启动时会为 1000 个板块各拉一次成分股
-        _code = x.get("f12")
-        if not _code: continue
         # 新浪降级行：只有 f3/f6。**不补 f24/f62/f184 的 0** —— 补 0 等于
         # 把「没有这个字段」伪装成「资金持平 / 位置为零」，正是竞技场复盘
         # 里「gap 不是 0」的反例。这类行只进涨跌榜，见 `_deg` 的说明。
-        if x.get("_degraded"):
-            _deg.append(dict(tag=x.get("_tag") or "ind", code=_code, name=n,
-                             n=0, mem=set(), chg=chg, f24=None, pct=None,
-                             xlpct=None, vr=None, turn=None, inflow=None,
-                             amt=amt, f134=None, up=None, dn=None,
-                             breadth=None, lead="", _degraded=True))
-            continue
         ms=members(_code)
         # **没拉到 != 成分股太少**（2026-12-01）：预算用尽时 `members`
         # 返回 None，此时我们对这个板块一无所知 —— 不能按"不合格"踢掉，

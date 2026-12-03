@@ -122,23 +122,27 @@ sys.path.insert(0, {agent_src!r})
 import mw_agent.__main__ as A
 
 _MARK = {mark!r}
+_RAN = {ran!r}
+with open(_RAN, "w", encoding="utf-8") as _f:
+    _f.write("marker")          # 模拟 run() 已写当日 marker
 
 def fake_mark(rc, push, note):
     # 如实模拟 `_write_status`：with 块内写、出块即关文件（关 = flush）
     with open(_MARK, "w", encoding="utf-8") as f:
         json.dump({{"rc": rc, "push": push, "note": note}}, f)
 
-A._arm_hard_cap(limit={limit!r}, _mark=fake_mark)
+A._arm_hard_cap(limit={limit!r}, _mark=fake_mark, _ran_marker=_RAN)
 time.sleep({sleep!r})
 print("NEVER_REACHED_IF_WATCHDOG_OK", flush=True)
 '''
 
 _markf = os.path.join(tempfile.mkdtemp(), "mark.json")
+_ranf = os.path.join(os.path.dirname(_markf), "last_run.json")
 
 
 def _run(limit, sleep):
     code = _RUNNER.format(agent_src=os.path.join(_AGENT, "src"),
-                          mark=_markf, limit=limit, sleep=sleep)
+                          mark=_markf, ran=_ranf, limit=limit, sleep=sleep)
     return subprocess.run([_PY, "-c", code], capture_output=True,
                           text=True, timeout=120)
 
@@ -153,6 +157,8 @@ check("NEVER_REACHED_IF_WATCHDOG_OK" in (_r6.stdout or ""),
       "睡醒后没走到 print，说明看门狗在中途就把进程杀了")
 check(not os.path.exists(_markf),
       "还没到点就写了失败状态 —— 会把成功的轮次误记成硬上界")
+check(os.path.exists(_ranf),
+      "还没到点就回滚了当日 marker —— 成功轮次之后会被重复触发")
 
 # ④⑤ 到点必须退出，且退出前已落盘
 _r4 = _run(limit=2.0, sleep=30.0)
@@ -168,6 +174,9 @@ _raw = open(_markf, encoding="utf-8").read()
 check('"push": "hard_cap"' in _raw,
       f"落盘的 push 标签不是 hard_cap，自检无法区分「卡死」与「AI 报错」：{_raw}")
 check('"rc": 1' in _raw, f"落盘的 rc 不是 1：{_raw}")
+check(not os.path.exists(_ranf),
+      "硬上界退出后当日 marker 仍在 —— 下一小时 `_gate_now` 返回 done，"
+      "重试承诺落空（2026-12-03 Codex P1）")
 
 # ---------- ⑥b dry 下**不得**写生产状态文件 ----------
 # `_mark_run` 的契约是"记一次真跑的结果"。若 dry 卡住也去写 rc=1，
@@ -207,9 +216,9 @@ check(not os.path.exists(_markf),
 
 # ---------- ⑦ 接线：__main__ 真的调了，且在 asyncio.run 之前 ----------
 _tail = _src[_src.index('if __name__ == "__main__":'):]
-check("_arm_hard_cap()" in _tail,
+check("_arm_hard_cap(" in _tail,
       "`__main__` 里没有调用 `_arm_hard_cap()` —— 写了不用等于没有")
-check(_tail.index("_arm_hard_cap()") < _tail.index("asyncio.run("),
+check(_tail.index("_arm_hard_cap(") < _tail.index("asyncio.run("),
       "看门狗装在 `asyncio.run()` **之后** —— 卡在 connect/initialize 时"
       "主线程根本走不到那一行，看门狗永远装不上")
 

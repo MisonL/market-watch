@@ -33,6 +33,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from typing import Any, NotRequired, TypedDict
 
+
+def _ts_ok(v):
+    """`ts` 是否是可用数值：bool 不算，超大整数 / NaN / inf 一律 False。
+
+    ⚠️ 2026-12-03：`math.isfinite(10**400)` 会抛 **OverflowError**（JSON
+    的整数可以任意精度），只判 `isinstance(int/float)` 不够；面板三处
+    ts 守卫原先各写一份，漏了整数溢出这条，坏缓存会把 /api/boards 整段
+    吞成空榜。收敛成一个入口，三处共用。
+    """
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        import math as _m_ts
+        return _m_ts.isfinite(v)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ⚠️ 2026-11-01 修（P2）：分层后 `paths.py` 成了新的单点故障，而本模块在
@@ -916,7 +933,6 @@ def feed_health():
     TypeError 就让整个面板 500 全白（同 /api/boards 的教训）。
     """
     import time as _t_fh
-    import math as _math_fh
     _raw = read_json(FEED_HEALTH_PATH, None)
     _out = {"status": None, "time": None, "age_s": None,
             "index": {"ok": None, "den": None},
@@ -932,8 +948,7 @@ def feed_health():
     # ⚠️ 必须 `isfinite`：`json` 里写 `1e400` 会解析成 `inf`，
     # `int(now - inf)` 抛 OverflowError → /api/health 整个 500，
     # 连心跳和配额一起拿不到（面板白屏）。非法值只让 age_s 为空。
-    if (isinstance(_ts, (int, float)) and not isinstance(_ts, bool)
-            and _math_fh.isfinite(_ts) and 0 <= _ts <= _t_fh.time() + 86400):
+    if (_ts_ok(_ts) and 0 <= _ts <= _t_fh.time() + 86400):
         _out["age_s"] = max(0, int(_t_fh.time() - _ts))
     for _src in ("index", "sector"):
         _d = _raw.get(_src)
@@ -968,9 +983,9 @@ def live_sector_health():
     逐字段守卫，坏值一律当未知 —— 与 `feed_health()` 同口径。
     """
     import time as _t_lsh
-    import math as _m_lsh
     _raw = read_json(SECTOR_HEALTH_PATH, None)
-    _out = {"state": None, "source": None, "total": None, "age_s": None}
+    _out = {"state": None, "source": None, "total": None, "age_s": None,
+            "sina_total": None, "concept_rows": None}
     if not isinstance(_raw, dict):
         return _out
     _st = _raw.get("state")
@@ -980,13 +995,12 @@ def live_sector_health():
     _src = _raw.get("source")
     if isinstance(_src, str) and _src:
         _out["source"] = _src
-    _tot = _raw.get("total")
-    if isinstance(_tot, int) and not isinstance(_tot, bool) and _tot >= 0:
-        _out["total"] = _tot
+    for _fk in ("total", "sina_total", "concept_rows"):
+        _fv = _raw.get(_fk)
+        if isinstance(_fv, int) and not isinstance(_fv, bool) and _fv >= 0:
+            _out[_fk] = _fv
     _ts = _raw.get("ts")
-    if (isinstance(_ts, (int, float)) and not isinstance(_ts, bool)
-            and _m_lsh.isfinite(_ts)
-            and 0 <= _ts <= _t_lsh.time() + 86400):
+    if (_ts_ok(_ts) and 0 <= _ts <= _t_lsh.time() + 86400):
         _out["age_s"] = max(0, int(_t_lsh.time() - _ts))
     return _out
 
@@ -2232,7 +2246,7 @@ def api(path, q):
             _d = {}
             if isinstance(_hb, dict):
                 _ts = _hb.get("ts")
-                if isinstance(_ts, (int, float)) and not isinstance(_ts, bool):
+                if _ts_ok(_ts) and 0 <= _ts <= _time_bd.time() + 86400:
                     _age = max(0, int(_time_bd.time() - _ts))
                 _dd = _hb.get("data")
                 if isinstance(_dd, dict):
@@ -2497,7 +2511,13 @@ const RMAP = {no_trigger:"无触发（监控正常运行）",skip_lock:"抢锁�
               import_fail:"依赖导入失败（进程崩在日志代码之前）",
               slot_expired:"内容已过失效时刻，按设计整条不发"};
 
-const get = async (u) => (await fetch(u)).json();
+/* HTTP 非 2xx 时不要假装拿到了数据：直接抛，调用方的 catch 会显示
+   「读取失败」而不是把 500 的错误体当成空榜渲染（2026-12-03）。 */
+const get = async (u) => {
+  const r = await fetch(u);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+};
 // 面板"今天"（本地时区，YYYY-MM-DD）—— 与后端 `date` 字段同格式，
 // 用于配额卡判断 rate.json 的计数日期是不是今天（跨日未轮转时提示）。
 const D_TODAY = () => {
@@ -2577,6 +2597,9 @@ async function render(){
       || fd.status === "no_data" || fd.status === "error";
     const anyPartial = stVals.includes("partial");
     const bad = anyFail || anyPartial || deg.length > 0;
+    /* status=ok 但 ts 缺失/损坏时，age_s 为 null —— 这是「不知道新不新鲜」，
+       不能显示成「完整」（2026-12-03 Codex）。 */
+    const freshUnknown = fd.status != null && fd.age_s == null;
     /* error（快照没写成功）的标签必须单独一档：
        那时数据本身可能**全取到了**（states 全 ok），只是没落地。
        显示"失效"会让读者去查数据源，而真因是写盘失败 ——
@@ -2584,7 +2607,7 @@ async function render(){
     const head = fd.status === "error" ? "本轮未更新"
       : anyFail ? "失效"
       : anyPartial ? "部分缺失"
-      : (bad ? "不完整" : "完整");
+      : (bad ? "不完整" : (freshUnknown ? "新鲜度未知" : "完整"));
     const lbl = {index:"指数/港股", sector:"板块"};
     const parts = deg.map(k=>{
       const d = fd[k] || {};
@@ -2677,8 +2700,10 @@ async function render(){
        state/sector_health.json —— 只有它能说清"现在"是不是降级源。
        30 分钟内的记录才算"当前"（盘中每 5 分钟一轮）。 */
     const live = boards.live || {};
+    /* age 未知（ts 缺失/损坏）不能当「当前」——那正是把未知呈现成确定。
+       30 分钟内的记录才算当前（盘中每 5 分钟一轮）。 */
     const liveDeg = live.state === "degraded"
-        && (live.age_s == null || live.age_s <= 1800);
+        && live.age_s != null && live.age_s <= 1800;
     const incTag = inc ? "（部分名单，名次仅供参考）"
         : unk ? "（名单完整度未确认）"
         : deg ? "（降级源粗分类，名次仅供参考）" : "";
@@ -2690,8 +2715,11 @@ async function render(){
               "下面的名次只是在已取到的板块里排的，不代表全市场":""}${
           unk?" · 板块名单完整度未知（服务端未声明总数），名次可能不覆盖全市场":""}${
           liveDeg?` · ⚠ 当前板块源已降级（${
-            live.source==="sina"?"新浪行业":esc(live.source||"未知源")}${
-            live.total==null?"":` ${live.total} 个粗分类`}，无资金/家数），`+
+            live.concept_rows>0
+              ? `行业为新浪 ${live.sina_total==null?"?":live.sina_total} 个粗分类、`
+                + `榜单仅含东财概念 ${live.concept_rows} 个`
+              : `${live.source==="sina"?"新浪行业":esc(live.source||"未知源")}${
+                 live.total==null?"":` ${live.total} 个粗分类`}，无资金/家数`}），`+
             "榜单名次仅供参考":""}${
           stale?" · 疑似过期（盘中应每 10 分钟内更新）":""}</span></div>`;
     const boardRow = (r, cls) => `<span class="chip">${esc(r.name)}

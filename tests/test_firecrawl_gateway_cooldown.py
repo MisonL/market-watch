@@ -150,6 +150,11 @@ check("_fc_fail_set(time.time() + FIRECRAWL_GATEWAY_COOLDOWN)" in _src,
 _mark = os.path.join(tempfile.mkdtemp(), "fc.json")
 _orig_file = M._FC_FAIL_FILE
 _orig_node, _orig_cli = M._FIRECRAWL_NODE, M._FIRECRAWL_CLI
+# ⚠️ 2026-12-03：`_fc_pace()` 的窗口文件固定在 ~/.market-watch-firecrawl-pace.json，
+# **不随 MW_DIR**。本用例会真正进入 firecrawl_get，必须把它重定向，
+# 否则跑一次测试就消耗生产 firecrawl 额度（接近满时还会自己睡 60s）。
+_orig_pace = M._FC_PACE_FILE
+M._FC_PACE_FILE = os.path.join(tempfile.mkdtemp(), "pace.json")
 try:
     M._FC_FAIL_FILE = _mark
     # 让可用性闸门放行（`sys.executable` 必然存在）
@@ -196,6 +201,7 @@ try:
           f"{M.FIRECRAWL_GATEWAY_COOLDOWN}s —— 又按通用 900s 处置了")
 finally:
     M._FC_FAIL_FILE = _orig_file
+    M._FC_PACE_FILE = _orig_pace
     M._FIRECRAWL_NODE, M._FIRECRAWL_CLI = _orig_node, _orig_cli
     try:
         os.unlink(_mark)

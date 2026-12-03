@@ -829,12 +829,22 @@ def t_placeholder_strip_both_paths():
     _idx_st = _src.find("_strip_placeholder_lines(txt)")
     check(_idx_fb >= 0 and _idx_st >= 0, "生产源码里找不到两个关键调用")
     if _idx_fb >= 0 and _idx_st >= 0:
-        check(_idx_st > _idx_fb,
-              "占位行剔除应在兜底分支**之后**、两路共用的位置")
-        # 确认它不是写在那个 if 块里（缩进 8 空格则在块内）
-        _line = [ln for ln in _src.split("\n") if "_strip_placeholder_lines(txt)" in ln][0]
-        check(not _line.startswith("        "),
-              f"打印位置仍在 if 块内（缩进过深）：{_line!r}")
+        # ⚠️ 2026-12-03：契约更新（审查 P2-6「闸门先于清理」）。
+        # 现在有**两处**调用：① 闸门前预清理（让 _safe/_struct_reason 评审
+        # 的是真正会推送的文本）；② 兜底分支之后的两路共享收尾（原契约）。
+        # 两条都要在：只留①则兜底模板的占位行没人剔；只留②则闸门仍看原文。
+        _calls = [ln for ln in _src.split("\n")
+                  if "_strip_placeholder_lines(txt)" in ln]
+        check(len(_calls) >= 2,
+              f"占位行剔除调用点只有 {len(_calls)} 处 —— "
+              f"应同时有「闸门前预清理」与「兜底后共享收尾」")
+        # 共享收尾仍在兜底分支之后，且必须顶格（不在 if 块内）
+        check(any(ln.startswith("    txt = _strip_placeholder_lines(txt)")
+                  for ln in _calls),
+              "找不到顶格的共享收尾调用（两路共用位置）")
+        _idx_gate = _src.find("_struct_reason(txt")
+        check(0 <= _idx_st < _idx_gate,
+              "结构闸门评审的是未清理原文 —— 占位行会让闸门误判（P2-6）")
 
 
 # ══════════════════════════════════════════════════════════════════

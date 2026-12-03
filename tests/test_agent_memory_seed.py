@@ -103,7 +103,8 @@ check(open(_p2, encoding="utf-8").read() == _seed,
 
 # ---------- ③ 自举出来的文件能被 append_memory 正常追加 ----------
 import asyncio
-_r = asyncio.run(_m1.append_memory.handler({"text": "自举验证：写入一条测试记忆"}))
+_r = asyncio.run(_m1.append_memory.handler(
+    {"text": "自举验证：写入一条测试记忆；明日观察点：09:30 关注 X"}))
 check("已写入" in str(_r), f"append_memory 应成功，实得 {_r}")
 _txt3 = open(_mem1, encoding="utf-8").read()
 check("自举验证：写入一条测试记忆" in _txt3, "追加的内容必须落盘")
@@ -116,6 +117,45 @@ check(_txt3.startswith("# 调研 Agent 持久记忆"),
       "追加不能把头部挤到中间")
 check(_txt3.index("# 调研 Agent 持久记忆") < _txt3.index("自举验证"),
       "头部必须在记录之前")
+
+# ---------- ③b 缺「明日观察点」必须拒写（CLAUDE.md 硬约束 5）----------
+_txt_before = open(_mem1, encoding="utf-8").read()
+_r_bad = asyncio.run(_m1.append_memory.handler(
+    {"text": "只有今日结论，没有观察点"}))
+check("未写入" in str(_r_bad),
+      f"缺明日观察点仍返回已写入：{_r_bad}")
+check(open(_mem1, encoding="utf-8").read() == _txt_before,
+      "缺明日观察点的记忆仍被落盘 —— 次日昨日判断验证会静默缺料")
+
+# ---------- ③c 空 MW_DIR 必须 fail-closed（不能落回生产根）----------
+_env_bad = dict(os.environ, MW_DIR="", PYTHONPATH=_AGENT_SRC)
+_r_bad2 = __import__("subprocess").run(
+    [sys.executable, "-B", "-c", "import mw_agent.__main__"],
+    env=_env_bad, capture_output=True, text=True)
+check(_r_bad2.returncode != 0,
+      "MW_DIR 为空字符串时模块仍成功导入 —— 会静默落回生产根写穿")
+check("MW_DIR 为空字符串" in (_r_bad2.stderr or ""),
+      f"空 MW_DIR 的拒绝信息缺失：{(_r_bad2.stderr or '')[:200]!r}")
+
+# ---------- ③d WebFetch 守卫：scheme 与畸形输入 ----------
+_hk = _m1._guard_read_hook
+
+
+def _hook(inp):
+    return asyncio.run(_hk(inp, "t", None))
+
+
+_deny_file = _hook({"tool_name": "WebFetch",
+                    "tool_input": {"url": "file://finance.sina.com.cn/x"}})
+check(_deny_file["hookSpecificOutput"]["permissionDecision"] == "deny",
+      "file:// 形式的白名单域名被放行 —— 只校验了 hostname，没校验 scheme")
+_deny_shape = _hook({"tool_name": "WebFetch", "tool_input": ["not-a-dict"]})
+check(_deny_shape["hookSpecificOutput"]["permissionDecision"] == "deny",
+      "tool_input 非对象时被 fail-open —— 敏感工具输入无法校验应拒绝")
+_ok_url = _hook({"tool_name": "WebFetch",
+                 "tool_input": {"url": "https://finance.sina.com.cn/a"}})
+check(_ok_url["hookSpecificOutput"]["permissionDecision"] == "allow",
+      "白名单内的 https URL 被误拦")
 
 # ---------- ④ 模板文件本身要入库，且不含真实历史 ----------
 _tpl = os.path.join(os.path.dirname(_AGENT_SRC), "memory.example.md")

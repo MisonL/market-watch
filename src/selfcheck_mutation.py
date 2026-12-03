@@ -1825,11 +1825,11 @@ MUTANTS = [
     ("advice-back-to-empty-phrases",
      "analyze.py",
      "    _risk_txt = '；'.join(risk) if risk else (\n"
-     "        \"数据本轮不可用，不据此判断方向。\" if _no_data\n"
+     "        _no_data_txt if _no_data\n"
      "        else \"本轮无资金数据（盘前常见），不据此判断资金方向。\" if _no_fund\n"
      "        else \"无板块触及流出阈值\")\n"
      "    _opp_txt = '；'.join(opp) if opp else (\n"
-     "        \"数据本轮不可用，不据此判断方向。\" if _no_data\n"
+     "        _no_data_txt if _no_data\n"
      "        else \"本轮无资金数据（盘前常见），不据此判断资金方向。\" if _no_fund\n"
      "        else \"全场无相对占优方向（无净流入且无跌幅明显较小者）\")",
      "    _risk_txt = '；'.join(risk) if risk else '留意资金持续流出的方向'\n"
@@ -4107,10 +4107,13 @@ MUTANTS = [
      # 注入体必须**整段**替换 —— 只改 `if` 那一行的话，`_stall_record`
      # 还照常执行，归因被记成 budget-skip，测不出"误判成通道故障"。
      '            if "[budget-exhausted " in (_se or ""):\n'
-     '                # 预算在**调用之前**就耗尽了（取数吃光了全轮预算）。\n'
-     '                # 与「调用跑到一半被掐」（budget）分开记：前者是\n'
-     '                # **连一次 AI 都没发起**，后者是发起过没跑完。\n'
-     '                _stall_record(_se, _to, "budget-skip")\n'
+     '                # 预算在**调用之前**就耗尽了（取数吃光了全轮预算），\n'
+     '                # 或**重写/补写**被已用的 AI 时间挤掉（2026-12-03）。\n'
+     '                # 两者要分开：`budget-skip` 的语义是「本次压根没发起」，\n'
+     '                # 而地板生效后首次调用不可能走到这里；带 AI 已用时间的\n'
+     '                # 只可能是重写，记成 `budget` 才不会被自检误归因到取数。\n'
+     '                _stall_record(_se, _to,\n'
+     '                              "budget" if _ROUND_AI_MS else "budget-skip")\n'
      '                return ""',
      '            if False:  # 注入：预算耗尽也走熔断\n                return ""',
      "[AI 通道] 预算耗尽被误判成通道故障 → 一次正常慢轮让后续 10 分钟"

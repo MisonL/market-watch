@@ -120,7 +120,18 @@ def check():
                       "delta": {"type": "text_delta", "text": "旧式"}}}
     assert M.ai_extract_text(_raw([_old])) == "旧式"
 
-    print("ALL PASS (尾部块保留 10 个断言)")
+    # ⑨ result-only 流（无 assistant 块）也要拿到正文；非 API Error 前缀的
+    #    is_error 文本必须被归一成可识别错误（2026-12-03 Codex P2-5/P2-6）
+    _okr = {"type": "result", "is_error": False, "result": "**标题**\n正文"}
+    assert M.ai_extract_text(_raw([_okr])) == "**标题**\n正文", (
+        "result-only 流被抽成空串 —— CLI 降级时整轮正文丢失")
+    _errare = {"type": "result", "is_error": True,
+               "result": "Error: insufficient quota for this token"}
+    _et = M.ai_extract_text(_raw([_errare]))
+    assert M.ai_is_error_text(_et), (
+        f"非 API Error 前缀的错误正文未被识别: {_et!r} —— 会被当产出并清熔断")
+
+    print("ALL PASS (尾部块保留 12 个断言)")
 
 
 if __name__ == "__main__":

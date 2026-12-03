@@ -1,4 +1,25 @@
 #!/bin/bash
+# ⚠️ 2026-12-03：套件级互斥。两个 run_all 同时跑会互相删对方的固定探针、
+# 覆盖 tests/<name>.log；且它们与 selfcheck/mutation 一样共享生产测试目录。
+# 用 mkdir 原子锁（macOS 无 flock 命令）；同 PID 存活则拒绝，进程已死则接管。
+_LOCKDIR="tests/.run_all.lock"
+_acquire_lock() {
+    if mkdir "$_LOCKDIR" 2>/dev/null; then
+        echo $$ > "$_LOCKDIR/pid"
+        return 0
+    fi
+    _old=$(cat "$_LOCKDIR/pid" 2>/dev/null)
+    if [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; then
+        echo "❌ 已有 run_all.sh 在跑（pid $_old）—— 并发会互删探针/覆盖日志"
+        exit 2
+    fi
+    rm -rf "$_LOCKDIR"
+    mkdir "$_LOCKDIR" 2>/dev/null && echo $$ > "$_LOCKDIR/pid" && return 0
+    echo "❌ 无法获取测试套件锁 $_LOCKDIR"
+    exit 2
+}
+_acquire_lock
+trap 'rm -rf "$_LOCKDIR" 2>/dev/null' EXIT
 # 统一测试运行器 —— 2026-11-08 加，2026-11-17 加并行执行。
 #
 # ## 它解决什么问题
@@ -110,9 +131,41 @@ for _c in timeout gtimeout; do
 done
 _TEST_TIMEOUT=${MW_TEST_TIMEOUT:-300}
 
+# ⚠ 2026-12-03（审查，P2）：超时必须能杀**孙进程**。
+# `[实测]` 本机 coreutils timeout 默认就会给整个进程组发信号（子进程里
+# `sleep &` 的孙进程会被一并杀掉），但这依赖 `--foreground` **未开启**；
+# 若测试的子进程忽略 SIGTERM（或 timeout 是精简实现），孙进程会残留并
+# 继续占着端口/锁。加 `-k 10`：TERM 后 10s 仍在就 KILL。
+# 没有 timeout 命令的平台用 Python 包装器兜底（start_new_session + killpg），
+# 不能像原先那样直接退化成"无超时" —— 那正是挂死整条 CI 的入口。
+_TO_KILL=""
+if [ -n "$_TIMEOUT_BIN" ] && "$_TIMEOUT_BIN" -k 1 1 true >/dev/null 2>&1; then
+    _TO_KILL="-k 10"
+fi
+# 无 timeout 时的兜底：跑在独立会话里，超时后 TERM 整个进程组、10s 后 KILL。
+_PY_TIMEOUT='import os,signal,subprocess,sys
+_t=float(sys.argv[1])
+_p=subprocess.Popen(sys.argv[2:],start_new_session=True)
+try:
+    _rc=_p.wait(timeout=_t)
+except subprocess.TimeoutExpired:
+    _rc=124
+    try: os.killpg(_p.pid,signal.SIGTERM)
+    except Exception: pass
+    try: _p.wait(timeout=10)
+    except Exception:
+        try: os.killpg(_p.pid,signal.SIGKILL)
+        except Exception: pass
+        try: _p.wait(timeout=5)
+        except Exception: pass
+sys.exit(_rc if _rc>=0 else 128-_rc)'
+
 # 每个测试的临时产物集中在一个总目录，便于统一清理与归属
 _TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/mw_runall_XXXXXX") || exit 1
-trap 'rm -rf "$_TMPDIR"' EXIT
+# ⚠ 2026-12-03：这里**覆盖**了文件开头那条 EXIT trap（bash 只保留最后一个）。
+# 原先锁目录因此永远不删、每轮留下一个 dead-pid 的 `.run_all.lock/`。
+# 合并成一条，两个临时目录都清。
+trap 'rm -rf "$_LOCKDIR" "${_TMPDIR:-}"' EXIT
 
 # 启动一个测试：写 <name>.out 与 <name>.rc，返回即表示已派发
 _run_one() {
@@ -141,10 +194,11 @@ _run_one() {
         # 混为一谈 —— 见下方汇总处对 124 的专门说明。
         if [ -n "$_TIMEOUT_BIN" ]; then
             MW_DIR="$_d" PYTHONDONTWRITEBYTECODE=1 \
-                "$_TIMEOUT_BIN" "$_TEST_TIMEOUT" "$_py" -B "$_t" \
+                "$_TIMEOUT_BIN" $_TO_KILL "$_TEST_TIMEOUT" "$_py" -B "$_t" \
                 > "$_TMPDIR/$_base.out" 2>&1
         else
             MW_DIR="$_d" PYTHONDONTWRITEBYTECODE=1 \
+                "$_SYS_PY" -B -c "$_PY_TIMEOUT" "$_TEST_TIMEOUT" \
                 "$_py" -B "$_t" > "$_TMPDIR/$_base.out" 2>&1
         fi
         printf '%s' "$?" > "$_TMPDIR/$_base.rc"
@@ -164,6 +218,12 @@ _run_one() {
 # 3.2 可用；`sleep 0.05` 的轮询开销相对每个测试几百毫秒可忽略。
 _QUEUE=$(ls tests/*.py)
 _n_total=$(printf '%s\n' "$_QUEUE" | wc -l | tr -d ' ')
+if [ "$_n_total" -eq 0 ]; then
+    # 2026-12-03：空队列曾打印「通过 0 / 跳过 0 / 失败 0」并 exit 0，
+    # CI 的 rc==0 分支直接报 ✅ —— 典型的"空跑当全绿"。
+    echo "❌ tests/*.py 为空（目录不存在/被改名）—— 没有跑任何测试，判失败"
+    exit 2
+fi
 _n_dispatched=0
 _n_done_prev=0
 _t_round=$(date +%s)
@@ -248,7 +308,13 @@ for _t in tests/*.py; do
     elif printf '%s' "$_last" | grep -qE 'SKIP'; then
         printf "  ⏭️  %-46s %s\n" "$_base" "$(printf '%s' "$_last" | cut -c1-46)"
         _n_skip=$((_n_skip + 1))
-    elif printf '%s' "$_out" | grep -qiE 'PASS|通过'; then
+    elif printf '%s\n' "$_out" | grep -qE \
+            '^(ALL PASS|PASS(: | |$)|PATHS TEST PASS$|全部通过)'; then
+        # ⚠ 2026-12-03（审查，P2）：判据从「输出里出现 PASS|通过」收紧为
+        # **整行锚定**。原判据是子串：任意一行含「未通过」「PASS 未出现」
+        # 之类的诊断文本就会被当成通过标记 —— 与本文件开头「坑 1」同型
+        # （退出码 0 不等于真的跑了断言）。rc 已经在上一分支判过，
+        # 这里只负责确认"确有通过标记"，整行匹配足够且不再被措辞骗到。
         printf "  ✅ %-46s %s\n" "$_base" "$(printf '%s' "$_last" | cut -c1-44)"
         _n_ok=$((_n_ok + 1))
     else

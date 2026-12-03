@@ -109,7 +109,8 @@ import hot  # noqa: E402
 _src_hot = inspect.getsource(hot.fetch_sectors)
 check("_LAST_SECTOR_META.update" in _src_hot,
       "fetch_sectors() 没有把完整度写出去 —— 取数端断了，API 再对也没用")
-check('_sec_meta["state"]' in _src_hot, "fetch_sectors() 没有区分三态")
+check('"state": _state' in _src_hot,
+      "fetch_sectors() 没有区分三态（分段聚合后 state 来自 _state）")
 
 # 2026-12-01：meta 从 `analyze_cached` 挪到了 `analyze()` 本身。
 #

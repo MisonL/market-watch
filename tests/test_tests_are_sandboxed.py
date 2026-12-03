@@ -78,7 +78,10 @@ def _nlines():
 # ---------- ① 判定认得出测试进程 ----------
 # 真的建一个 tests/ 下的脚本跑起来，让**被测代码自己**报判定结果。
 # 不能用 `python3 -c` —— argv[0] 会是 `-c`，判定必然 False，那是恒真断言。
-_probe = os.path.join(_HERE, "_zz_probe_logguard.py")
+# ⚠️ 2026-12-03：用**点开头**的文件名。`tests/*.py` 的 glob 不匹配点文件，
+# 并发跑 run_all 时不会被另一实例当成测试枚举/汇总（固定名 + 普通前缀
+# 会在两个套件之间互删，曾导致 rc=2/❓）。
+_probe = os.path.join(_HERE, ".zz_probe_logguard.py")
 _before = _nlines()
 try:
     with open(_probe, "w", encoding="utf-8") as f:

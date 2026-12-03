@@ -40,6 +40,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "src"))
@@ -64,7 +65,7 @@ class _R:
 
 
 _orig = (M._fc_fail_get, M._fc_fail_set, M.log, subprocess.run,
-         M._FIRECRAWL_NODE, M._FIRECRAWL_CLI)
+         M._FIRECRAWL_NODE, M._FIRECRAWL_CLI, M._FC_PACE_FILE)
 _argv = []
 
 try:
@@ -73,6 +74,8 @@ try:
     M._fc_fail_set = lambda until: None
     M._FIRECRAWL_NODE = sys.executable
     M._FIRECRAWL_CLI = sys.executable
+    # 全局 pace 窗口不随 MW_DIR；不重定向就会消耗生产额度（2026-12-03）
+    M._FC_PACE_FILE = os.path.join(tempfile.mkdtemp(), "pace.json")
 
     def _run(argv, **kw):
         _argv.append(list(argv))
@@ -124,6 +127,6 @@ try:
 
 finally:
     (M._fc_fail_get, M._fc_fail_set, M.log, subprocess.run,
-     M._FIRECRAWL_NODE, M._FIRECRAWL_CLI) = _orig
+     M._FIRECRAWL_NODE, M._FIRECRAWL_CLI, M._FC_PACE_FILE) = _orig
 
 print(f"ALL PASS (firecrawl 禁用云端缓存 {_ok} 个断言)")

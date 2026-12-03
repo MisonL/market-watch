@@ -1843,6 +1843,15 @@ def main():
             _g_cache_files = {
                 os.path.abspath(p_cache("daily.json")),
                 os.path.abspath(p_cache("none_ts.json")),
+                # 2026-12-03（Codex P1）：新增的写盘点同样纳入守卫。
+                # 重定向一旦漏一个调用点，夹具数据就会落进这些生产文件：
+                # pending.json（事件去重/快照复用）、feed_health.json
+                # （面板完整度）、sector_health.json（面板当前源）、
+                # hot_cache.json（榜单缓存）。
+                os.path.abspath(p_state("pending.json")),
+                os.path.abspath(p_state("feed_health.json")),
+                os.path.abspath(p_state("sector_health.json")),
+                os.path.abspath(p_state("hot_cache.json")),
             }
             _g_orig_awj = _Mg._atomic_write_json
 
@@ -2891,6 +2900,20 @@ def _main(ok_all):
                 # 这正是本项要防的"自检改变被测系统"，且它会让
                 # [降级链会掩盖问题] 在用户可见层面**反向发生**。
                 _pfh5 = os.path.join(CACHE_DIR, "_sc_collect_feed.json")
+                # ⚠ 2026-12-03（审查，P2）：契约只查了「有没有重定向/还原」，
+                # 没查**探针路径本身是不是生产文件**。把 `_pfh5` 改指
+                # `p_state("feed_health.json")`，上面的 assign/还原断言照样
+                # 全绿，而自检每跑一次就覆盖一次面板状态，且"还原"回的还是
+                # 同一个生产文件 —— 整个隔离形同虚设。这里直接按值校验。
+                for _pv5, _pn5 in ((_pfh5, "FEED_HEALTH"),
+                                   (os.path.join(CACHE_DIR,
+                                                 "_sc_collect_out.json"), "OUT")):
+                    if os.path.abspath(_pv5) == os.path.abspath(
+                            p_state("feed_health.json"
+                                    if _pn5 == "FEED_HEALTH"
+                                    else "pending.json")):
+                        _ld.append(f"collect.{_pn5} 探针路径指向生产文件"
+                                   f"（{_pv5}）—— 自检会改写被测状态")
                 _n5 = [0]
                 _ol5 = M.log
                 # ⚠️ collect.py 用 `from marketlib import log as _log`（导入时
@@ -5974,10 +5997,21 @@ def _main(ok_all):
                     # 已被判定卡死 —— 不再对残留输出做"成功"解读。
                     pass
                 elif got:
-                    flag = "✅" if el < 60 else "⚠️ "
-                    print(f"  {flag} 冒烟 {el:.1f}s，返回 {len(got)} 字符")
-                    if el >= 60:
-                        print("      → 延迟偏高（真实分析要 100-150s），留意是否贴近超时")
+                    # ⚠️ 2026-12-03（Codex P2-9）：只看"非空"会假绿 ——
+                    # `ai_extract_text` 在 is_error 时返回 `API Error: …`，
+                    # 生产 `ai_analyze` 会用 `ai_is_error_text` 区分，冒烟
+                    # 原先没有，403/429/503 也可能打印 ✅。
+                    import marketlib as _m_smoke
+                    if _m_smoke.ai_is_error_text(got):
+                        print(f"  ❌ AI 冒烟返回错误正文（is_error）："
+                              f"{got[:120]!r} —— 通道不可用（**本轮未验证**）")
+                        _unverified[0] += 1
+                        ok_all = False
+                    else:
+                        flag = "✅" if el < 60 else "⚠️ "
+                        print(f"  {flag} 冒烟 {el:.1f}s，返回 {len(got)} 字符")
+                        if el >= 60:
+                            print("      → 延迟偏高（真实分析要 100-150s），留意是否贴近超时")
                 else:
                     print(f"  ❌ AI 空输出（{el:.1f}s）stderr={r.stderr[:120]!r}")
                     ok_all = False
@@ -7028,7 +7062,7 @@ def _main(ok_all):
                       "count": 0, "pending": {}, "inflight_ts": 0}
             # 记录每次落盘时 inflight 的**内容**，用于双向断言：
             # 既不能出现"新增"（认领），也不能出现"把 crash_k 抹掉"（销毁凭据）。
-            _A11e.load_st = lambda: _ST11e
+            _A11e.load_st = lambda *a, **k: _ST11e
             _A11e.save_st = lambda st: (
                 _writes11e.append({"inflight": list(st.get("inflight", [])),
                                    "pending": list(st.get("pending_idx", [])),
@@ -13765,7 +13799,7 @@ def _main(ok_all):
         _A5._quotes = lambda *a, **k: {}
         _A5._trend = lambda *a, **k: None
         _A5.save_st = lambda st: None
-        _A5.load_st = lambda: _ST
+        _A5.load_st = lambda *a, **k: _ST
         import alert as _AL5
         _saved_alert = _AL5.should_alert
         _AL5.should_alert = lambda now, st, fetch: (True, _U, "selfcheck")
@@ -15029,7 +15063,7 @@ def _main(ok_all):
                     _st7b = {"date": _dt7b.date.today().isoformat(),
                              "fired": [], "inflight": [], "count": 0,
                              "pending_idx": {}, "hourly_retry": {}}
-                    _A7.load_st = lambda: _st7b
+                    _A7.load_st = lambda *a, **k: _st7b
                     _A7.save_st = lambda *a, **k: True
                     _A7._quotes = lambda *a, **k: {}
                     _A7._trend = lambda *a, **k: None
@@ -15524,7 +15558,8 @@ def _main(ok_all):
                     _pl_ht_p = os.path.join(
                         os.environ.get("MW_LAUNCHAGENTS",
                                        os.path.expanduser("~/Library/LaunchAgents")),
-                        "com.mison.marketwatch.plist")
+                        (os.environ.get("MW_LAUNCHD_PREFIX",
+                                        "com.mison.market") + "watch.plist"))
                     _si = _pl_ht.load(open(_pl_ht_p, "rb")).get("StartInterval")
                     if not isinstance(_si, int) or _si <= 0:
                         print(f"  ⚠️  plist StartInterval={_si!r} 读不到，"
@@ -16359,6 +16394,17 @@ def _main(ok_all):
              # 对账名单 —— 它的 launchd 健康（未加载/反复失败）无人看。
              # agent/run.py 已调 harden/rotate，[定时任务] 3c 对账覆盖其日志。
              "com.mison.marketagent"]
+    # ⚠ 2026-12-03（审查，P2）：`MW_LAUNCHD_PREFIX` 原先只有 webui 生效，
+    # 自检仍按 com.mison.* 找 job —— 自定义前缀的部署会**全部报未加载**
+    # （或恒判"环境不适用"），而自检本身正是判断 launchd 健康的那一环。
+    # 保留上面的字面量名单（变异体 `sched-phantom-job` 依赖这段原文），
+    # 在这里按前缀整体替换；分类表同样处理（见 `_ONESHOT` 等处）。
+    try:
+        from paths import LAUNCHD_PREFIX as _ldp
+    except Exception:
+        _ldp = os.environ.get("MW_LAUNCHD_PREFIX", "com.mison.market")
+    if _ldp and _ldp != "com.mison.market":
+        _jobs = [j.replace("com.mison.market", _ldp, 1) for j in _jobs]
     try:
         _out = _launchctl("list", capture_output=True,
                               text=True, timeout=30).stdout
@@ -16455,7 +16501,18 @@ def _main(ok_all):
         # ⚠️ 这里**不能**用一张"设计内非零码"表同时覆盖两类任务：
         # selfcheck 的 rc=1 与 webui 的 rc=3 语义完全不同（前者是**结论**、
         # 后者是**自重启信号**），混在一张表里会让"为什么放过它"无从追溯。
-        _ONESHOT = {"com.mison.marketselfcheck"}
+        def _jmap(_names):
+            """按 `MW_LAUNCHD_PREFIX` 把任务名整体替换（与 `_jobs` 同源）。
+
+            ⚠ 2026-12-03（审查，P2）：`_jobs` 已按前缀替换，而下面四张
+            分类表仍是 com.mison.* 字面量 —— 自定义前缀时每个 job 都会
+            落进"分类表漏键"的 ❌（覆盖守卫反而制造假红）。
+            """
+            if _ldp and _ldp != "com.mison.market":
+                return {n.replace("com.mison.market", _ldp, 1)
+                        for n in _names}
+            return set(_names)
+        _ONESHOT = _jmap({"com.mison.marketselfcheck"})
         _ONESHOT_OK_RC = {0, 1}      # 0=正常、1=结论（发现异常）
         # ⚠️ `marketagent`（调研 Agent）**不在**一次性表里 —— 它是 launchd
         # 的每小时唤醒任务（StartInterval=3600），且**无进程是常态**（真任务
@@ -16474,11 +16531,15 @@ def _main(ok_all):
         # 依赖可能坏了）"，指向一个完全不存在的原因（plist 好好的，
         # traceback 在 `agent.err` 里），白烧两轮排查。
         _AGENT_OK_RC = {0}
-        _AGENT_JOBS = {"com.mison.marketagent"}     # 用 _AGENT_OK_RC 的那批
-        _RESIDENT_OK_RC = {"com.mison.marketwebui": (3,)}
+        _AGENT_JOBS = _jmap({"com.mison.marketagent"})     # 用 _AGENT_OK_RC 的那批
+        _RESIDENT_OK_RC = {(_k.replace("com.mison.market", _ldp, 1)
+                            if _ldp and _ldp != "com.mison.market" else _k): _v
+                           for _k, _v in
+                           {"com.mison.marketwebui": (3,)}.items()}
         # 普通常驻任务（rc=0 期望；「非零 + 无进程」= 真故障）：必须**显式**
         # 列出来，否则「忘了分类」与「刻意按普通常驻判」无法区分。
-        _PLAIN_RESIDENT = {"com.mison.marketwatch", "com.mison.marketcollect"}
+        _PLAIN_RESIDENT = _jmap({"com.mison.marketwatch",
+                                 "com.mison.marketcollect"})
         # ⚠️ 覆盖守卫（2026-10-15 复核补）：`_jobs` 里每个 job 都必须被上面
         # 各表之一显式分类。原缺陷正是**分类表漏键** —— 2026-10-13 上线
         # 第 5 个 job（marketagent）时只补了 `_jobs`，它落进"普通常驻"的
@@ -17239,7 +17300,8 @@ def _main(ok_all):
                                 _gv = _rj4.get("gap_s")
                                 if isinstance(_gv, int) and _gv > 0:
                                     _gaps16.append(
-                                        (_gv, _t16g[11:19], _td_cache16[_dv16]))
+                                        (_gv, _t16g[11:19], _td_cache16[_dv16],
+                                         str(_rj4.get("script") or "")))
                         if _gaps16 and not any(x[2] for x in _gaps16):
                             print(f"  ℹ️  最近 24 小时的盘内记录都在休市日，"
                                   f"断档判据不适用"
@@ -17247,26 +17309,36 @@ def _main(ok_all):
                                   f"分钟属机器休眠/重启，非进程卡死）")
                             _gaps16 = []
                         else:
-                            _gaps16 = [(g, w) for g, w, _td in _gaps16 if _td]
+                            # ⚠️ 2026-12-03（Codex P2）：必须**按任务分账**。
+                            # 原判据取全库最大 gap：analyze 停摆而 collect 每
+                            # 5 分钟照写时，最大间隔仍是 300~600s，永远到不了
+                            # 900s 阈值 —— 这项实际只能发现两个任务一起停。
+                            _gaps16 = [(g, w, sc) for g, w, _td, sc
+                                       in _gaps16 if _td]
                         if _gaps16:
-                            _gmax, _gwhen = max(_gaps16)
+                            _g_an = [x for x in _gaps16
+                                     if x[2] == "analyze"] or _gaps16
+                            _gmax, _gwhen, _gsc = max(_g_an)
+                            _gmax_all, _gwhen_all, _ = max(_gaps16)
                             _gvd = _gap_verdict(_gmax)
                             if _gvd == "fail":
-                                print(f"  ❌ 流水断档：交易时段内最长 "
-                                      f"{_gmax/60:.1f} 分钟没有任何记录"
-                                      f"（截至 {_gwhen}）—— 阈值 "
+                                print(f"  ❌ 流水断档（{_gsc or '未知任务'}）："
+                                      f"交易时段内最长 {_gmax/60:.1f} 分钟没有"
+                                      f"记录（截至 {_gwhen}）—— 阈值 "
                                       f"{_GAP_ALERT//60} 分钟。这不是"
                                       f"「没触发」（那是 [定时任务] 的事），"
                                       f"而是**进程起来了却没留下任何痕迹**："
                                       f"查 launchd 的 xpcproxy 卡死 / 系统负载")
                                 ok_all = False
                             elif _gvd == "warn":
-                                print(f"  ⚠️  流水间隔偏大：{_gmax/60:.1f} 分钟"
+                                print(f"  ⚠️  流水间隔偏大（{_gsc or '未知任务'}）："
+                                      f"{_gmax/60:.1f} 分钟"
                                       f"（截至 {_gwhen}，阈值 {_GAP_ALERT//60} 分钟）"
                                       f"—— 未达失败线，留意")
                             else:
-                                print(f"  ✅ 流水间隔正常（最近 24 小时最长 "
-                                      f"{_gmax/60:.1f} 分钟，截至 {_gwhen}）")
+                                print(f"  ✅ 流水间隔正常（最近 24 小时 analyze "
+                                      f"最长 {_gmax/60:.1f} 分钟，截至 {_gwhen}；"
+                                      f"全任务最长 {_gmax_all/60:.1f} 分钟）")
                         else:
                             _unverified[0] += 1
                             print("  ⚠️  最近 24 小时暂无带 gap_s 的盘内流水记录"
@@ -17364,8 +17436,15 @@ def _main(ok_all):
             _td_g = _tf_g.mkdtemp(prefix="mw_gap_")
             _rp_g = os.path.join(_td_g, "runs.jsonl")
             _saved_runs_g = _RL_g.RUNS
+            # ⚠ 2026-12-03（审查，P2）：`runlog.run()` 内部会调 `beat()`，
+            # 而 beat 写的是**模块级 BEAT_FILE** —— 只重定向 RUNS 的话，
+            # 这个探针会往生产 history/beat.json 里塞一条 `selfcheck-probe`
+            # 假心跳。停摆告警与存活检查正是读这个文件判的：一次自检就能
+            # 让刚停摆的主链路看起来「刚刚还活着」。必须一起重定向。
+            _saved_beat_g = _RL_g.BEAT_FILE
             try:
                 _RL_g.RUNS = _rp_g
+                _RL_g.BEAT_FILE = os.path.join(_td_g, "beat.json")
                 _RL_g.run("selfcheck-probe", "start")
                 _RL_g.run("selfcheck-probe", "end")
                 _last_g = {}
@@ -17381,6 +17460,7 @@ def _main(ok_all):
                     ok_all = False
             finally:
                 _RL_g.RUNS = _saved_runs_g
+                _RL_g.BEAT_FILE = _saved_beat_g
                 import shutil as _sh_g
                 _sh_g.rmtree(_td_g, ignore_errors=True)
         except Exception as _e_g:
@@ -20335,7 +20415,12 @@ def _main(ok_all):
         # 在那里判“停摆”是**对环境的误读**，而且会把基线染红、
         # 让每一个变异体都失去判别力。
         _mw_live = os.path.abspath(os.environ.get("MW_DIR", "") or "")
-        _sandbox_live = ("mw_mut_" in _mw_live) or ("_mut_" in _mw_live)
+        # ⚠️ 2026-12-03（Codex P2）：不能按目录名 `mw_mut_/_mut_` 判断沙箱。
+        # 按项目纪律用 `MW_DIR=$(mktemp -d)` 手跑时目录名是 /tmp/tmp.XXXX，
+        # 盘中会读沙箱的空 beat.json → 误报「主链路停摆」、rc=1。
+        # 判据是「MW_DIR 存在且不是生产根」。
+        _prod_live = os.path.abspath(os.path.expanduser("~/.market-watch"))
+        _sandbox_live = bool(_mw_live) and _mw_live != _prod_live
         # ⓪ `is_stale` 的**判别力**必须先钉住（与盘中/沙箱无关，永远可测）。
         #
         # ⚠⚠ 2026-11-12：本段原先**零覆盖** —— 当时全量 377 条变异体里没有一条
@@ -20389,9 +20474,17 @@ def _main(ok_all):
                   f"{type(_eL).__name__}: {_eL}")
 
         if _sandbox_live:
-            print("  ℹ️  沙箱环境（无真实进程）—— 存活检查本轮不适用")
+            # ⚠ 2026-12-03（审查，P2）：不适用 ≠ 已验证。原先两条跳过分支
+            # 只打印一行、不计数 —— 而本机 plist 是 RunAtLoad + 86400，
+            # 自检恒定在盘前跑，这条存活检查在生产里**从未真正执行过**，
+            # 汇总却显示全部通过。跳过必须计入「未验证」。
+            _unverified[0] += 1
+            print("  ℹ️  沙箱环境（无真实进程）—— 存活检查本轮不适用"
+                  "（计入未验证）")
         elif not _in_sess_live:
-            print("  ℹ️  非盘中（盘外/休市）—— 存活检查本轮不适用")
+            _unverified[0] += 1
+            print("  ℹ️  非盘中（盘外/休市）—— 存活检查本轮不适用"
+                  "（计入未验证）")
         else:
             _stale_live = [j for j in ("analyze", "collect")
                            if _rl_live.is_stale(j, 900)]
@@ -20544,6 +20637,12 @@ def _main(ok_all):
                 # 下一个交易日 —— 正是"自检改变被测系统"的最坏形态。
                 ("collect.FEED_HEALTH",
                  (("assign", "_C5.FEED_HEALTH = _pfh5"),)),
+                # ⚠️ 同一个 `collect._main()` 探针还会写 `collect.OUT`
+                # （生产 pending.json）。原先只登记了 FEED_HEALTH —— 把
+                # `_C5.OUT = _out5` 这一行删掉，12 条契约仍全绿，探针的
+                # 假快照会覆盖生产 pending.json（2026-12-03 Codex P1）。
+                ("collect.OUT",
+                 (("assign", "_C5.OUT = _out5"),)),
         ):
             if _assigns is None:
                 break
@@ -20622,8 +20721,10 @@ def _main(ok_all):
         try:
             import collect as _Csc
             _collect_feed_now = getattr(_Csc, "FEED_HEALTH", None)
+            _collect_out_now = getattr(_Csc, "OUT", None)
         except Exception:
             _collect_feed_now = None
+            _collect_out_now = None
         _const_now = {
             "M.PENDING": _Msc.PENDING,
             "RL.RATE_FILE": _Msc.RL.RATE_FILE,
@@ -20654,6 +20755,7 @@ def _main(ok_all):
             # 一起重定向**，漏一个就等于没做 —— 所以这里也要进对账表。
             "alert.NONE_TS_FILE": _alert_none_now,
             "collect.FEED_HEALTH": _collect_feed_now,
+            "collect.OUT": _collect_out_now,
             # ⚠️ _AI_FAIL_FILE 原先同样既不在重定向表、也不在还原表 ——
             # 而 `[缺失数据的 AI 例外规则]` 的 prompt 拼装探针会调
             # `ai_analyze`，桩返回空正文 → 走"空输出→熔断"分支 →
@@ -20682,6 +20784,7 @@ def _main(ok_all):
             "_LEVELS_NONE_FILE": p_cache("none_ts.json"),
             "alert.NONE_TS_FILE": p_cache("none_ts.json"),
             "collect.FEED_HEALTH": p_state("feed_health.json"),
+            "collect.OUT": p_state("pending.json"),
             "_AI_FAIL_FILE": p_cache("ai_fail.json"),
         }
         for _cn, _cv in _const_now.items():

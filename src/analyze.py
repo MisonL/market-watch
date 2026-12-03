@@ -221,7 +221,14 @@ def _st_shape_usable(obj, today):
     return isinstance(obj.get("hourly_retry"), dict) and M.isnum(obj.get("count"))
 
 
-def load_st() -> State:
+def load_st(persist: bool = True) -> State:
+    """读 state.json 并归一。
+
+    `persist=False` 供 `--dry` 使用：陈旧 inflight 清理仍然在**内存**里
+    生效（dry 的判定要基于清理后的视图），但不落盘 —— 否则一次演练
+    也会写 state.json，「dry 一个字节都不写」的契约就破了
+    （2026-12-03 审查 F10：清理段原先无条件 `save_st(s)`）。
+    """
     today = datetime.date.today().isoformat()
     # s 来自 _load_json（任意 JSON，可能是 None / list / 任何东西）。
     # ⚠️ 标注成 State 必须放在 isinstance 检查**之后**：写在赋值处会被
@@ -486,7 +493,10 @@ def load_st() -> State:
                 # 转正永不落盘 —— 每轮重复打「清理陈旧 inflight」日志且
                 # 分钟数持续增长，面板长期显示"inflight 处理中"。
                 # save_st 原子写；失败只退化回原行为（下轮再治理），无新风险。
-                save_st(s)
+                # ⚠️ `--dry`（persist=False）不落盘：dry 的零写入契约优先，
+                # 清理结果只在内存生效；真实下一轮会再次执行并落盘。
+                if persist:
+                    save_st(s)
         # 清扫陈旧 hourly_retry：_commit() 只在推送成功时清对应槽位，而
         # 一整天都没补推成功的槽位（如 09-23 的 15:00）其痕迹永远留在盘上。
         # 次日 load_st 因 date 不匹配会整体重置，所以不会跨日累积；
@@ -875,7 +885,13 @@ _ROUND_AI_STALL: list[str] = []
 # 标记在这里而不回滚：与「已发出」同处理。
 _PUSH_OUTCOME_UNKNOWN = False
 
-# **单轮 AI 总时长预算**（秒；`None` = **不限制**，2026-11-04 用户指示）。
+# **单轮 AI 总时长预算**（秒；`None` = **不限制**）。
+#
+# 当前取值 **240**：2026-12-02 起恢复有界（11-04～12-01 曾是 None）。
+# 改回 None 的原因已不成立 —— 无界期间 AI 零产出时整轮拖到 685s、吃掉
+# 2 个槽位；而有界 + `AI_MIN_CALL`(180s) 地板保证了取数再慢也给 AI
+# 留足时间（地板机制见下方）。两者合起来：常规轮按 240s 收口，
+# 慢取数轮按「取数预算之外的 180s 地板」收口。
 #
 # 沿革：2026-10-26 曾设 240s 硬闸门，治"慢轮吞调度"（当天 11 次触发被
 # launchd 丢弃，09:25 那轮 AI 跑了 1171s、整轮 1313s）。2026-11-04 改为
@@ -888,22 +904,20 @@ _PUSH_OUTCOME_UNKNOWN = False
 #   · new-api 网关侧对应记录是 `stream ended: reason=client_gone /
 #     context canceled` —— 是**我方**断连（不是上游故障），且 token 已
 #     照常计费。掐掉的都是"还在正常思考"的调用。
+# 12-02 复核：兜底主因已变成**模型整体变慢**（成功轮 P80≈222s），
+# 单纯"不限"会把慢轮拖成吞槽位；改为有界 240s + 与取数脱钩的 180s
+# 地板（`AI_MIN_CALL`），两条实证都照顾到。
 #
-# 语义：`None` → `_invoke` 不再计算剩余预算，`total_limit` 传 None
-# （看门狗不做总时长终止）；**卡死判据不受影响**：首字节闸门
-# `AI_FIRST_BYTE_LIMIT`（150s 无正文事件 = 挂起）与空闲闸门
+# 语义：数字 → `_invoke` 按剩余预算计时；`None` → 不计算剩余预算，
+# `total_limit` 传 None（看门狗不做总时长终止）。**卡死判据不受影响**：
+# 首字节闸门 `AI_FIRST_BYTE_LIMIT`（150s 无正文事件 = 挂起）与空闲闸门
 # `AI_IDLE_LIMIT`（600s 连续无输出 = 卡死）照旧生效 —— 它们管的是
 # "死了"，不是"慢"。
 #
 # 代价（已知并接受）：极慢但持续产出的调用可能跑过 300s 调度间隔、吞掉
 # 后续 launchd 触发（2026-10-26 前无闸门时最长 1305s、当天吞 11 次）。
-# 权衡结论：宁可晚一点拿到**真实 AI 正文**，也不要 240s 到点送模板。
-# 机制保留 —— 把它改回一个数字即恢复旧的"硬闸门 + 预算耗尽跳过 +
-# 专用归因"全套语义，自检对两种取值都有行为探针（[AI 调用看门狗] 段）。
-# ⚠ 2026-11-10（场景取舍）：生产默认**有界**，但不是回到 240s 硬截断。
-# 最近一周生产实测：AI 零产出时整轮拖到 685s，吃掉 2 个槽位。
-# 但 240s 硬截会在正文出来前杀掉（上一轮实测 5 轮全部零正文）。
-# 取 240s：让旧页面上的“总时长上限正常工作”与自检探针一致。
+# 机制两态都保留 —— 改成 `None` 即回到"不限"，自检对两种取值都有
+# 行为探针（[AI 调用看门狗] 段）。
 AI_ROUND_BUDGET: float | None = 240
 
 # ⚠️⚠️ 2026-11-24（P1，实测）：**AI 单次调用的地板**，不许被取数挤掉。
@@ -2494,6 +2508,9 @@ def detect(q, sg, now, st):
         # 在闸门被放行、却在取值时对不上请求键（见那里的实测）
         _c0 = M._cfg_id(item, "code")
         if not _c0: continue
+        # ⚠ 2026-12-03（审查，P1）：`no_trigger` 条目只取数、不判异动
+        # （BK0465 化学制药是医药取数的备用口径）。与 collect.evaluate 配套。
+        if item.get("no_trigger"): continue
         c = M._sid(_c0); nm = item.get("name") or _c0
         x=q.get(c) or q.get(_c0)
         if not x or not M.isnum(x.get("f184")): continue
@@ -2845,9 +2862,28 @@ def _sector_coverage(hot) -> str:
     # —— 不写清楚，读者会把"玻璃行业 +3.2%"当成东财细分板块的名次。
     # 与 `partial` 分开措辞：那个是"同一个口径没取全"，这个是"口径变了"。
     if state == "degraded":
-        total = meta.get("total") or 0
-        return (f"（板块名单降级自新浪行业 {total} 个粗分类，"
-                f"无资金/涨跌家数，名次仅供参考）")
+        # 分源措辞（2026-12-03）：行业降级、概念仍正常时，榜单实际上是
+        # 东财概念，不能把概念行也说成「新浪粗分类」。`sina_total` 是新口径，
+        # 旧文件/旧缓存没有它时回退到 total。
+        _sina = meta.get("sina_total")
+        if not (isinstance(_sina, int) and not isinstance(_sina, bool)
+                and _sina >= 0):
+            _sina = meta.get("total") or 0
+        _con = meta.get("concept_rows")
+        if (isinstance(_con, int) and not isinstance(_con, bool) and _con > 0):
+            _extra = ("；概念名单未取全"
+                      if meta.get("concept_state") == "partial" else "")
+            return (f"（行业名单降级自新浪行业 {_sina} 个粗分类，未参与名次；"
+                    f"榜单仅含东财概念 {_con} 个{_extra}，"
+                    f"跨口径名次仅供参考）")
+        # ⚠ 2026-12-03（审查，P2）：`concept_rows == 0` 必须点名「概念无源」。
+        # 原兜底措辞只说"板块名单降级自新浪行业"，读者会以为东财概念仍在、
+        # 只是行业降级了 —— 实际是榜单里只有新浪粗分类，概念整段没有数据。
+        _con_note = ("；东财概念本轮无数据"
+                     if (isinstance(_con, int) and not isinstance(_con, bool)
+                         and _con == 0) else "")
+        return (f"（板块名单降级自新浪行业 {_sina} 个粗分类，"
+                f"无资金/涨跌家数{_con_note}，名次仅供参考）")
     # ⚠️ `complete` **不能**在这里直接 return ""：名单完整 ≠ 候选池完整。
     # 「成分股没拉到、本轮无法评估」的板块不会进 `pool`，名次依然是子集里的
     # （2026-12-01 实测，见下方 members_unseen 那段）。
@@ -3138,9 +3174,10 @@ def build_brief(q, sg, hits, now, hot=None, slot=None):
         而 quotes() 其实**已经返回**了指数的 f6 成交额、f62 主力净额、
         f184 主力占比 —— 数据一直在，只是这里没输出。
         """
-        x = q.get(k) if isinstance(q, dict) else None
-        if not isinstance(x, dict) and isinstance(k, str):
-            x = q.get(k.split(".")[-1]) if isinstance(q, dict) else None
+        # ⚠ 2026-12-03（审查，P2-11）：走 `_pq` 统一取值 —— 原先手工
+        # `q.get(k) or q.get(尾段)` 的写法与本文件其它取值点分裂：
+        # `_pq` 还处理「键存在但值为 None 时继续试别名」这一形态。
+        x = _pq(q, k) if isinstance(q, dict) else None
         # 形状守卫：非 dict 的值（脏缓存/标量）当"没有"处理 —— 否则
         # 下面的 x.get / x["f2"] 直接 AttributeError，整轮报告全丢。
         if not isinstance(x, dict) or not M.isnum(x.get("f2")): return False
@@ -5307,9 +5344,13 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
         # 算出的 `_budget` 只有 20s（甚至 <=0 直接拒绝），白记一条
         # 「立即重试一次」的日志却没真重试。两处口径不同 = 日志说谎。
         # 抽成局部变量 `_used_now` 一次算清，两处引用同一个数。
-        _used_now = (sum(_ROUND_AI_MS) / 1000.0
-                     + ((_ROUND_DATA_MS or 0) / 1000.0
-                        if isinstance(_ROUND_DATA_MS, (int, float)) else 0.0))
+        # ⚠️ 2026-12-03（Codex P1-2）：取数扣减必须与 `_invoke` 内部**同一口径**
+        # —— 那里封顶到 `DATA_BUDGET`（超出部分是取数自己的账）。原先这里
+        # 用原始 `_ROUND_DATA_MS`，取数 >120s 时 `_used_now + 60` 必然超预算，
+        # 断流重试被静默跳过，随后空输出直接写 10 分钟熔断。
+        _d_bill_now = (min(_ROUND_DATA_MS / 1000.0, float(M.DATA_BUDGET))
+                       if isinstance(_ROUND_DATA_MS, (int, float)) else 0.0)
+        _used_now = sum(_ROUND_AI_MS) / 1000.0 + _d_bill_now
         if (not out and not _to and _rc == 0
                 and not (_se or "").strip()
                 and (AI_ROUND_BUDGET is None
@@ -5436,10 +5477,13 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # 熔断，一次正常的慢轮就会让后续 10 分钟全退模板，把"省下的
             # 时间"又赔回去。判据用 `_invoke` 在预算耗尽时留的专用标记。
             if "[budget-exhausted " in (_se or ""):
-                # 预算在**调用之前**就耗尽了（取数吃光了全轮预算）。
-                # 与「调用跑到一半被掐」（budget）分开记：前者是
-                # **连一次 AI 都没发起**，后者是发起过没跑完。
-                _stall_record(_se, _to, "budget-skip")
+                # 预算在**调用之前**就耗尽了（取数吃光了全轮预算），
+                # 或**重写/补写**被已用的 AI 时间挤掉（2026-12-03）。
+                # 两者要分开：`budget-skip` 的语义是「本次压根没发起」，
+                # 而地板生效后首次调用不可能走到这里；带 AI 已用时间的
+                # 只可能是重写，记成 `budget` 才不会被自检误归因到取数。
+                _stall_record(_se, _to,
+                              "budget" if _ROUND_AI_MS else "budget-skip")
                 return ""
             # ⚠️ **本地启动失败不是通道故障**（2026-10-28 修，P2）。
             # `Popen` 抛的是 E2BIG（prompt 超单参数上限）/ENOENT（二进制
@@ -5480,7 +5524,9 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                     if AI_ROUND_BUDGET is not None:
                         _u2 = sum(_ROUND_AI_MS) / 1000.0
                         if isinstance(_ROUND_DATA_MS, (int, float)) and _ROUND_DATA_MS > 0:
-                            _u2 += _ROUND_DATA_MS / 1000.0
+                            # 与 `_invoke` 同口径：取数封顶到 DATA_BUDGET
+                            _u2 += min(_ROUND_DATA_MS / 1000.0,
+                                       float(M.DATA_BUDGET))
                         if AI_ROUND_BUDGET - _u2 <= 5:
                             _log(f"AI 启动失败后剩余预算不足"
                                  f"（{AI_ROUND_BUDGET - _u2:.0f}s）—— 不再重试", "ERR")
@@ -5491,10 +5537,38 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                     try:
                         _r1 = _invoke(M.AI_MODEL)
                         _launch_retried[0] = False
-                        return _r1[0] if isinstance(_r1, tuple) else ""
                     except Exception:
                         _launch_retried[0] = False
                         raise
+                    # ⚠️ 2026-12-03（Codex P2-4）：重试结果不能裸返回 ——
+                    # 原先 `return _r1[0]` 绕过了第二次调用的 is-error /
+                    # 空输出 / 超时归因与熔断：错误正文会被当产出继续过闸门，
+                    # 持续启动故障则不留任何 runlog 归因。
+                    if not (isinstance(_r1, tuple) and len(_r1) == 5):
+                        _stall_record("重试返回形状异常", False, "launch")
+                        return ""
+                    _o1, _to1, _rc1, _se1, _d1 = _r1
+                    if _o1 and M.ai_is_error_text(_o1):
+                        _stall_record(_se1, _to1, "is-error")
+                        _log(f"AI 启动重试返回错误正文（is_error）："
+                             f"{_o1[:160]}")
+                        M.ai_fail_set(time.time() + M.AI_COOLDOWN)
+                        return ""
+                    if not _o1:
+                        if (_se1 or "").startswith("Popen 失败"):
+                            # 仍是本机启动问题（二进制/权限/参数长度）——
+                            # 与首次失败同判：不写熔断，留给排查。
+                            _stall_record(_se1, _to1, "launch")
+                            _log(f"AI 启动重试仍失败（{_se1[:160]}）—— "
+                                 f"不是通道故障，不写熔断", "ERR")
+                            return ""
+                        _stall_record(_se1, _to1)
+                        _log(f"AI 启动重试仍无输出 rc={_rc1}"
+                             f" stderr={(_se1 or '')[:200]}", "ERR")
+                        M.ai_fail_set(time.time() + M.AI_COOLDOWN)
+                        return ""
+                    M.ai_fail_clear()
+                    return _o1
                 _stall_record(_se, _to, "launch")
                 _log(f"AI 本地启动失败（{_se[:160]}）—— 不是通道故障，"
                      f"不写熔断；查 claude 二进制权限/参数长度/磁盘空间", "ERR")
@@ -5985,9 +6059,10 @@ def _close_slot_stale(slot, q):
     for _seg, _i in _cfg_items("index", "push", "hk_stocks"):
         _code = _i.get("code") or _i.get("key")
         _key = _i.get("key")
-        _r = (q.get(_code)
-              or (q.get(_key) if _key else None)
-              or (q.get(str(_code).split(".")[-1]) if _code else None))
+        # ⚠ 2026-12-03（审查，P2-11）：统一走 `_pq`（含"值为 None 继续试
+        # 别名"），不再手写三段 q.get。
+        _ks = [x for x in (_code, _key) if isinstance(x, str) and x]
+        _r = _pq(q, *_ks) if _ks else None
         if isinstance(_r, dict) and M.isnum(_r.get("f2")):
             return False
     return True
@@ -6020,7 +6095,7 @@ def run(now, force, dry, hm, _t0=None):
         M.sector_round_reset()
     except Exception as _e:
         _log(f"清板块轮内缓存失败: {type(_e).__name__}: {_e}")
-    st=load_st()
+    st=load_st(persist=not dry)
     ids = index_secids() + watch_secids() + hk_secids()
     # 先试复用 collect 刚写的快照（两者取的标的集合完全相同，见
     # _quotes_from_snapshot 的说明）；拿不到或过期才自己取数。
@@ -6526,7 +6601,10 @@ def _norm_index_line(t, q, slot, now):
                 continue
             _x = _pq(q, _c)
             _f3 = _x.get("f3") if isinstance(_x, dict) else None
-            _idx.append((_nm, str(_c), _f3 if M.isnum(_f3) else None))
+            _f6 = _x.get("f6") if isinstance(_x, dict) else None
+            _idx.append((_nm, str(_c),
+                         _f3 if M.isnum(_f3) else None,
+                         _f6 if M.isnum(_f6) else None))
     except Exception:
         return t                     # 配置异常不阻塞推送（下游 _safe 仍会查）
     if not _idx:
@@ -6535,9 +6613,9 @@ def _norm_index_line(t, q, slot, now):
     # （数据源异常）」，若按"缺失"逐个追加「科创50 数据缺失、沪深300 数据
     # 缺失…」，既啰嗦又与下一句"不据此判断方向"语义重复。判据看**数据**
     # 而不是看文案（`_pans_ok` 同款）：一个指数的 f3 都没有就不动。
-    if not any(f3 is not None for _, _, f3 in _idx):
+    if not any(f3 is not None for _, _, f3, _ in _idx):
         return t
-    _allnames = [nm for nm, _, _ in _idx]
+    _allnames = [nm for nm, _, _, _ in _idx]
 
     def _aliases(nm):
         out = [nm]
@@ -6566,7 +6644,7 @@ def _norm_index_line(t, q, slot, now):
     _rewrote = False
     if not M.is_hk_trading_day(now.date()):
         _hk_alias = []
-        for _nm, _c, _f3 in _idx:
+        for _nm, _c, _f3, _f6 in _idx:
             if str(_c).startswith(("100.", "124.")):
                 _hk_alias.extend(_aliases(_nm))
         for _i_r, _ln_r in enumerate(_lines):
@@ -6591,9 +6669,26 @@ def _norm_index_line(t, q, slot, now):
             # `[2026-10-19]` 用户两次追问「为什么恒生数据一直缺失」，而修正只生效了一行。
             # 修法：改完就继续往后扫。修正具有幂等性，重复执行无副作用。
 
+    # ⚠️ 存在性判断必须扫**整个盘面段**，不能只看段头那一行（2026-12-03
+    # Codex P1）：AI 常把指数写在续行（段头只写「**盘面** 今日分化：」），
+    # 只看 `_lines[_li]` 会把续行里的指数当成缺失再补一遍。
     _flat = _lines[_li].replace(" ", "")
-    _miss = [(nm, c, f3) for nm, c, f3 in _idx
+    for _ln_c in _lines[_li + 1:]:
+        _s_c = _ln_c.strip()
+        if not _s_c or _s_c.startswith("**"):
+            break
+        _flat += _ln_c.replace(" ", "")
+    _miss = [(nm, c, f3, f6) for nm, c, f3, f6 in _idx
              if not any(a in _flat for a in _aliases(nm))]
+    _pre = premarket_tags(slot, now)
+    # ⚠️ 2026-12-03（Codex P1）：盘前六个指数全是 f3=0 时，AI 按 prompt ⑤
+    # 合并写一句「…均为 +0.00%」是**合法**形态；补齐器不能把每个指数再展开
+    # 一遍「+0.00%（盘前参考价）」，那等于用代码翻转 prompt 的合并规则。
+    # 判据看数据（所有非空 f3 都是 0）且处于盘前标注期。
+    _known = [f3 for _, _, f3, _ in _idx if f3 is not None]
+    if (_miss and _known and all(f3 == 0 for f3 in _known)
+            and any(_pre)):
+        return "\n".join(_lines) if _rewrote else t
     if not _miss:
         # ⚠️ 不能直接 `return t`：上面的措辞修正写在 `_lines` 里，
         # 返回原始 `t` 会把改写**整个丢掉**。这个分支恰好是"所有指数
@@ -6603,7 +6698,7 @@ def _norm_index_line(t, q, slot, now):
         # 就是踩在这里：断言⑥d 只覆盖了"指数缺失"那一支（有 `_miss`），
         # 覆盖不到"全都写了但措辞错"这一支。
         return "\n".join(_lines) if _rewrote else t
-    _pre = premarket_tags(slot, now)
+    # `_pre` 已在存在性判断前算好（盘前全零分支要用）
     # ⚠️ 港股休市日，补齐路径也必须说「港股休市」而不是「数据缺失」
     # （2026-10-27 修，P2）：上面那段改写只覆盖「AI 自己写了 数据缺失」
     # 的情形；**补齐路径**（指数根本没出现在盘面行里）走的是下面这个
@@ -6614,23 +6709,32 @@ def _norm_index_line(t, q, slot, now):
     # 同一条消息里两种口径。
     _hk_closed = not M.is_hk_trading_day(now.date())
     _parts = []
-    for _nm, _c, _f3 in _miss:
+    for _nm, _c, _f3, _f6 in _miss:
         # 盘前标注与兜底模板同一规则：A 股指数用 A 股标注、港股用港股标注
         # （两者开盘时刻不同）。非盘前时段两者都是空串，不产生噪音。
         _is_hk = str(_c).startswith(("100.", "124.", "116."))
         _tag = _pre[1] if _is_hk else _pre[0]
-        if _f3 is not None:
-            _parts.append(f"{_nm} {_f3:+.2f}%{_tag}")
-        elif _is_hk and _hk_closed:
-            _parts.append(f"{_nm} 港股休市")
+        if _f3 is None:
+            if _is_hk and _hk_closed:
+                _parts.append(f"{_nm} 港股休市")
+            else:
+                _parts.append(f"{_nm} 数据缺失")
+        elif _f3 == 0:
+            # ⚠️ 2026-12-03（Codex P1）：0 不是方向。有成交额时是
+            # 「参考价=昨收、涨跌幅未更新」；无成交额时同理，一律不写
+            # 「+0.00%」冒充平盘（与 row() 的 2026-11-17 守卫同口径）。
+            if _tag:
+                _parts.append(f"{_nm} 盘前参考价")
+            else:
+                _parts.append(f"{_nm} 涨跌幅未更新")
         else:
-            _parts.append(f"{_nm} 数据缺失")
+            _parts.append(f"{_nm} {_f3:+.2f}%{_tag}")
     _ln2 = _lines[_li].rstrip()
     if _ln2.endswith("。"):
         _ln2 = _ln2[:-1]
     _lines[_li] = _ln2 + "；" + "、".join(_parts) + "。"
     _log(f"盘面行补齐 {len(_miss)} 个未出现的指数: "
-         f"{'、'.join(nm for nm, _, _ in _miss)}")
+         f"{'、'.join(nm for nm, _, _, _ in _miss)}")
     return "\n".join(_lines)
 
 
@@ -7287,7 +7391,9 @@ def _norm_sectors(t):
 # 或者反过来把 -2.56% 当成"已经跌了 2.56%"的成交结果。
 # 判据落在**数据自身**（段内有没有非零涨跌幅），不依赖 prompt 听话 ——
 # AI 抄错就改回来；段内全是 0.00%/平盘时**不动**（那时这句话是对的）。
-_PRESECTOR_TAG_RE = re.compile(r"[（(][^）)\n]*昨收[^）)\n]*[）)]")
+_PRESECTOR_TAG_RE = re.compile(
+    r"[（(][^）)\n]*(?:昨收|上一交易日收盘|上日收盘|前一交易日收盘)"
+    r"[^）)\n]*[）)]")
 _SECTOR_PCT_ROW_RE = re.compile(
     r"^\s*([\u4e00-\u9fa5A-Za-z0-9]+)\s*(平盘|[-+]?\d+\.\d+\s*%)")
 
@@ -7313,15 +7419,29 @@ def _fix_presector_tag(t):
         return t
     if not _PRESECTOR_TAG_RE.search(_lines[_i]):
         return t
-    # 段内（到下一个段头/空行）有没有**非零**涨跌幅
+    # 段内（到下一个段头）有没有**非零**涨跌幅。
+    # ⚠️ 2026-12-03（Codex P2-10）：空行不能再 break —— AI 常在段头与
+    # 板块行之间留空行，那样整段扫描直接失效、错误标签原样保留。
+    # 非板块行才视为段结束。
     _nonzero = False
+    # 内联形态：段头同一行就跟着「半导体 -0.64%；…」
+    _inline = _PRESECTOR_TAG_RE.sub("", _lines[_i])
+    for _m0 in re.finditer(r"([-+]?\d+\.\d+)\s*%", _inline):
+        try:
+            if abs(float(_m0.group(1))) > 0.005:
+                _nonzero = True
+                break
+        except ValueError:
+            continue
     for _ln in _lines[_i + 1:]:
         _s = _ln.strip()
-        if not _s or _s.startswith("**") or _s.startswith("【") or _s.startswith(">"):
+        if not _s:
+            continue
+        if _s.startswith(("**", "【", ">")):
             break
         _m = _SECTOR_PCT_ROW_RE.match(_s)
         if not _m:
-            continue
+            break
         if _m.group(2) == "平盘":
             continue
         try:
@@ -7826,7 +7946,7 @@ def _strip_placeholder_lines(txt):
     if not _res.strip():
         return txt
     if _res != txt:
-        _log(f"兜底模板中 {len(txt.split(chr(10))) - len(_out)} 行占位内容已剔除"
+        _log(f"文本中 {len(txt.split(chr(10))) - len(_out)} 行占位内容已剔除"
              f"（不仿造行情）", "ERR")
     return _res
 
@@ -8050,10 +8170,14 @@ def _fallback_text(q, hits, slot, now, hot=None):
     _rows_f3 = []            # (名称, f3) 供"资金缺但价格在"时拼标题
     _any_fund = False        # 是否**任一**板块拿到了资金字段（f62/f184）
     for _seg, _i in _cfg_items("push"):
-        _code = _i.get("code")
+        # ⚠ 2026-12-03（审查，P2-11）：`_cfg_id`（strip/类型校验）+ `_pq`
+        # 统一取值。原先裸 `q.get(完整) or q.get(尾段)`：code 带空格时
+        # 与请求键对不上（watch_secids 走的是 `_cfg_id`），且非 dict 值
+        # 会在下一行 `_x.get` 抛 AttributeError。
+        _code = M._cfg_id(_i, "code")
         if not _code: continue
-        _x = q.get(_code) or q.get(str(_code).split(".")[-1])
-        if not _x or not M.isnum(_x.get("f2")):
+        _x = _pq(q, M._sid(_code), _code) if isinstance(q, dict) else None
+        if not isinstance(_x, dict) or not M.isnum(_x.get("f2")):
             # ⚠️ 部分缺失不能静默 —— 与 build_brief 的 `_sec` 同因：
             # 配了 12 个板块只渲染出 6 个时，读者会把没出现的那 6 个
             # 读成"没有异动"。AI 路径已修（段内缺项标注），兜底模板
@@ -8181,12 +8305,19 @@ def _fallback_text(q, hits, slot, now, hot=None):
     # 盘前 8 行全是资金占位而标题仍写「数据本轮不可用」、正文却含完整
     # 涨跌幅/成交额，自相矛盾；建议段还把"没测资金"说成"测了、没方向"）。
     _no_fund = bool(_rows) and not _any_fund
+    # ⚠️ 2026-12-03（Codex P1）：`_no_data` 只说明**关注板块**没取到，
+    # 不代表整轮数据不可用 —— 指数/触发正常时写「数据本轮不可用」会与
+    # 同一条消息里的盘面六指数自相矛盾（11-23 10:15 实推如此）。
+    _sec_missing_only = _no_data and _pans_ok
+    _no_data_txt = ("板块数据本轮不可用（指数见盘面），不据此判断板块方向。"
+                    if _sec_missing_only else
+                    "数据本轮不可用，不据此判断方向。")
     _risk_txt = '；'.join(risk) if risk else (
-        "数据本轮不可用，不据此判断方向。" if _no_data
+        _no_data_txt if _no_data
         else "本轮无资金数据（盘前常见），不据此判断资金方向。" if _no_fund
         else "无板块触及流出阈值")
     _opp_txt = '；'.join(opp) if opp else (
-        "数据本轮不可用，不据此判断方向。" if _no_data
+        _no_data_txt if _no_data
         else "本轮无资金数据（盘前常见），不据此判断资金方向。" if _no_fund
         else "全场无相对占优方向（无净流入且无跌幅明显较小者）")
     _seg_txt = "\n".join(_rows) if _rows else "数据暂缺"
@@ -8331,7 +8462,9 @@ def _fallback_text(q, hits, slot, now, hot=None):
                       or (f"{_n2}领跌" if _c2 < 0 else f"{_n2}领涨"))
         else:
             # 真的什么都没取到：如实说明，不要假装有内容。
-            _judge = "数据本轮不可用"
+            # 例外：指数有数、只是板块缺失 —— 标题不能把整轮说成不可用。
+            _judge = ("板块数据缺失、方向待确认" if _pans_ok
+                      else "数据本轮不可用")
     # ⚠️ 盘前必须带隔夜全球段。原先兜底模板**完全没有**这一段 ——
     # AI 一超时，盘前简报就退化成"只有触发+盘面+板块+建议"，
     # 而 09:25 的核心价值恰恰是隔夜外盘（开盘前没有当日行情可讲）。
@@ -8652,25 +8785,33 @@ def _ensure_sector_gap(txt, q):
         return txt
     try:
         _items = [_i for _seg, _i in _cfg_items("push")
-                  if isinstance(_i, dict) and _i.get("code")]
+                  if isinstance(_i, dict) and M._cfg_id(_i, "code")]
     except Exception:
         return txt
     if not _items:
         return txt
     _miss = []
     for _i in _items:
-        _code = _i.get("code")
+        # 走 `_cfg_id`（会 strip、只接受非空 str）：用户把 code 写成数字/
+        # 容器时，裸 `_sid` 会抛 TypeError 冒到 produce_text，整轮不推送
+        # （2026-12-03 Codex P1）。配置写错一个字段不该让整个系统瘫掉。
+        _code = M._cfg_id(_i, "code")
+        if not _code:
+            continue
         # 必须走 `_pq`：q 的键是请求时的完整 secid，直接 q.get 短码会
         # 静默返回 None，把"有数据"误判成"缺数据"（本文件的老坑）。
         _x = _pq(q, M._sid(_code), _code)
-        if not isinstance(_x, dict) or not M.isnum(_x.get("f2")):
+        # ⚠️ 判据用 **f3（涨跌幅）** 而不是 f2：prompt ⑥ 要求的是涨跌幅，
+        # 只有价格没有涨跌幅的行 `row()` 会跳过，gap 若按 f2 认为"有数据"
+        # 就不会补披露（2026-12-03）。
+        if not isinstance(_x, dict) or not M.isnum(_x.get("f3")):
             _miss.append(_i.get("name") or _code)
     if not _miss:
         return txt
     _lines = txt.split("\n")
     _hi = None
     for _n, _ln in enumerate(_lines):
-        if _ln.strip().startswith("**关注板块**"):
+        if _ln.strip().startswith("**关注板块"):
             _hi = _n
             break
     if _hi is None:
@@ -8686,11 +8827,40 @@ def _ensure_sector_gap(txt, q):
         if _bi is not None:
             _lines[_bi:_bi] = _sec + [""]
         else:
-            _lines.extend([""] + _sec)
+            # ⚠️ 2026-12-03（Codex P1）：没有 `**建议**` 段头时不能直接
+            # `extend` 到末尾 —— TOP3 必须是最末段（prompt ⑥b），原先会把
+            # 「关注板块/数据暂缺」追加到 TOP3 之后。插到 TOP3 段头之前。
+            _ti = next((_n for _n, _ln in enumerate(_lines)
+                        if _ln.strip().startswith(
+                            ("**今日涨幅 TOP3**", "**今日跌幅 TOP3**"))), None)
+            if _ti is not None:
+                _lines[_ti:_ti] = _sec + [""]
+            else:
+                _lines.extend([""] + _sec)
+        # 补了两守卫命中日志（2026-12-03 审查）：补披露是**改写了 AI 原文**，
+        # 不记一笔的话，事后回看推送无从知道这句是代码补的还是 AI 写的。
+        _log(f"关注板块全部缺失且无段，已补「数据暂缺」占位"
+             f"（配置 {len(_items)} 个）")
         return "\n".join(_lines)
     if len(_miss) == len(_items):
-        # 段在但全部无数据：段体已是占位，不再追加"另有"
-        return txt
+        # 段在但全部无数据：只有段体**确实**写了占位才放行。
+        # 2026-12-03（Codex P1）：原先只看段头存在，AI 铺了一串数字也照样
+        # 信任；q 全缺时那些数字只能是编的。缺占位就补一句，至少不让
+        # 读者把编造值当确定事实。
+        _end0 = len(_lines)
+        for _n0 in range(_hi + 1, len(_lines)):
+            _s0 = _lines[_n0].strip()
+            if _s0 == "" or _s0.startswith("**"):
+                _end0 = _n0
+                break
+        _body0 = "\n".join(_lines[_hi + 1:_end0])
+        if any(_k in _body0 for _k in ("数据暂缺", "暂无数据", "未提供",
+                                       "无数据", "数据缺失")):
+            return txt
+        _lines.insert(_hi + 1, "（数据暂缺：本轮未取到关注板块行情）")
+        _log(f"关注板块段在但全部无数据，已补「数据暂缺」占位"
+             f"（配置 {len(_items)} 个）")
+        return "\n".join(_lines)
     if "另有" in txt and "个板块本轮无数据" in txt:
         return txt
     # 段尾 = 段头之后的第一条空行或下一个 `**` 段头
@@ -8700,7 +8870,30 @@ def _ensure_sector_gap(txt, q):
         if _s == "" or _s.startswith("**"):
             _end = _n
             break
-    _lines.insert(_end, f"（另有 {len(_miss)} 个板块本轮无数据）")
+    # ⚠ 2026-12-03（审查，P2-8）：**核对 AI 实际列了谁**。
+    # 原先只按数据事实算「缺 N 个」并直接加一句「另有 N 个板块本轮无数据」，
+    # 不读段体 —— 若 AI 已逐个点名（如「半导体：数据暂缺」），再补一句
+    # 就是两条口径打架、且数字对不上（点名了 2 个，却说"另有 2 个"）。
+    # 只把**段体里没有以"缺数据"形态出现过**的板块计入「另有」：
+    # 名前带数字（`半导体 +1.00%`）说明 AI 把它当有数据渲染了（可能是编的），
+    # 仍然计入 —— 与 ⑧「只有价格没有涨跌幅不算有数据」同口径。
+    _remain = []
+    for nm in _miss:
+        if not nm:
+            continue
+        _listed = False
+        for _bl in _lines[_hi + 1:_end]:
+            if nm in _bl:
+                _tail = _bl.split(nm, 1)[1]
+                _listed = not re.search(r"\d", _tail)
+                break
+        if not _listed:
+            _remain.append(nm)
+    if not _remain:
+        return txt
+    _lines.insert(_end, f"（另有 {len(_remain)} 个板块本轮无数据）")
+    _log(f"关注板块部分缺失，已补「另有 {len(_remain)} 个板块本轮无数据」"
+         f"（缺失 {_miss}，AI 已点名 {len(_miss) - len(_remain)} 个）")
     return "\n".join(_lines)
 
 
@@ -8732,8 +8925,13 @@ def _ensure_rank_cov(txt, hot):
         _cov = _sector_coverage(hot)
     except Exception:
         return txt
-    if not _cov or _cov in txt:
+    if not _cov:
         return txt
+    # ⚠ 2026-12-03（审查，P2-12）：**删掉全局 `_cov in txt` 短路**。
+    # 标注可能出现在文本别处（如关注板块的覆盖说明），全局命中就整体
+    # 跳过，会让涨跌榜段头**永远补不上** —— 而这段标注本来就是给
+    # 「榜单读者」看的。是否已有标注由**逐行**判据负责（见循环内的
+    # `_cov in _st` / 「名次仅供参考」），最后 `_hit` 为 0 时原样返回。
     _out, _hit = [], 0
     for _ln in txt.split("\n"):
         _h = _rank_hdr_of(_ln)
@@ -8759,6 +8957,8 @@ def _ensure_rank_cov(txt, hot):
         _lws = _ln[:len(_ln) - len(_ln.lstrip())]
         _out.append(_lws + _head + _cov + _rest)
         _hit += 1
+    if _hit:
+        _log(f"涨跌榜段头已补名单完整度标注（{_hit} 处）")
     return "\n".join(_out) if _hit else txt
 
 
@@ -8773,6 +8973,13 @@ def produce_text(brief, hits, plan, slot, q, now, hot=None):
     返回 (txt, ok, hit)。
     """
     txt = ai_analyze(brief, hits, plan, slot=slot)
+    # ⚠ 2026-12-03（审查，P2-6）：占位行**先剔、再进闸门**。原先
+    # `_safe` / `_struct_reason` 评审的是未清理原文，而真正推送的是清理后
+    # 的文本 —— 「（未提供）」「（暂无数据）」这类行会让结构闸门误判，
+    # 触发一次白花的重写（重写失败后还可能把可用正文降级）。
+    # 函数尾部那次无条件剔除保留（幂等，覆盖兜底模板与重写产物）。
+    if isinstance(txt, str) and txt:
+        txt = _strip_placeholder_lines(txt)
     ok, h = _safe(txt) if txt else (False, "empty")
     # ⚠️ **空输出不能触发重写**。
     # 原先 `if not ok` 把"AI 返回空串"也当成"命中禁用词 empty"，
@@ -8798,6 +9005,8 @@ def produce_text(brief, hits, plan, slot, q, now, hot=None):
             extra=(f"上一版因出现禁用词「{h}」被拦截。"
                    f"请重写，不要出现该词，也不要用任何涉及仓位/买卖动作的表述。"
                    f"操作类型只写市场层面的方向判断与时间点。"))
+        if isinstance(txt, str) and txt:
+            txt = _strip_placeholder_lines(txt)
         ok, h = _safe(txt) if txt else (False, "empty")
         if not ok and _first_txt:
             # 重写失败（空串 / 仍不合规）→ **回退首版走降级链**：
@@ -8861,6 +9070,8 @@ def produce_text(brief, hits, plan, slot, q, now, hot=None):
                        "**必带段**，一行都不能省；建议（风险/机会）也不能砍。"
                        f"{_lv_hint}"
                        "「避免重复」只豁免措辞，不豁免必带段。请重写完整版本。"))
+            if isinstance(txt, str) and txt:
+                txt = _strip_placeholder_lines(txt)
             ok, h = _safe(txt) if txt else (False, "empty")
             _rs2 = _struct_reason(txt, brief, slot) if ok and txt else "输出不可用"
             if _rs2:
@@ -8914,6 +9125,13 @@ def produce_text(brief, hits, plan, slot, q, now, hot=None):
         # 不回退到 AI（已经失败了），占位行由**函数尾部统一剔除**（见下）。
         # 标记本轮走了兜底（落 runlog 的 `ai_fallback`，供 [投递结果]
         # 的兜底率判据统计分母）。见 `_ROUND_AI_FALLBACK` 的定义处。
+        #
+        # ⚠️ 2026-12-03（Codex P2-3）：内容闸门（禁用词/结构重写仍失败）
+        # 退兜底时原先没有 `ai_stall` token，自检把原因归成 unknown 并按
+        # 「AI 通道实质不可用…查网关」措辞 —— 把内容问题指成通道故障。
+        # 若本次没有任何终止记录，补一个 `rewrite` 归因。
+        if not _ROUND_AI_STALL:
+            _stall_record("", False, "rewrite")
         _ROUND_AI_FALLBACK.append(True)
     # ⚠⚠ 2026-11-11（审查，P3）：**占位行剔除必须两条路径共用**。
     # 原写只在「AI 不可用 → 兜底模板」那个分支里调。于是：
@@ -9189,7 +9407,23 @@ def _run_after_inflight(now, force, dry, hm, st, q, sg, hits, hourly, urgent,
         # 两处必须同源：`hot.analyze(top=N)` 决定 `strong = kept[:top]`
         # 与 `VR_N = max(top*8, 40)`（量比基准池大小），而 build_brief
         # 用 `algo_top()` 决定展示条数 —— 算与展示必须是同一个 N。
-        hot=HOT.analyze_cached(top=algo_top())
+        # ⚠️ 2026-12-03（Codex P1）：**生产轮必须 force 重算**。
+        # `analyze_cached` 的 TTL=300s 与调度间隔相同，而缓存 ts 写在轮次
+        # 中段 —— 下一轮开始时 age 往往仍 <300s，于是跨轮命中：既不跑
+        # `fetch_sectors()`，也不刷新 `sector_health.json`，榜单和面板的
+        # 「当前源」都停在上一轮。缓存的本意是**同一轮内去重**，而生产
+        # 每轮只调用一次，force 不会多付请求。
+        # ⚠ 2026-12-03（审查，P2）：dry 轮不落 panel 状态（sector_health /
+        # hot_cache）。取数与排名照常真实执行 —— dry 的意义就是演练真实数据；
+        # 只是「一个字节都不写」的契约也要覆盖这两个观测文件。
+        # 用 try/finally 即时还原，避免同进程的其它调用（自检/多轮测试）
+        # 继承 dry 的只读语义。
+        _hot_persist0 = getattr(HOT, "PERSIST", True)
+        try:
+            HOT.PERSIST = not dry
+            hot=HOT.analyze_cached(top=algo_top(), force=True)
+        finally:
+            HOT.PERSIST = _hot_persist0
     except Exception as e:
         _log(f"HOT EXC {e}")
     try:
@@ -9363,6 +9597,17 @@ def _run_after_inflight(now, force, dry, hm, st, q, sg, hits, hourly, urgent,
                 # 且这个事件永远不会被正确去重（每轮重复触发）。
                 _ek = e.get("key")
                 if _ek and _ek not in st["fired"]: st["fired"].append(_ek)
+            # ⚠️ 2026-12-03（Codex P1）：先把「已发」标记落盘，**再**清
+            # inflight。与通用路径的两阶段提交对齐：若最终 save 失败，
+            # 盘上仍是 inflight=['K']、inflight_sent=[]，45 分钟后 load_st
+            # 只清不转正 → 同一条异动再推一次。提前写 sent 后，同样的
+            # 写盘失败会在 load_st 里被转正（消息确实已发出）。
+            _urgent_keys = [e.get("key") for e in urgent
+                            if isinstance(e, dict) and e.get("key")]
+            if not dry and _urgent_keys:
+                st["inflight_sent"] = list(dict.fromkeys(
+                    (st.get("inflight_sent") or []) + _urgent_keys))
+                _save_st_ck(st, "urgent 已发标记", fatal=False)
             # ⚠️ 转正之后**必须**清掉 inflight 里对应的键，这是 _commit 的
             # 另一半。原先只做了"写 fired"，inflight 原样留着 —— 而它是
             # **去重依据**：下一轮 detect()/should_alert 看到 inflight 里还有
@@ -9515,6 +9760,18 @@ def _run_after_inflight(now, force, dry, hm, st, q, sg, hits, hourly, urgent,
         # 一并刷新，让本该 8h 后转正的崩溃凭据被无限续期。
         # 这是**第四个** dry 写入入口（前三：预认领 / hourly 认领 / 让位块），
         # 也是唯一一个不在 `if not dry` 内的 —— 它藏在"公共尾部"里。
+        #
+        # ⚠️⚠️ 2026-12-03（Codex P1）：回退与 sent 对齐必须在**落盘之前**。
+        # 原先这两步写在 save_st 之后，而 urgent 分支随后直接 return
+        # （converged 已置位，finally 不补写）—— 回退只改了内存，盘上
+        # inflight_ts 仍是认领时的 now：45 分钟清理永不触发，残迹整天
+        # 把事件当「已认领」，消息从未发出却当天静默。
+        if st.get("inflight"):
+            st["inflight_ts"] = pre_inflight_ts
+        # 同时把 inflight_sent 与 inflight 对齐：不然这条路径留下的
+        # sent 残留只能靠 load_st 的无条件转正兜底 —— 那是“靠运气”而非“判对了”。
+        st["inflight_sent"] = [k for k in st.get("inflight_sent") or []
+                               if k in st.get("inflight", [])]
         if not dry and not save_st(st):
             _log("urgent 已推送但 save_st 落盘失败 —— 保留 inflight 作为去重依据"
                  f" {st.get('inflight')}（若失败持续，同一异动会被重复推送）", "ERR")
@@ -9533,12 +9790,7 @@ def _run_after_inflight(now, force, dry, hm, st, q, sg, hits, hourly, urgent,
         # inflight 里 → `busy` 把事件当“已认领” → **当天静默不推**。
         # 与 _commit 的 `st["inflight_ts"] = pre_inflight_ts` 同款。
         # （同一形态在收盘定局闸门与 slot_expired 两处也补了，见各自注释。）
-        if st.get("inflight"):
-            st["inflight_ts"] = pre_inflight_ts
-        # 同时把 inflight_sent 与 inflight 对齐：不然这条路径留下的
-        # sent 残留只能靠 load_st 的无条件转正兜底 —— 那是“靠运气”而非“判对了”。
-        st["inflight_sent"] = [k for k in st.get("inflight_sent") or []
-                               if k in st.get("inflight", [])]
+        # 回退已在 save_st 之前完成（2026-12-03 修，见上方）。
         # ⚠️ 必须限定在**真的推出去了**才记（2026-11-07 复核）：
         # 本行位于 urgent 分支的公共尾部，dry 子分支与失败分支都**不 return**，
         # 会落到这里 —— 于是演练一条没发、推送失败，都照样打一行
