@@ -49,15 +49,20 @@ _LAST_LIMIT = 0
 _LAST_REASON = "ok"
 
 
-def _nontrading_skip(is_td, newest_mtime, now=None, fresh_s=5 * 86400):
+def _nontrading_skip(is_td, newest_mtime, now=None, fresh_s=5 * 86400,
+                     trading_days_since=None):
     """非交易日且缓存仍新鲜 -> 跳过本轮（不发 1058 个请求）。
 
     缓存 TTL 是 7 天；5 天内必然还有至少一个交易日能刷新，因此非交易日
     不必为了“保持新鲜”而空打一轮。缓存缺失/接近 TTL 时仍预热。
+    `trading_days_since` 是自缓存时刻以来已经过去的交易日数：>0 说明
+    连续漏跑（工作日没预热），周末应补跑而不是继续跳过。
     """
     if is_td:
         return False
     if newest_mtime is None:
+        return False
+    if trading_days_since is None or trading_days_since > 0:
         return False
     return ((time.time() if now is None else now) - newest_mtime) < fresh_s
 
@@ -198,9 +203,23 @@ def _run(argv=None):
             _newest_mt = max(os.path.getmtime(f) for f in _mfs)
     except Exception:
         pass
-    if _nontrading_skip(_is_td, _newest_mt):
-        print("非交易日且成分股缓存最新一份 <5 天，跳过本轮预热",
-              flush=True)
+    _td_since = None
+    if _newest_mt is not None:
+        try:
+            _d0 = datetime.date.fromtimestamp(_newest_mt)
+            _d1 = datetime.date.today()
+            _td_since, _steps = 0, 0
+            _d = _d0
+            while _d < _d1 and _steps < 60:
+                _d += datetime.timedelta(days=1)
+                _steps += 1
+                if M.is_trading_day(_d, warn=False):
+                    _td_since += 1
+        except Exception:
+            _td_since = None
+    if _nontrading_skip(_is_td, _newest_mt, trading_days_since=_td_since):
+        print("非交易日且成分股缓存最新一份 <5 天、期间无交易日，"
+              "跳过本轮预热", flush=True)
         _LAST_REASON = "non-trading-day, cache fresh"
         return 0
 
