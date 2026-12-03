@@ -1091,6 +1091,14 @@ def _snap_stubs():
                                     # 扫描自己抓出来 —— 又一次「新增检查项 →
                                     # 新增桩 → 忘进名单」（第七/四十七/五十二轮同型）。
                                     "news_sina",
+                                    # ⚠️ 2026-12-03：[预算闸门] 的 cj 探针
+                                    # 桩了它。原先只桩读侧 `_host_dead`、漏了
+                                    # 写侧，于是 `cj()` 重试耗尽后照常
+                                    # `_mark_dead`，把 `127.0.0.1:1` 写进
+                                    # **生产** dead_hosts.json。桩了就必须
+                                    # 进名单 —— [桩泄漏] 的 AST 覆盖面扫描
+                                    # 当场抓到（「1 个被桩符号不在名单里」）。
+                                    "_mark_dead",
                                     "PENDING", "DCACHE_FILE", "DEAD_HOST_FILE",
                                     "_FC_FAIL_FILE", "_PERM_DEAD_LOG_FILE",
                                     "_LEVELS_NONE_FILE",
@@ -1469,6 +1477,62 @@ def _rm_probe(*paths):
                 os.remove(_q)
             except Exception:
                 pass
+
+
+#: 只可能来自探针/夹具的主机名特征（2026-12-03）。
+#: `.example`/`.invalid` 是 RFC 2606 保留 TLD，`127.0.0.1` 是本机回环，
+#: `shape-test` 是 [响应形状鲁棒性] 探针的专用主机前缀。
+_PROBE_HOST_MARKS = ("127.0.0.1", "localhost", ".example", ".invalid",
+                     "shape-test")
+
+
+def _probe_shaped_hosts_in(path):
+    """读一个「主机名 -> 状态」的 JSON，返回其中**只可能是探针**的键名。
+
+    只读、永不抛异常（文件缺失/损坏返回空）。`#n` 计数键剥掉后缀再判。
+
+    ⚠️ 2026-12-03 为什么需要它：`[预算闸门]` 的 `cj()` 探针用
+    `http://127.0.0.1:1` 造失败，桩了 `_host_dead`（读侧）却没桩
+    `_mark_dead`（写侧）—— `cj()` 重试耗尽后照常判死，于是每次自检都把
+    该主机写进**生产** `cache/dead_hosts.json`。
+    `[自检对生产状态的副作用]` 的动态层只核对「常量指回生产 + 临时文件
+    已删」，看不见这类走正常代码路径的写入；内容级判据又不能用整文件
+    sha（正常取数也会写 host_stat，会假红）。于是单独扫**主机名形态**：
+    生产诊断文件里出现回环/保留域名，一定是夹具漏出来的。
+    """
+    try:
+        import json as _json_ph
+        with open(path, encoding="utf-8") as _f_ph:
+            _d = _json_ph.load(_f_ph)
+    except Exception:
+        return []
+    if not isinstance(_d, dict):
+        return []
+    _bad = []
+    for _h in _d:
+        _hn = str(_h)
+        if _hn.endswith("#n"):
+            _hn = _hn[:-2]
+        _hn = _hn.strip().lower()
+        if not _hn:
+            continue
+        if any(_m in _hn for _m in _PROBE_HOST_MARKS):
+            _bad.append(str(_h))
+    return _bad
+
+
+def _prod_probe_host_pollution(paths):
+    """把 `_probe_shaped_hosts_in` 的结果汇总成「文件: 主机」报告。
+
+    单独抽出来是为了让接线本身可测：`[自检对生产状态的副作用]` 必须
+    真的把三份生产诊断文件喂进来 —— 只测扫描器不测接线，删掉调用点
+    也不会有任何断言变红（本项目反复的"用例与实现同源/覆盖不全"）。
+    """
+    _out = []
+    for _pf in paths:
+        for _ph in _probe_shaped_hosts_in(_pf):
+            _out.append(f"{os.path.basename(_pf)}: {_ph}")
+    return _out
 
 
 def _redirect(mod, attr, tag):
@@ -12370,7 +12434,8 @@ def _main(ok_all):
             import marketlib as _M5c
             _sv9 = (_M5c.RL.wait, _M5c._fallback_get, _M5c.log,
                     _M5c._daily_log_once, _M5c._host_dead,
-                    _M5c.PERMANENTLY_DEAD, _M5c.RL.fail, _M5c.RL.ok)
+                    _M5c.PERMANENTLY_DEAD, _M5c.RL.fail, _M5c.RL.ok,
+                    _M5c._mark_dead)
             try:
                 _cnt9 = {"try": 0, "fb": 0}
                 _M5c.RL.wait = lambda h=None: (
@@ -12382,12 +12447,21 @@ def _main(ok_all):
                 _M5c.log = lambda m, lv=None: None
                 _M5c._daily_log_once = lambda *a, **k: None
                 _M5c._host_dead = lambda h: False
+                # ⚠️ 2026-12-03：`_mark_dead` 也必须桩掉 —— 本探针用
+                # `http://127.0.0.1:1` 造失败，而 `cj()` 重试耗尽后会
+                # `_mark_dead(host)`。此前只桩了 `_host_dead`（读侧），
+                # 结果每次自检都把 `http://127.0.0.1:1`（含 `#n` 计数）
+                # 写进**生产** `cache/dead_hosts.json`。这正是
+                # `[自检对生产状态的副作用]` 的盲区：探针走的是正常代码
+                # 路径，常量没被改、也没有临时文件，动态层看不见。
+                # 双保险：下面两次 cj 也传 `probe=True`（cj 本就不判死）。
+                _M5c._mark_dead = lambda h: None
                 _M5c.PERMANENTLY_DEAD = set()
                 _badurl = "http://127.0.0.1:1/x"   # 关闭端口，立刻失败
                 # 预算充足 → 3 次尝试 + 1 次兜底
                 _cnt9 = {"try": 0, "fb": 0}
                 _M5c.set_data_deadline(time.time() + 120)
-                _M5c.cj(_badurl, retries=3, timeout=1)
+                _M5c.cj(_badurl, retries=3, timeout=1, probe=True)
                 if _cnt9["try"] != 3 or _cnt9["fb"] != 1:
                     _bad5 += 1
                     print(f"  ❌ 预算充足时 cj 应 3 次尝试 + 1 次兜底，"
@@ -12396,7 +12470,7 @@ def _main(ok_all):
                 # 预算耗尽 → 只放行首次，不兜底
                 _cnt9 = {"try": 0, "fb": 0}
                 _M5c.set_data_deadline(time.time() - 1)
-                _M5c.cj(_badurl, retries=3, timeout=1)
+                _M5c.cj(_badurl, retries=3, timeout=1, probe=True)
                 if _cnt9["try"] != 1 or _cnt9["fb"] != 0:
                     _bad5 += 1
                     print(f"  ❌ 预算耗尽时 cj 应只放行首次、不兜底，"
@@ -12406,7 +12480,7 @@ def _main(ok_all):
                 (_M5c.RL.wait, _M5c._fallback_get, _M5c.log,
                  _M5c._daily_log_once, _M5c._host_dead,
                  _M5c.PERMANENTLY_DEAD, _M5c.RL.fail,
-                 _M5c.RL.ok) = _sv9
+                 _M5c.RL.ok, _M5c._mark_dead) = _sv9
                 _M5c.set_data_deadline(None)
         except Exception as _e9:
             _bad5 += 1
@@ -20853,6 +20927,19 @@ def _main(ok_all):
         if _leftover:
             _bad_sc.append(f"探针临时文件未清理：{_leftover}"
                            f"—— 会一直被后续的 [磁盘卫生]/[缓存文件形状] 看到")
+        # ②b 生产网络状态里不得出现**探针形状**的主机名（2026-12-03）。
+        # 背景与判据见 `_probe_shaped_hosts_in` 的 docstring：探针走正常
+        # 代码路径写生产文件时，常量重定向与临时文件两层都看不见它。
+        # 只扫三份「主机名 -> 状态」的诊断文件；`pending`/`feed_health`
+        # 等业务状态不在此列（它们的污染由各自的隔离断言负责）。
+        _polluted = _prod_probe_host_pollution(
+            [_Msc.DEAD_HOST_FILE, _Msc.RL._HOST_FAIL_FILE,
+             _Msc._HOST_STAT_FILE])
+        if _polluted:
+            _bad_sc.append(
+                "自检探针把夹具主机写进了生产网络状态："
+                + "、".join(_polluted)
+                + " —— 探针必须桩掉 _mark_dead，或给 cj 传 probe=True")
         if _bad_sc:
             for _b in _bad_sc:
                 print(f"  ❌ {_b}")

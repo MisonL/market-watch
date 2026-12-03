@@ -153,4 +153,27 @@ check(not M.SITE_DOWN, "SITE_DOWN 是 truthy —— 会让 `if d and ...` 穿透
 check(not os.path.exists(os.path.join(_SANDBOX, "state", "cache", "site_strikes.json")),
       "站点连击被落盘了 —— 一次瞬时封禁会变成跨进程的长时间盲区")
 
+# 9. 探针经**兜底链**失败也不记站点连击（2026-12-03）
+#    `cj(probe=True)` 承诺"失败不写死亡戳/不计主机失败/不记站点连击"，
+#    但探针直连失败后仍走 `_fallback_get`，原先兜底全败时照样
+#    `_site_strike` —— 承诺在兜底这一层是假的。自检探针不该把生产
+#    熔断推得更深（本进程内同站点后续请求会被无谓短路）。
+_PH = "probe-fallback.example"
+_PURL = "http://" + _PH + "/x"
+_orig_px, _orig_fc = M.proxy_json, M.firecrawl_json
+M.proxy_json = lambda *a, **k: None
+M.firecrawl_json = lambda *a, **k: None
+try:
+    M._SITE_STRIKES.clear()
+    _pkey = M._site_key(_PURL)
+    M._fallback_get(_PURL, host=_PH, probe=True)
+    check(_pkey not in M._SITE_STRIKES,
+          "probe=True 的兜底失败记了站点连击 —— 自检探针会把生产熔断推得更深")
+    M._fallback_get(_PURL, host=_PH, probe=False)
+    check(isinstance(M._SITE_STRIKES.get(_pkey), dict)
+          and M._SITE_STRIKES[_pkey].get("total") == 1,
+          "非探针的兜底失败没记站点连击 —— 判据本身失效了")
+finally:
+    M.proxy_json, M.firecrawl_json = _orig_px, _orig_fc
+
 print(f"ALL PASS ({_ok} 断言)")

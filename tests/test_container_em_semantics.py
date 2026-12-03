@@ -81,7 +81,7 @@ check('secids=1.000001&fields=f2' in _src.replace('\n', '').replace(' ', '') or
 # ----------③cj判死主机仍走兜底（本机 health 绿的机制所在）----------
 with open(os.path.join(ROOT, "src", "marketlib.py"), encoding="utf-8") as _f:
 	_ml = _f.read()
-check("return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)" in _ml,
+check("return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)" in _ml,
 	"cj()判死主机没有走 _fallback_get兜底（兜底链断了）")
 check("def firecrawl_get" in _ml and "_FIRECRAWL_CLI" in _ml,
 	"firecrawl兜底层缺失（兜底链少一层）")

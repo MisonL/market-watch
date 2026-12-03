@@ -200,9 +200,10 @@ MUTANTS = [
      # return _fallback_get」）—— 那条约定正是为了不让人在兜底之前插逻辑。
      # 站点连击已改记在 `_fallback_get` 的失败出口，这里恢复单行。
      # ⚠️ 2026-12-03：条件里新增 `(not probe and _host_dead(host))` ——
-     # 自检探针（`probe=True`）要能绕过死主机冷却做恢复检测。锚点同步；
+     # 自检探针（`probe=True`）要能绕过死主机冷却做恢复检测；兜底调用
+     # 同步透传 `probe=probe`（探针失败不记站点连击）。锚点同步；
      # 注入语义不变：把兜底调用换成 `return None`。
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)",
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)",
      "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return None  # 注入：兜底链断",
      "cj() 的 _host_dead 早退分支兜底调用被切断",
      "兜底链断"),

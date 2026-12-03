@@ -3300,10 +3300,10 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     # ⚠️ `probe=True` 也绕过这一层：自检探针要逐台验证，不能被本进程内
     # 由探针自身攒出的连击提前挡住（否则第三台恢复的主机永远不会被探到）。
     if limit and _bare_host and not probe and _site_down(host or _bare_host):
-        _sd = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+        _sd = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
         return _sd if _sd is not None else SITE_DOWN
     if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):
-        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
     # ⚠️ 配额闸门在**重试循环之内** —— 这是刻意的，不要"优化"到循环外。
     #
     # 每次重试都会**真实发出一个 HTTP 包**，而 daily_cap=2000 的设立目的
@@ -3353,7 +3353,7 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
             # 原写法直接 `return RATE_LIMITED`，把不耗 IP 的兜底通道一并短路 ——
             # 生产 2026-11-10 13:15 配额耗尽后板块/港股整段失明，
             # 而那些数据本可由代理兜住。
-            _rl_fb = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+            _rl_fb = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
             if _rl_fb is not None:
                 _daily_log_once(f"quota-fb-{host or ''}", "quota-fb",
                                 f"直连配额已耗尽，改走代理/firecrawl 兜底: {url[:60]}"
@@ -3449,20 +3449,25 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
                             f"{url[:60]}")
             return None
         # 同样必须传裸主机名（见上方 `_bare_host` 的说明）
-        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout)
+        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
     return None
 
 
-def _fallback_get(url, ref=None, host=None, timeout=20):
+def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     """直连失败后的两级兜底：**先代理，再 firecrawl**。
 
     顺序按代价：代理在本机局域网内（实测 0.19s、不耗外部额度），
     firecrawl 是云服务（实测 2.3s、消耗额度）。
     返回与 `cj()` 同构的 dict，或 None。
 
+    `probe=True`（2026-12-03）：本次调用来自自检探针。兜底链照走
+    （探针需要区分"直连通 / 靠兜底通"），但两条都失败时**不记站点连击**
+    —— 与 `cj(probe=True)` 的承诺一致：探针失败不该把生产熔断推得更深。
+
     ⚠️ 2026-12-03：站点连击的记账也在这里（成功清零、失败累计）。
     键带协议，从 `url` 里取（不新增参数，避免调用方漏传 —— 裸 `host`
-    参数按设计只用于 `PERMANENTLY_DEAD` 与日志）。
+    参数按设计只用于 `PERMANENTLY_DEAD` 与日志）。`probe=True` 时
+    失败**不记连击**（见上）。
     """
     # 站点连击用的键：`协议://站点`。`url` 永远带协议；万一没有，
     # 退回裸 host（`_site_key` 会给出独立的空协议桶）。
@@ -3546,9 +3551,14 @@ def _fallback_get(url, ref=None, host=None, timeout=20):
     #     「早退分支未接兜底（该 if 的下一行不是 return _fallback_get）」
     #     —— 那条约定正是为了防止有人在兜底之前插入别的逻辑。
     #   · 覆盖面反而更全：判死快路径与重试耗尽路径都会走到这里
-    if host:
+    if host and not probe:
         # 键带协议：直连与云端都失败的只是**这一条协议路径 + 云端出口**，
         # 另一条协议（TUN 宿主机上常见的 HTTP）还没被证伪，必须留给它机会。
+        #
+        # ⚠️ 2026-12-03：探针（`probe=True`）不记连击。`cj(probe=True)` 的
+        # docstring 承诺"失败不写死亡戳/不计主机失败/**不记站点连击**"，
+        # 但探针直连失败后仍会走到这里 —— 原先没有 probe 守卫，承诺在
+        # 兜底链这一层是假的。探针只回答"现在通不通"，不参与熔断决策。
         _site_strike(_sited or host)
     return None
 
