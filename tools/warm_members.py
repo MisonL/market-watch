@@ -21,9 +21,11 @@
 
 ## 状态边界
 
-除 `<repo>/state/cache/members/` 这一份缓存外，所有运行状态（dead_hosts、
-rate、daily 等）都写在临时 `MW_DIR` 沙箱里 —— 预热不改变生产的熔断/
-配额状态。缓存文件本身与 app 正常跑出来的完全同构（同一把锁、同一格式）。
+除 `<repo>/state/cache/members/` 这份缓存、以及供自检读取的
+`state/cache/marketwarm_status.json`（最近一次**完整**运行的 ts/rc/reason）
+外，其余运行状态（dead_hosts、rate、daily 等）都写在临时 `MW_DIR` 沙箱里
+—— 预热不改变生产的熔断/配额状态。缓存文件本身与 app 正常跑出来的完全
+同构（同一把锁、同一格式）。
 """
 import argparse
 import json
@@ -53,7 +55,9 @@ def _status_path():
 
 def _write_status(path, rc, reason):
     """原子写状态（0600）。selfcheck 的 `[预热任务]` 读它。"""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _dir = os.path.dirname(path)
+    if _dir:
+        os.makedirs(_dir, exist_ok=True)
     payload = {"ts": time.time(),
                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                "rc": int(rc), "reason": str(reason)[:200]}
@@ -238,10 +242,12 @@ def main(argv=None):
     except SystemExit:
         raise                       # --help 等，状态不变
     except Exception as e:
-        try:
-            _write_status(_sp, 99, f"{type(e).__name__}: {str(e)[:160]}")
-        except Exception:
-            pass
+        # 调试运行（--limit）崩了也不能把生产状态改成 rc=99。
+        if _LAST_LIMIT == 0:
+            try:
+                _write_status(_sp, 99, f"{type(e).__name__}: {str(e)[:160]}")
+            except Exception:
+                pass
         raise
     if _LAST_LIMIT == 0:
         try:

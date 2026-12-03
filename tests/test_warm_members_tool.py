@@ -174,6 +174,20 @@ try:
     _st = _json.load(open(_sp, encoding="utf-8"))
     check(_st.get("rc") == 99 and "boom" in str(_st.get("reason")),
           f"异常运行没有落 rc=99：{_st}")
+
+    # 调试运行（--limit）崩了不得改写生产状态（审查复查补）
+    os.remove(_sp)
+    def _fake_raise_lim(argv=None):
+        WM._LAST_LIMIT = 5
+        raise RuntimeError("boom")
+    WM._run = _fake_raise_lim
+    try:
+        WM.main([])
+        check(False, "异常应向上抛")
+    except RuntimeError:
+        pass
+    check(not os.path.exists(_sp),
+          "`--limit` 运行异常覆盖了生产状态 —— 调试崩溃会误报 warm 失败")
 finally:
     WM._run = _orig_run
     WM._LAST_LIMIT = _orig_lim
