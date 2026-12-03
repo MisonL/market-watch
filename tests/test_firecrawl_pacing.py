@@ -123,10 +123,25 @@ try:
     # （`_fc_pace` 先写盘、再在锁外 sleep）。
     _slept = []
     _orig_sleep = M.time.sleep
+    _orig_time = M.time.time
+    # ⚠️⚠️ 2026-12-03（CI 3.11 红）：**连 time.time 一起虚拟化**。
+    #
+    # 上一版只桩了 sleep、时间用真实墙钟。CI 的 3.11 runner 文件 I/O 慢，
+    # 前两次调用之间已过 0.44s，第 3 次排票只需再等 0.16s —— 它其实
+    # **正确守住了窗口**（第一次时刻在 t0+0.6 才滑出），但断言写死了
+    # 「第 3 次 ≥0.3s」，于是被慢机器判红。3.13 恰好没触发。
+    #
+    # 窗口算法本身就是拿 `time.time()` 算的；把时钟也虚拟化，让"调用间隔"
+    # 由测试精确控制：sleep 多少，虚拟时钟就前进多少。这样断言测的是
+    # **算法语义**，与机器快慢、文件锁耗时完全无关。
+    _clock = [1000.0]
 
     def _fake_sleep(_s):
         _slept.append(float(_s))
+        _clock[0] += float(_s)       # 虚拟时钟随"睡眠"前进
+
     M.time.sleep = _fake_sleep
+    M.time.time = lambda: _clock[0]
     _wait = []                       # **每次调用**请求的等待时长（无等待记 0）
     try:
         for _k in range(6):
@@ -135,6 +150,7 @@ try:
             _wait.append(sum(_slept[_n0:]))
     finally:
         M.time.sleep = _orig_sleep
+        M.time.time = _orig_time
 
     def _wait_at(_i):
         return _wait[_i] if _i < len(_wait) else 0.0
