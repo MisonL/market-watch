@@ -74,8 +74,9 @@ check(M._proxy_from_conf(os.path.join(_TMP, "nope.json")) == "",
 
 # ③ 环境变量优先：源码级锚定（导入期求值，无法在进程内切换环境变量测）
 _src = open(os.path.join(_ROOT, "src", "marketlib.py"), encoding="utf-8").read()
-check('os.environ.get("MW_PROXY", "") or _proxy_from_conf()' in _src,
-      "PROXY 解析没有「环境变量优先、配置兜底」的接线")
+check('_env_proxy = os.environ.get("MW_PROXY")' in _src
+      and 'PROXY = _proxy_from_conf()' in _src,
+      "PROXY 解析没有「环境变量存在即优先、配置兜底」的接线")
 # README 写明配置来源
 _readme = open(os.path.join(_ROOT, "README.md"), encoding="utf-8").read()
 check("conf/config.json" in _readme and "proxy" in _readme,
@@ -171,5 +172,106 @@ try:
 finally:
     M.log = _orig_log
     M._daily_log_once = _orig_daily
+
+# ⑦ 冷却期内跳过不得续期（一次抖动锁到收盘的 P1）
+_saved_pf = M._PROXY_FAIL_FILE
+_saved_proxy = M.PROXY
+try:
+    _pf = os.path.join(tempfile.mkdtemp(prefix="mw_pf_"), "proxy_fail.json")
+    M._PROXY_FAIL_FILE = _pf
+    M.PROXY = "socks5h://127.0.0.1:9"      # 关闭端口；命中冷却分支不会真连
+    _until = time.time() + 600
+    with open(_pf, "w", encoding="utf-8") as _f:
+        json.dump({"h.example": {"n": 3, "until": _until}}, _f)
+    for _ in range(3):
+        M.proxy_get("http://h.example/x", timeout=1)
+    _d = json.load(open(_pf, encoding="utf-8"))["h.example"]
+    check(abs(float(_d["until"]) - _until) < 1e-6,
+          f"冷却期内跳过把 until 续期了（{_d['until']} vs {_until}）—— "
+          f"300s/轮的请求会把代理解锁推迟到收盘")
+    check(int(_d.get("n") or 0) == 3,
+          f"冷却期内跳过改了失败计数（{_d}）—— 下次到期会直接罚满")
+finally:
+    M._PROXY_FAIL_FILE = _saved_pf
+    M.PROXY = _saved_proxy
+
+# ⑧ probe=True 失败不写代理熔断（与 cj(probe=True) 的承诺一致）
+_saved_pf2 = M._PROXY_FAIL_FILE
+_saved_proxy2 = M.PROXY
+_orig_run = M.subprocess.run
+try:
+    _pf2 = os.path.join(tempfile.mkdtemp(prefix="mw_pf2_"), "proxy_fail.json")
+    M._PROXY_FAIL_FILE = _pf2
+    M.PROXY = "socks5h://127.0.0.1:9"
+
+    class _R:
+        stdout = b""
+        stderr = b""
+        returncode = 7
+
+    M.subprocess.run = lambda *a, **k: _R()
+    M.proxy_get("http://h2.example/x", timeout=1, probe=True)
+    _d = (json.load(open(_pf2, encoding="utf-8"))
+          if os.path.exists(_pf2) else {})
+    check("h2.example" not in _d,
+          f"probe=True 的代理失败写了生产熔断：{_d}")
+    M.proxy_get("http://h2.example/x", timeout=1, probe=False)
+    _d2 = json.load(open(_pf2, encoding="utf-8"))
+    check((_d2.get("h2.example") or {}).get("n") == 1,
+          f"非探针失败未记账：{_d2}")
+finally:
+    M._PROXY_FAIL_FILE = _saved_pf2
+    M.PROXY = _saved_proxy2
+    M.subprocess.run = _orig_run
+
+# ⑧b `_fallback_get(probe=True)` 必须把 probe 透传到两级云端
+_pcalls = []
+_orig_px3 = M.proxy_json
+_orig_fc3 = M.firecrawl_json
+_orig_kc3 = M.keenable_json
+try:
+    M.set_data_deadline(None)
+    M.proxy_json = lambda *a, **k: None
+    M.firecrawl_json = lambda *a, **k: (
+        _pcalls.append(("fc", k.get("probe"))), None)[1]
+    M.keenable_json = lambda *a, **k: (
+        _pcalls.append(("kc", k.get("probe"))), None)[1]
+    M._fallback_get("http://h4.example/x", host="h4.example", probe=True)
+    check(("fc", True) in _pcalls and ("kc", True) in _pcalls,
+          f"probe 没有透传到云端兜底：{_pcalls}")
+finally:
+    M.proxy_json = _orig_px3
+    M.firecrawl_json = _orig_fc3
+    M.keenable_json = _orig_kc3
+
+# ⑨ 预算耗尽后本地代理有每进程次数上限
+_orig_pj2 = M.proxy_json
+try:
+    M._budget_proxy_calls[0] = 0
+    M.set_data_deadline(time.time() - 1)
+    M.proxy_json = lambda *a, **k: None
+    for _ in range(12):
+        M._fallback_get("http://h3.example/x", host="h3.example", probe=True)
+    check(M._budget_proxy_calls[0] == M._BUDGET_PROXY_MAX,
+          f"预算耗尽后代理尝试 {M._budget_proxy_calls[0]} 次，"
+          f"应封顶 {M._BUDGET_PROXY_MAX} —— 黑洞代理会拖长整轮")
+finally:
+    M.proxy_json = _orig_pj2
+    M._budget_proxy_calls[0] = 0
+    M.set_data_deadline(None)
+
+# ⑩ 环境变量存在即优先（MW_PROXY="" 可显式关闭代理）
+_src3 = open(os.path.join(_ROOT, "src", "marketlib.py"), encoding="utf-8").read()
+# ⑪ 无参调用走 `$MW_DIR/conf/config.json` —— 生产进程没有环境变量时
+# 就靠这条路径；只测传参分支的话，默认路径改成读别处也不会红。
+_conf_default = os.path.join(os.environ["MW_DIR"], "conf", "config.json")
+with open(_conf_default, "w", encoding="utf-8") as _f:
+    json.dump({"proxy": "socks5h://10.9.8.7:1080"}, _f)
+check(M._proxy_from_conf() == "socks5h://10.9.8.7:1080",
+      f"无参 _proxy_from_conf() 没读到 MW_DIR/conf/config.json："
+      f"{M._proxy_from_conf()!r}")
+
+check("_env_proxy is None" in _src3 and "_proxy_from_conf()" in _src3,
+      "PROXY 解析没有区分“未设置”与“空串” —— MW_PROXY= 无法停用代理")
 
 print(f"ALL PASS ({_ok} 断言)")

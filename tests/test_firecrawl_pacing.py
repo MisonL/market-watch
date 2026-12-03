@@ -174,15 +174,30 @@ finally:
     M._FC_PACE_FILE = _orig_file
     M.FC_WINDOW, M.FC_MAX_PER_WINDOW = _orig_win, _orig_max
 
-# ---------- ④ 接线 ----------
+# ---------- ④ 接线（AST） ----------
+# 旧写法是 `" _fc_pace()" in 源码`：把调用注释掉、或写在文档字符串里，
+# 断言仍然绿（审查 M13）。这里只认真正的 Call 节点和行号顺序。
+import ast
 import inspect
 _src = inspect.getsource(M.firecrawl_get)
-check("_fc_pace()" in _src,
-      "`firecrawl_get` 没有调用 `_fc_pace()` —— 写了不用等于没有")
-_i_pace = _src.index("_fc_pace()")
-_i_cool = _src.index("_fc_fail_get()")
-_i_bin = _src.index("_FIRECRAWL_NODE")
-check(_i_pace > _i_cool and _i_pace > _i_bin,
+_tree = ast.parse(_src)
+
+
+def _call_lines(_name):
+    return [_n.lineno for _n in ast.walk(_tree)
+            if isinstance(_n, ast.Call)
+            and isinstance(_n.func, ast.Name) and _n.func.id == _name]
+
+
+_pace_l = _call_lines("_fc_pace")
+_cool_l = _call_lines("_fc_fail_get")
+_bin_l = [_n.lineno for _n in ast.walk(_tree)
+          if isinstance(_n, ast.Name) and _n.id == "_FIRECRAWL_NODE"]
+check(_pace_l, "`firecrawl_get` 没有调用 `_fc_pace()` —— 写了不用等于没有")
+# 用 min：`_FIRECRAWL_NODE` 在后面的 argv 构造里还会出现一次（那是
+# 正常用法），闸门指的是函数开头那处存在性检查。
+check(_cool_l and _bin_l and min(_pace_l) > min(_cool_l)
+      and min(_pace_l) > min(_bin_l),
       "节流排在冷却/可用性闸门**之前** —— 冷却期里会白等每一页")
 
 # ---------- ③ 跨进程真的生效 ----------
@@ -262,5 +277,15 @@ check(_seen[0] == _seen[1],
       f"两个不同 MW_DIR 的进程拿到**不同**的配额窗口：\n"
       f"  生产: {_seen[0]}\n  沙箱: {_seen[1]}\n"
       f"—— 沙箱会凭空吃掉生产的额度且互不可见")
+
+# ---------- ⑥ 测试自身必须隔离全局窗口 ----------
+# 上面 ⑤ 证明了窗口路径是全局的；那么 run_all 就必须把它指到沙箱，
+# 否则每跑一次套件/变异回归都会真实占用生产额度（审查 P1-3）。
+# 这条断言和被测代码无关，防的是「测试基础设施退化」。
+_ra = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "run_all.sh"), encoding="utf-8").read()
+check(_ra.count('MW_FC_PACE_FILE="$_d/firecrawl_pace.json"') >= 2,
+      "run_all 没有给测试进程设置 MW_FC_PACE_FILE —— "
+      "套件/变异回归会写生产 firecrawl 配额窗口")
 
 print(f"ALL PASS (firecrawl 跨进程节流 {_ok} 个断言)")

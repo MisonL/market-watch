@@ -107,16 +107,31 @@ for _anchor in ("_proxy_fallback_log_once(host)", '"fcfallback"', '"kcfallback"'
 # ----------③health探测前清空、ok时读标记----------
 with io.open(os.path.join(ROOT, "src", "feeds.py"), encoding="utf-8") as _f:
 	_fd = _f.read()
-_i_clr = _fd.find("M._fb_clear()")
-check(_i_clr >0, "feeds.health没有清空兜底标记（会串上一轮结果）")
+import ast as _ast
+_tfd = _ast.parse(_fd)
+_hf = next((_n for _n in _ast.walk(_tfd)
+            if isinstance(_n, _ast.FunctionDef) and _n.name == "health"), None)
+check(_hf is not None, "feeds.py 里找不到 health()")
+
+
+def _attr_calls(_node, _attr):
+    return [_n.lineno for _n in _ast.walk(_node)
+            if isinstance(_n, _ast.Call)
+            and isinstance(_n.func, _ast.Attribute)
+            and _n.func.attr == _attr]
+
+
+check(_attr_calls(_hf, "_fb_clear"),
+      "feeds.health没有清空兜底标记（会串上一轮结果）")
 # ⚠️2026-11-22：清空点从"整段探测前一次"改成"**每台探测前各一次**"。
 # 标记按**裸主机名**记，http/https 两台共用同一个 key ——
 # 只在整段前清一次，第二台会读到第一台的标记（串台）。
-_loop = _fd.find("for _hi, _h in enumerate(_em_hosts):")
-check(_loop >0, "feeds.health没有逐台探测循环")
-_i_clr_in = _fd.find("M._fb_clear()", _loop)
-_i_cj = _fd.find("M.cj(", _loop)
-check(_i_clr_in >0 and _i_clr_in < _i_cj,
+_loop = next((_n for _n in _ast.walk(_hf) if isinstance(_n, _ast.For)
+              and "_em_hosts" in _ast.unparse(_n.iter)), None)
+check(_loop is not None, "feeds.health没有逐台探测循环")
+_l_clr = _attr_calls(_loop, "_fb_clear")
+_l_cj = _attr_calls(_loop, "cj")
+check(_l_clr and _l_cj and min(_l_clr) < min(_l_cj),
       "逐台循环里没有在 cj() 之前清标记 —— 第二台会读到第一台的标记")
 check('res["eastmoney_fallback"] = True' in _fd,
  "health没有输出 eastmoney_fallback标记")

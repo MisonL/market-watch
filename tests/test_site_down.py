@@ -160,9 +160,11 @@ check(not os.path.exists(os.path.join(_SANDBOX, "state", "cache", "site_strikes.
 #    熔断推得更深（本进程内同站点后续请求会被无谓短路）。
 _PH = "probe-fallback.example"
 _PURL = "http://" + _PH + "/x"
-_orig_px, _orig_fc = M.proxy_json, M.firecrawl_json
+_orig_px, _orig_fc, _orig_kj = (M.proxy_json, M.firecrawl_json,
+                                M.keenable_json)
 M.proxy_json = lambda *a, **k: None
 M.firecrawl_json = lambda *a, **k: None
+M.keenable_json = lambda *a, **k: None   # 第三级也必须桩掉（审查 P1）
 try:
     M._SITE_STRIKES.clear()
     _pkey = M._site_key(_PURL)
@@ -174,6 +176,7 @@ try:
           and M._SITE_STRIKES[_pkey].get("total") == 1,
           "非探针的兜底失败没记站点连击 —— 判据本身失效了")
 finally:
-    M.proxy_json, M.firecrawl_json = _orig_px, _orig_fc
+    M.proxy_json, M.firecrawl_json, M.keenable_json = (
+        _orig_px, _orig_fc, _orig_kj)
 
 print(f"ALL PASS ({_ok} 断言)")

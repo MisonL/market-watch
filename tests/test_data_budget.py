@@ -598,17 +598,21 @@ finally:
 # ⚠️ 用**钳制**而不是直接跳过：全量日志里 firecrawl 兜底**成功 12 次**
 # （无输出 29 / 非 JSON 9，成功率约 24%），一刀切会白丢这 24%。
 _save9 = {"proxy": _M8.proxy_json, "fc": _M8.firecrawl_json,
-          "log": _M8.log, "dlo": _M8._daily_log_once,
+          "kc": _M8.keenable_json, "log": _M8.log,
+          "dlo": _M8._daily_log_once,
           "pdead": _M8.PERMANENTLY_DEAD}
 
 
 def _capture9(left):
     """在给定剩余预算下调用 _fallback_get，返回 (proxy超时, firecrawl超时)。"""
     _cap9 = {}
-    _M8.proxy_json = lambda url, ref=None, timeout=20: (
+    _M8.proxy_json = lambda url, ref=None, timeout=20, **kw: (
         _cap9.__setitem__("proxy", timeout), None)[1]
-    _M8.firecrawl_json = lambda url, timeout=90: (
+    _M8.firecrawl_json = lambda url, timeout=90, **k: (
         _cap9.__setitem__("fc", timeout), None)[1]
+    # 第三级也必须桩掉，否则会真实打 keenable（2026-12-03 审查 P1）
+    _M8.keenable_json = lambda url, timeout=60, **k: (
+        _cap9.__setitem__("kc", timeout), None)[1]
     _M8.log = lambda m, lv=None: None
     _M8._daily_log_once = lambda *a, **k: None
     _M8.PERMANENTLY_DEAD = set()
@@ -650,11 +654,12 @@ try:
     _c9 = _capture9(-1)
     check(_c9.get("proxy") is not None and _c9["proxy"] <= 5,
           f"预算耗尽时代理超时未收紧到 ≤5s（实得 {_c9.get('proxy')!r}）")
-    check("fc" not in _c9,
+    check("fc" not in _c9 and "kc" not in _c9,
           f"预算耗尽时仍发起了 firecrawl/keenable 云兜底（{_c9}）")
 finally:
     _M8.proxy_json = _save9["proxy"]
     _M8.firecrawl_json = _save9["fc"]
+    _M8.keenable_json = _save9["kc"]
     _M8.log = _save9["log"]
     _M8._daily_log_once = _save9["dlo"]
     _M8.PERMANENTLY_DEAD = _save9["pdead"]

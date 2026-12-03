@@ -2412,10 +2412,18 @@ def _proxy_from_conf(path=None):
         return ""
 
 
-PROXY = os.environ.get("MW_PROXY", "") or _proxy_from_conf()
+# ⚠️ 2026-12-03（审查 P2）：环境变量**存在即优先**（哪怕是空串）。
+# 原写法 `os.environ.get("MW_PROXY","") or _proxy_from_conf()` 会让
+# `MW_PROXY=""` 回落到配置文件里的 proxy —— 按文档想临时停用代理时
+# 反而仍生效。未设置（None）才读 config.json。
+_env_proxy = os.environ.get("MW_PROXY")
+if _env_proxy is None:
+    PROXY = _proxy_from_conf()
+else:
+    PROXY = _env_proxy.strip() if isinstance(_env_proxy, str) else ""
 
 
-def proxy_get(url, ref=None, timeout=12, enc=None):
+def proxy_get(url, ref=None, timeout=12, enc=None, probe=False):
     """经代理抓 URL，返回文本；未配置代理/失败返回 None。
 
     通用能力：任何 HTTP 抓取都能用，不限于 JSON 接口。
@@ -2426,10 +2434,15 @@ def proxy_get(url, ref=None, timeout=12, enc=None):
     _hk = _proxy_host_key(url)
     # 失败冷却（黑洞型故障的记忆）：冷却期内跳过，防每轮重付 20s×N。
     # ⚠ 按**目标主机**判，不是全局 —— 一台站点挂掉不该停掉所有源（见 _proxy_fail_get）。
-    # ⚠⚠ 冷却期内也要**计一次失败**：否则冷却到期时计数已经归零，
-    # 黑洞主机每 600s 又能重付一轮（永远不会被彻底隔离）。
+    # ⚠⚠ 2026-12-03（审查 P1）：冷却期内**只跳过、不再 bump**。
+    # 原写法"冷却期内也计一次失败"会调用 `_proxy_fail_bump`，而 bump 把
+    # `until` 推到 `now + PROXY_COOLDOWN(600s)`；analyze/collect 每 300s
+    # 一轮，间隔永远小于 600s —— 一次抖动武装冷却后，只要还有流量就
+    # **永不自然过期**（实测 600→900→1200），盘中可锁到收盘，且冷却期内
+    # 不会真正发请求，`_proxy_fail_reset` 永远执行不到，隧道恢复也无从发现。
+    # 计数保留在文件里，冷却到期后的第一次真实失败再累计/续期，成功则清零；
+    # 跳过请求不再改变状态。
     if time.time() < _proxy_fail_get(_hk):
-        _proxy_fail_bump(_hk)
         return None
     args = ["curl", "-s", "--compressed", "--max-time", str(timeout),
             "-A", UA, "-x", PROXY]
@@ -2440,14 +2453,18 @@ def proxy_get(url, ref=None, timeout=12, enc=None):
         r = subprocess.run(args, capture_output=True, timeout=timeout + 5)
     except Exception as e:
         log(f"代理请求异常: {type(e).__name__}: {e}", "FEED")
-        _proxy_fail_bump(_hk)
+        # 探针失败不写生产熔断（与 cj(probe=True) 的承诺一致）；成功仍
+        # 走下面的 reset，让恢复能被 health 立刻发现。
+        if not probe:
+            _proxy_fail_bump(_hk)
         return None
     raw = r.stdout
     if not raw:
         # 空响应 = 拒连或黑洞超时的主要产物。
         # ⚠ 2026-11-10：**不能单次就冷却**（目标站点上游挂了也会产生空响应），
         # 且**必须按 host 分账**（否则单站点故障会株连全部源）。
-        _proxy_fail_bump(_hk)
+        if not probe:
+            _proxy_fail_bump(_hk)
         return None
     if enc == "auto":
         try:
@@ -2469,7 +2486,7 @@ def proxy_get(url, ref=None, timeout=12, enc=None):
     return raw.decode("utf-8", "ignore")
 
 
-def proxy_json(url, ref=None, timeout=12):
+def proxy_json(url, ref=None, timeout=12, probe=False):
     """经代理取 JSON 并解析；失败或**形状不是 dict** 时返回 None。
 
     ⚠️ 必须校验 `isinstance(d, dict)`，不能只 `json.loads` 成功就算拿到。
@@ -2481,7 +2498,7 @@ def proxy_json(url, ref=None, timeout=12):
     静默吃掉，表现为**数据凭空消失且日志说成功**。
     本项目所有取数接口的形状都是 JSON 对象，标量一律视为失败。
     """
-    txt = proxy_get(url, ref=ref, timeout=timeout)
+    txt = proxy_get(url, ref=ref, timeout=timeout, probe=probe)
     if not txt:
         return None
     try:
@@ -3071,6 +3088,9 @@ _FIRECRAWL_GW_RE = re.compile(
 # 放大器。给代理级加与 firecrawl 同款的落盘冷却（600s = 2 个调度周期），
 # 冷却期内直接跳过代理级（直连与 firecrawl 不受影响）。
 PROXY_COOLDOWN = 600
+# 预算耗尽后仍允许本地代理的每进程次数上限（审查 P2）。
+_BUDGET_PROXY_MAX = 8
+_budget_proxy_calls = [0]
 _PROXY_FAIL_FILE = p_cache("proxy_fail.json")
 
 # ⚠⚠ 2026-11-10（生产实测）：**目标站点的故障不能治连代理**。
@@ -3085,7 +3105,7 @@ _PROXY_FAIL_FILE = p_cache("proxy_fail.json")
 PROXY_FAIL_THRESHOLD = 3
 
 
-def firecrawl_get(url, timeout=None, _gw_retry=True):
+def firecrawl_get(url, timeout=None, _gw_retry=True, probe=False):
     """经 firecrawl 云端抓取 URL，返回**原始文本**；不可用/失败返回 None。
 
     通用能力：任何 HTTP 抓取都能用，不限于 JSON 接口。
@@ -3140,11 +3160,14 @@ def firecrawl_get(url, timeout=None, _gw_retry=True):
         # `[实测]` 13:09:00 `TimeoutExpired: ... timed out after 40 seconds`
         # -> 900s 冷却 -> 13:09~13:24 整整 15 分钟板块数据全无。
         # 一次 40 秒的超时罚 900 秒，是 22 倍过度惩罚。改走递增冷却。
-        _dl, _n = _fc_fail_bump()
-        log(f"firecrawl 调用异常: {type(e).__name__}: {str(e)[:120]} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s"
-            f"（{FC_ESCALATE_BASE}s 起、连续失败递增至 {FC_ESCALATE_MAX}s）",
-            "FEED")
+        # ⚠️ 2026-12-03（审查 P2-1）：探针失败**不写**生产冷却/计数 ——
+        # 自检的逐台健康探测不能把盘中生产兜底按停。
+        if not probe:
+            _dl, _n = _fc_fail_bump()
+            log(f"firecrawl 调用异常: {type(e).__name__}: {str(e)[:120]} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s"
+                f"（{FC_ESCALATE_BASE}s 起、连续失败递增至 {FC_ESCALATE_MAX}s）",
+                "FEED")
         return None
     out = (r.stdout or "").strip()
     _raw = out          # 未剥壳原文，供网关 5xx 识别（见下方 _FIRECRAWL_GW_RE）
@@ -3158,11 +3181,13 @@ def firecrawl_get(url, timeout=None, _gw_retry=True):
             log(f"firecrawl **限流**（不是故障）：{_err.strip()[:120]!r} —— "
                 f"冷却 {FIRECRAWL_RATE_LIMIT_COOLDOWN}s 后重试；"
                 f"本轮该接口的数据会缺失/不完整", "FEED")
-            _fc_fail_set(time.time() + FIRECRAWL_RATE_LIMIT_COOLDOWN)
+            if not probe:
+                _fc_fail_set(time.time() + FIRECRAWL_RATE_LIMIT_COOLDOWN)
             return None
-        _dl, _n = _fc_fail_bump()
-        log(f"firecrawl 无输出 rc={r.returncode} stderr={_err[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _fc_fail_bump()
+            log(f"firecrawl 无输出 rc={r.returncode} stderr={_err[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     # ⚠️ CLI 会先打印一行 `Scrape ID: xxx`，必须剥掉，否则调用方的
     # json.loads / 正则解析全部失败 —— 而失败会被当成"兜底也拿不到"，
@@ -3207,10 +3232,12 @@ def firecrawl_get(url, timeout=None, _gw_retry=True):
                 f"—— 就地重试 1 次（等 {FIRECRAWL_GW_RETRY_DELAY}s），"
                 f"**不武装冷却**：冷却会让本轮剩余分页全部作废", "FEED")
             time.sleep(FIRECRAWL_GW_RETRY_DELAY)
-            return firecrawl_get(url, timeout=timeout, _gw_retry=False)
+            return firecrawl_get(url, timeout=timeout, _gw_retry=False,
+                                 probe=probe)
         log(f"firecrawl **网关 5xx** 重试后仍失败 —— 武装 "
             f"{FIRECRAWL_GATEWAY_COOLDOWN}s 冷却（真故障了，不是抖动）", "FEED")
-        _fc_fail_set(time.time() + FIRECRAWL_GATEWAY_COOLDOWN)
+        if not probe:
+            _fc_fail_set(time.time() + FIRECRAWL_GATEWAY_COOLDOWN)
         return None
     # ⚠️ 成功一次 -> 连续失败计数清零（见 `_fc_ok`）。
     # 没有这一步，递增冷却会变成"只要历史上连续失败过 8 次，
@@ -3219,9 +3246,9 @@ def firecrawl_get(url, timeout=None, _gw_retry=True):
     return out or None
 
 
-def firecrawl_json(url, timeout=None):
+def firecrawl_json(url, timeout=None, probe=False):
     """经 firecrawl 取 JSON 并解析；失败返回 None。供 cj() 的兜底使用。"""
-    txt = firecrawl_get(url, timeout=timeout)
+    txt = firecrawl_get(url, timeout=timeout, probe=probe)
     if not txt:
         return None
     try:
@@ -3232,16 +3259,18 @@ def firecrawl_json(url, timeout=None):
         # firecrawl 往返（实测 3.24s）。`[实测]` 2026-09-29：
         # 单日 18 次失败全部未武装冷却。
         # ⚠️ 2026-11-24：改走**递增**冷却（同 firecrawl_get 的两处通用分支）。
-        _dl, _n = _fc_fail_bump()
-        log(f"firecrawl 返回非 JSON: {txt[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _fc_fail_bump()
+            log(f"firecrawl 返回非 JSON: {txt[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     # ⚠️ 形状校验同 proxy_json：502 页正文是 `502`，json.loads 成功返回 int。
     # 不校验的话"错误页"会被当成"兜底成功"返回给调用方。
     if not isinstance(d, dict):
-        _dl, _n = _fc_fail_bump()
-        log(f"firecrawl 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _fc_fail_bump()
+            log(f"firecrawl 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     return d
 
@@ -3260,7 +3289,34 @@ def firecrawl_json(url, timeout=None):
 # **云端存的旧副本**（`--max-age-hours` 不传时按服务端默认），行情 URL
 # 每轮完全相同，吃缓存会让旧价格伪装成实时 —— 必须显式
 # `--max-age-hours 0` 读实时页。
-_KEENABLE_CLI = shutil.which("keenable") or ""
+def _which_cli(name, extra_dirs=()):
+    """`shutil.which` + 常见安装目录回退。
+
+    ⚠️ 2026-12-03（审查 P1）：`com.mison.marketcollect` 与
+    `com.mison.marketselfcheck` 的 plist **没有** EnvironmentVariables，
+    launchd 用默认 PATH `/usr/bin:/bin:/usr/sbin:/sbin` —— 不含
+    `/usr/local/bin`。于是 `shutil.which("keenable")` 在 collect/selfcheck
+    里恒为空：collect 的第三级兜底整层失效（11:40 no_data 救不回来），
+    自检的 [网络降级链] 每天报「keenable CLI 缺失」。与 firecrawl 的
+    `_nvm_bin` 同因：**不能依赖进程 PATH**。显式候选目录兜底。
+    """
+    _p = shutil.which(name)
+    if _p:
+        return _p
+    for _d in extra_dirs:
+        if not _d:
+            continue
+        _c = os.path.join(_d, name)
+        if os.path.isfile(_c) and os.access(_c, os.X_OK):
+            return _c
+    return ""
+
+
+_KEENABLE_CLI = _which_cli("keenable", (
+    "/usr/local/bin",
+    os.path.expanduser("~/.local/bin"),
+    "/opt/homebrew/bin",
+))
 KEENABLE_TIMEOUT = 60           # 单次抓取上限（实测 2.4~5.5s，留足余量）
 # 每个进程最多发起几次。兜底只在直连/代理/firecrawl 全败时才走，而全站
 # 故障的一轮可能有十几条 URL。`[实测]` 12-03 12:17 那轮 quotes 一项就
@@ -3366,7 +3422,7 @@ def _keenable_exec(argv, timeout):
                           timeout=timeout)
 
 
-def keenable_get(url, timeout=None):
+def keenable_get(url, timeout=None, probe=False):
     """经 keenable 云端抓取 URL，返回**原始文本**；不可用/失败返回 None。
 
     与 `firecrawl_get` 同接口，供 `_fallback_get` 与 `feeds._curl` 使用。
@@ -3394,9 +3450,10 @@ def keenable_get(url, timeout=None):
         try:
             r = _keenable_exec(_keenable_argv(url), _to)
         except Exception as e:
-            _dl, _n = _kc_fail_bump()
-            log(f"keenable 调用异常: {type(e).__name__}: {str(e)[:120]} —— "
-                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+            if not probe:
+                _dl, _n = _kc_fail_bump()
+                log(f"keenable 调用异常: {type(e).__name__}: {str(e)[:120]} —— "
+                    f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
             return None
         out = (r.stdout or "").strip()
         if not (r.returncode != 0 or not out):
@@ -3430,7 +3487,11 @@ def keenable_get(url, timeout=None):
         #     行情）全部挡在门外。`[实测]` 12:53 生产轮：quotes 拿到
         #     9/9 指数后，板块请求撞上刚被武装的冷却，12 个板块整段缺失。
         # 鉴权/额度/格式才是通道故障，重试无意义、直接记账冷却。
-        if _typ == "target_error":
+        # ⚠️ 2026-12-03（审查 P2）：某版本错误体可能只给
+        # `{"code":"target_unreachable"}` 而省略 `type`；只认 `target_error`
+        # 会让它落进通道失败分支、冷却 120s，同轮后续 URL（含板块行情）
+        # 全被挡 —— 正是这次要消灭的形态。两种标识都认。
+        if _typ in ("target_error", "target_unreachable"):
             if _attempt == 1:
                 _daily_log_once("keenable-target-retry", "kcfallback",
                                 f"keenable target 不可达（瞬时抖动，不是额度）"
@@ -3442,47 +3503,52 @@ def keenable_get(url, timeout=None):
                             f"不是通道故障）—— 该 URL 本轮放弃，"
                             f"**不冷却通道**，其它 URL 仍可兜底")
             return None
-        _dl, _n = _kc_fail_bump()
-        log(f"keenable 抓取失败 rc={r.returncode}"
-            + (f" type={_typ}" if _typ else "")
-            + f": {(r.stderr or '')[:120]!r} —— "
-              f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _kc_fail_bump()
+            log(f"keenable 抓取失败 rc={r.returncode}"
+                + (f" type={_typ}" if _typ else "")
+                + f": {(r.stderr or '')[:120]!r} —— "
+                  f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     try:
         _d = json.loads(out)
     except Exception:
-        _dl, _n = _kc_fail_bump()
-        log(f"keenable 输出非 JSON: {out[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _kc_fail_bump()
+            log(f"keenable 输出非 JSON: {out[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     if not isinstance(_d, dict) or not isinstance(_d.get("content"), str) \
             or not _d["content"].strip():
         # 形状校验：错误响应是 {"error": …, "type": …}，没有 content。
         # 不校验会把错误页当成"兜底成功"喂给调用方（同 firecrawl 的 502 页）。
-        _dl, _n = _kc_fail_bump()
-        log(f"keenable 返回无 content: {out[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _kc_fail_bump()
+            log(f"keenable 返回无 content: {out[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     _kc_ok()
     return _d["content"]
 
 
-def keenable_json(url, timeout=None):
+def keenable_json(url, timeout=None, probe=False):
     """经 keenable 取 JSON 并解析；失败返回 None。供 `_fallback_get` 使用。"""
-    txt = keenable_get(url, timeout=timeout)
+    txt = keenable_get(url, timeout=timeout, probe=probe)
     if not txt:
         return None
     try:
         d = json.loads(txt)
     except Exception:
-        _dl, _n = _kc_fail_bump()
-        log(f"keenable 返回非 JSON: {txt[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _kc_fail_bump()
+            log(f"keenable 返回非 JSON: {txt[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     if not isinstance(d, dict):
-        _dl, _n = _kc_fail_bump()
-        log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
-            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        if not probe:
+            _dl, _n = _kc_fail_bump()
+            log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     return d
 
@@ -3792,6 +3858,15 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     _budget_out = False
     if _lft is not None:
         if _lft <= 0:
+            # ⚠️ 2026-12-03（审查 P2）：预算耗尽后仍允许本地代理（≤5s/次），
+            # 但没有轮级上限时，一个黑洞代理会让剩余 N 个 URL 各拖 5s，
+            # 整轮越过 launchd 的 300s 周期。每进程最多 8 次，超出按缺失处理。
+            if _budget_proxy_calls[0] >= _BUDGET_PROXY_MAX:
+                _daily_log_once("budget-proxy-cap", "budget-proxy",
+                                f"预算耗尽后代理已试 {_BUDGET_PROXY_MAX} 次，"
+                                f"本进程后续 URL 不再试代理: {url[:60]}")
+                return None
+            _budget_proxy_calls[0] += 1
             # ⚠️ 2026-12-03：预算耗尽时**仍允许本地代理**再试一次。
             # 代理 0.2s、不耗外部额度，而云兜底（firecrawl/keenable）必须
             # 跳过。`[实测]` 13:27 clist 扫描：直连重试把 85s 预算烧光后
@@ -3808,7 +3883,7 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                 # ⚠️ 必须 `max(1, …)`：`int(0.5)` = 0，会把超时传成 **0 秒**
                 # （curl `--max-time 0` 语义是"不限制"，比不钳还糟）。
                 timeout = max(1, int(_lft))
-    _d = proxy_json(url, ref=ref, timeout=timeout)
+    _d = proxy_json(url, ref=ref, timeout=timeout, probe=probe)
     if _d is not None:
         _proxy_fallback_log_once(host)
         #旁路标记：让 health()知道这次是兜底拿到的，不是直连
@@ -3832,7 +3907,8 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     # 取两者较小值：调用方给了更短的预算就尊重它，
     # 没给（默认 20s）也不会因此把 firecrawl 压成过短。
     _d = firecrawl_json(url, timeout=min(FIRECRAWL_TIMEOUT,
-                                        max(5, int(timeout or 0) * 2)))
+                                        max(5, int(timeout or 0) * 2)),
+                        probe=probe)
     if _d is not None:
         # 与紧邻的 _proxy_fallback_log_once / _perm_dead_log_once 同标准：
         # **持续状态**型日志按日去重（2026-10-08 审查：实测 09-29 有 9 秒内
@@ -3851,7 +3927,8 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     # 整条链会只剩"本机直连"，而今天正是本机两协议都空回复 —— 换一个
     # 云端出口是唯一还能取到数据的路径。冷却与失败计数在 keenable_get 内。
     _d = keenable_json(url, timeout=min(KEENABLE_TIMEOUT,
-                                        max(5, int(timeout or 0) * 2)))
+                                        max(5, int(timeout or 0) * 2)),
+                        probe=probe)
     if _d is not None:
         _daily_log_once(host or _sited or "", "kcfallback",
                         f"直连、代理与 firecrawl 均失败，经 keenable 兜底成功: "

@@ -61,6 +61,21 @@ _d, _l = SC._delivery_day_pick(_rows, TODAY)
 check((_d, _l) == ("2026-12-02", "最近交易日 2026-12-02"),
       f"开盘前应回退到最近交易日，得 {_d}/{_l}")
 
+# ②b 只有 error 行（AI 之前崩溃）的日期也必须被选中
+_d, _l = SC._delivery_day_pick(
+    [_r("2026-12-03 00:05"),
+     {"script": "analyze", "phase": "end", "t": "2026-12-02 09:30",
+      "status": "error", "note": "boom"}],
+    TODAY)
+check((_d, _l) == ("2026-12-02", "最近交易日 2026-12-02"),
+      f"只有 error 行的日期未被选中：{_d}/{_l} —— 当天错误会漏报")
+_d, _l = SC._delivery_day_pick(
+    [{"script": "analyze", "phase": "end", "t": "2026-12-03 10:00",
+      "status": "error"}],
+    TODAY)
+check((_d, _l) == (TODAY, "当日"),
+      f"当日只有 error 行时未选当日：{_d}/{_l}")
+
 # ③ 全兜底日（有 ai_fallback、没有 ai_ms）也算“有轮次”
 _d, _l = SC._delivery_day_pick(
     [_r("2026-12-03 00:05"), _r("2026-12-02 09:25", fb=1)], TODAY)
@@ -91,5 +106,29 @@ _d, _l = SC._delivery_day_pick(
     [_r("2026-12-04 09:00", ai_ms=1), _r("2026-12-02 09:00", ai_ms=1)], TODAY)
 check((_d, _l) == ("2026-12-02", "最近交易日 2026-12-02"),
       f"未来日期被当成最近交易日：{_d}/{_l}")
+
+# ⑦ 接线：`_delivery_day_pick` 必须真的被投递统计路径调用（AST 级）。
+# 纯函数测好了、调用处换回 `(_today_dl, "当日")` 时，原先的用例全绿 ——
+# 2026-12-03 审查的 M3 就是这个形态。这里认「赋值给 (_ddl_day, _ddl_label)
+# 的那次调用」，注释/文档里出现同名不算。
+import ast
+_src = open(os.path.join(_ROOT, "src", "selfcheck.py"),
+            encoding="utf-8").read()
+_t = ast.parse(_src)
+_wired = False
+for _n in ast.walk(_t):
+    if not isinstance(_n, ast.Assign):
+        continue
+    if not (isinstance(_n.value, ast.Call)
+            and isinstance(_n.value.func, ast.Name)
+            and _n.value.func.id == "_delivery_day_pick"):
+        continue
+    for _tg in _n.targets:
+        if (isinstance(_tg, ast.Tuple)
+                and any(isinstance(_e, ast.Name) and _e.id == "_ddl_day"
+                        for _e in _tg.elts)):
+            _wired = True
+check(_wired, "投递统计没有用 `_delivery_day_pick` 选报告日 —— "
+      "闸门会重新变回「每日开盘前无 AI 轮次」的假绿")
 
 print(f"ALL PASS ({_ok} 断言)")

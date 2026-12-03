@@ -34,6 +34,11 @@ import tempfile
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# launchd 重定向日志里，不由 app 脚本轮转的几份。清单放常量是为了让测试
+# 能锁住它：删掉/拼错一个名字（审查 M12 的形态）必须变红。
+_MAINT_LOGS = ("marketwarm.out", "marketwarm.err",
+               "marketproxy.out", "marketproxy.err")
+
 
 def _rotate(path, limit=512 * 1024):
     """launchd 重定向日志的单代轮转：**copy + 原地截断**。
@@ -64,14 +69,23 @@ def _rotate(path, limit=512 * 1024):
         pass
 
 
-def _paged_codes(fetch, fs, max_pn=20, pz=100):
+def _paged_codes(fetch, fs, max_pn=20, pz=100, with_meta=False):
     """翻页取某个 fs 下的板块代码（去重、按长度提前收工）。
 
     `fetch(url)` 返回与 `cj()` 同构的 dict（或 None）；单独抽出来是为了
     让「翻页终止条件」可测 —— 云端对 pz 有上限（实测 500 只回 100 行），
     不翻页会少拿 80% 的板块。
+
+    ⚠️ 2026-12-03（审查 P2）：原先 `total = data.get("total") or len(out)`
+    在服务端**不返回 total** 时把"本页长度"当成总数，第一页就 break ——
+    两个 fs 各 100 个 = 200 < 900，预热直接中止。现在：
+      · total 存在 -> 按 total 收工；
+      · total 缺失 -> 翻到空页/短页为止（与 marketlib.clist 同口径）；
+      · `with_meta=True` 返回 `(codes, complete)`，供调用方区分"取全"与
+        "翻到上限仍未确认"。
     """
     out, pn = [], 1
+    _complete = False
     while pn <= max_pn:
         url = ("https://push2.eastmoney.com/api/qt/clist/get?"
                f"pn={pn}&pz={pz}&po=1&np=1&fltt=2&invt=2&fid=f62&fs={fs}"
@@ -81,11 +95,20 @@ def _paged_codes(fetch, fs, max_pn=20, pz=100):
         diff = data.get("diff") or []
         out += [x.get("f12") for x in diff
                 if isinstance(x, dict) and x.get("f12")]
-        total = data.get("total") or len(out)
-        if not diff or len(out) >= total:
+        total = data.get("total")
+        if not diff:
+            _complete = True          # 空页 = 自然结束
+            break
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            if len(out) >= total:
+                _complete = True
+                break
+        elif len(diff) < pz:
+            _complete = True          # 无 total：短页视为末页
             break
         pn += 1
-    return sorted(set(out))
+    _codes = sorted(set(out))
+    return (_codes, _complete) if with_meta else _codes
 
 
 def main(argv=None):
@@ -98,8 +121,7 @@ def main(argv=None):
 
     # 维护任务（本预热任务 + SSH 隧道）的 launchd 日志没有 app 脚本轮转，
     # 由本工具每天跑的时候顺手做一次单代轮转（阈值 512KB，与 selfcheck 同）。
-    for _n in ("marketwarm.out", "marketwarm.err",
-               "marketproxy.out", "marketproxy.err"):
+    for _n in _MAINT_LOGS:
         _rotate(os.path.join(_ROOT, "logs", _n))
 
     # 沙箱：除 members 缓存外，不碰生产运行状态
@@ -134,20 +156,28 @@ def main(argv=None):
     hot.CACHE = os.path.join(_ROOT, "state", "cache", "members")
     hot._mem_deadline[0] = 0                 # 不设预算
 
-    codes = sorted(set(_paged_codes(M.proxy_json, "m:90+t:2"))
-                   | set(_paged_codes(M.proxy_json, "m:90+t:3")))
-    if a.limit:
-        codes = codes[:a.limit]
+    _t2, _ok2 = _paged_codes(M.proxy_json, "m:90+t:2", with_meta=True)
+    _t3, _ok3 = _paged_codes(M.proxy_json, "m:90+t:3", with_meta=True)
+    codes = sorted(set(_t2) | set(_t3))
+    _incomplete = not (_ok2 and _ok3)
+    if _incomplete:
+        print("警告：板块列表分页未确认完整（total 缺失或翻到上限）—— "
+              "仍预热已取到的部分，但退出码按失败计", file=sys.stderr)
     if not codes:
         print("没取到任何板块代码（代理不可用？）", file=sys.stderr)
         return 1
     # ⚠️ 少于 900 个基本可以断定是代理/列表半途失败（全市场常年在 1000+
     # 个板块）。继续跑只会把一部分缓存烘热、其余留白，而且退出码还是 0
     # —— 看起来"预热成功"，实际热点榜仍会缺。宁可失败退出，让人看见。
+    # ⚠️ 2026-12-03（实跑发现）：`--limit` 是调试用的截断，必须放在完整性
+    # 守卫**之后**。原先先截断再校验，`--limit 5` 永远被当成"列表只有 5 个"
+    # 中止 —— 调试路径根本走不通。
     if len(codes) < 900:
         print(f"板块代码只有 {len(codes)} 个（疑似列表/代理半途失败），"
               f"中止以免只预热一部分", file=sys.stderr)
         return 1
+    if a.limit:
+        codes = codes[:a.limit]
     print(f"板块代码 {len(codes)} 个，workers={a.workers}", flush=True)
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -169,7 +199,9 @@ def main(argv=None):
                 print(f"{i}/{len(codes)} ok={ok} miss={miss} err={err}",
                       flush=True)
     print(f"DONE ok={ok} miss={miss} err={err}", flush=True)
-    return 0 if err == 0 else 1
+    # 部分失败不能报成功（审查 P2）：列表分页未确认、抓取异常、或过多
+    # 板块 miss（>3，容忍个别无成分股的板块）都按失败退出。
+    return 0 if (err == 0 and not _incomplete and miss <= 3) else 1
 
 
 if __name__ == "__main__":

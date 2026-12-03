@@ -37,6 +37,33 @@ def _page_fetch(total, per=100):
     return _f, calls
 
 
+# ⓪ with_meta：取全时 complete=True（供调用方区分“取全/未确认”）
+_f, _ = _page_fetch(150)
+_codes, _complete = WM._paged_codes(_f, "m:90+t:2", with_meta=True)
+check(_codes == WM._paged_codes(_f, "m:90+t:2") and _complete is True,
+      "with_meta 的 codes/complete 不一致")
+
+# ⓪b total 缺失：必须翻到短页为止，不能第一页就收工
+def _no_total(pages):
+    calls = []
+
+    def _f(url):
+        calls.append(url)
+        pn = int(url.split("pn=")[1].split("&")[0])
+        rows = pages[pn - 1] if pn <= len(pages) else []
+        return {"data": {"diff": rows}}
+
+    return _f, calls
+
+
+_rows = ([{"f12": f"BK{i:04d}"} for i in range(0, 100)]
+         + [{"f12": f"BK{i:04d}"} for i in range(100, 150)])
+_f, _calls = _no_total([_rows[:100], _rows[100:]])
+_codes, _complete = WM._paged_codes(_f, "m:90+t:2", with_meta=True)
+check(len(_codes) == 150 and _complete is True and len(_calls) == 2,
+      f"total 缺失时未翻到短页：codes={len(_codes)} complete={_complete} "
+      f"calls={len(_calls)}")
+
 # ① 150 个板块（100 + 50）：翻两页、去重、按 total 收工
 _f, _calls = _page_fetch(150)
 _codes = WM._paged_codes(_f, "m:90+t:2")
@@ -89,5 +116,34 @@ check(os.path.getsize(_p2) == 50 and not os.path.exists(_p2 + ".1"),
 
 WM._rotate(os.path.join(_td, "nope.out"), limit=100)   # 不抛异常
 check(True, "不存在的路径应静默")
+
+# ⑦a `--limit` 截断必须在完整性守卫之后（实跑发现：先截断会让
+# `--limit 5` 被当成“列表只有 5 个”而中止，调试路径根本走不通）。
+import ast as _ast2
+import inspect as _inspect2
+_t2 = _ast2.parse(_inspect2.getsource(WM.main))
+_guard_l = [_n.lineno for _n in _ast2.walk(_t2)
+            if isinstance(_n, _ast2.Compare)
+            and any(isinstance(_c, _ast2.Constant) and _c.value == 900
+                    for _c in [_n.left] + list(_n.comparators))]
+_lim_l = [_n.lineno for _n in _ast2.walk(_t2)
+          if isinstance(_n, _ast2.Assign)
+          and isinstance(_n.value, _ast2.Subscript)
+          and isinstance(_n.value.value, _ast2.Name)
+          and _n.value.value.id == "codes"]
+check(_guard_l and _lim_l and min(_guard_l) < min(_lim_l),
+      "`--limit` 截断排在 <900 完整性守卫之前 —— 调试参数会被误判中止")
+
+# ⑦ 维护日志清单：名字与调用两侧都锁住
+check(WM._MAINT_LOGS == ("marketwarm.out", "marketwarm.err",
+                         "marketproxy.out", "marketproxy.err"),
+      f"维护日志清单被改了：{WM._MAINT_LOGS!r}")
+import ast as _ast
+import inspect as _inspect
+_tm = _ast.parse(_inspect.getsource(WM.main))
+_used = {_n.id for _n in _ast.walk(_tm) if isinstance(_n, _ast.Name)}
+check("_MAINT_LOGS" in _used,
+      "main 没使用 `_MAINT_LOGS` —— 轮转清单又变回散落字面量，"
+      "删掉一行没人发现")
 
 print(f"ALL PASS ({_ok} 断言)")

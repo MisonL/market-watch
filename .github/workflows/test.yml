@@ -39,9 +39,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.11 是声明的最低版本（`typing.NotRequired`），
-        # 加上最新稳定版，确保两头都过
-        python-version: ["3.11", "3.13"]
+        # 3.11 是声明的最低版本（`typing.NotRequired`）；
+        # 3.14 是生产实际运行版本（`/usr/local/bin/python3` = 3.14.7，
+        # 2026-12-03 审查 P2），必须进 CI，否则生产解释器行为无覆盖。
+        python-version: ["3.11", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v6
@@ -57,7 +58,7 @@ jobs:
           echo "✅ 全部可编译"
 
       - name: 锚点完整性
-        # 379 条变异体的注入锚必须都能在源码里**逐字**找到。
+        # 411 条变异体的注入锚必须都能在源码里**逐字**找到。
         # 改源码忘了同步锚点 → 全量回归会静默变成"假漏网"，
         # 而这个检查只要 2 秒就能发现。
         run: python tests/test_anchor_integrity.py

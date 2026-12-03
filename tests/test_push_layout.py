@@ -215,8 +215,14 @@ try:
     if _conf_dst and not os.path.isdir(_conf_dst) and os.path.isdir(_conf_src):
         _sh.copytree(_conf_src, _conf_dst)
     _orig_ai = A.ai_analyze
+    _orig_lv = A.M.levels
     try:
         A.ai_analyze = lambda *a, **k: ""          # 强制走兜底模板
+        # ⚠️ 2026-12-03（审查 P1-3）：关键位段会逐个标的真取日K（走
+        # firecrawl 兜底、写生产配额窗口）。本用例只测版式，桩掉 levels。
+        A.M.levels = lambda *a, **k: {
+            "cur": 100.0, "h20": 110.0, "l20": 90.0,
+            "h60": 120.0, "l60": 80.0, "d20h": -9.1, "d20l": 11.1}
         _now = _dt.datetime.combine(_dt.date.today(), _dt.time(9, 18))
         _q = {"1.000001": {"f2": 3840.0, "f3": 0.27},
               "124.HSTECH": {"f2": 4243.0, "f3": -0.15}}
@@ -253,6 +259,7 @@ try:
               "续行中必须存在不带盘前参考价的行 —— 否则本项测不到误报")
     finally:
         A.ai_analyze = _orig_ai
+        A.M.levels = _orig_lv
 
     # ---------- ⑤ 纯函数契约 ----------
     for _f in (A._split_wall_lines, A._drop_dangling_tail):

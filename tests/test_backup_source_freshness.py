@@ -133,9 +133,12 @@ feeds.from_tencent = lambda codes: {codes[0]: {"name": "上证指数", "px": Non
 feeds.from_sina = lambda codes: {codes[0]: {"name": "上证指数", "px": 0}}
 feeds.from_ths = lambda codes: {}
 feeds.from_baidu = lambda codes: {}
+_orig_cj = M.cj
+M.cj = lambda *a, **k: {}      # 不真实探测东财（审查 P1-3）
 try:
     _h = feeds.health()
 finally:
+    M.cj = _orig_cj
     (feeds.from_tencent, feeds.from_sina,
      feeds.from_ths, feeds.from_baidu) = _orig_t, _orig_s, _orig_h, _orig_b
 

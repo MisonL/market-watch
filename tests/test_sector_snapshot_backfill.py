@@ -142,4 +142,40 @@ try:
 finally:
     A._cfg_items = _saved_cfg
 
+# ⑥ 接线（AST）：补齐/时点标注必须真的在渲染链路上被调用。
+# 纯函数用例全绿、但调用处被删掉/注释掉时，用户看到的仍是「数据暂缺」——
+# 2026-12-03 审查的 M17/M18 就是这个形态。
+import ast as _ast
+_asrc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "..", "src", "analyze.py"), encoding="utf-8").read()
+_at = _ast.parse(_asrc)
+
+
+def _fn_calls(_name):
+    _fn = next((_n for _n in _at.body if isinstance(_n, _ast.FunctionDef)
+                and _n.name == _name), None)
+    return _fn, ([] if _fn is None else [
+        _n.lineno for _n in _ast.walk(_fn)
+        if isinstance(_n, _ast.Call)
+        and (isinstance(_n.func, _ast.Name)
+             and _n.func.id in ("_fill_sectors_from_today_snapshot",
+                                "_ensure_sector_gap", "produce_text")
+             or isinstance(_n.func, _ast.Attribute)
+             and _n.func.attr in ("_fill_sectors_from_today_snapshot",
+                                  "_ensure_sector_gap", "produce_text"))])
+
+
+_run_fn, _run_calls = _fn_calls("_run_after_inflight")
+check(_run_fn is not None, "analyze.py 里找不到 _run_after_inflight")
+_run_src = _ast.unparse(_run_fn) if _run_fn is not None else ""
+check("_fill_sectors_from_today_snapshot" in _run_src,
+      "渲染前没有调用 `_fill_sectors_from_today_snapshot` —— "
+      "补齐逻辑成了死代码，缺板块时仍写「数据暂缺」")
+_pt_fn, _pt_calls = _fn_calls("produce_text")
+check(_pt_fn is not None, "analyze.py 里找不到 produce_text")
+_pt_src = _ast.unparse(_pt_fn) if _pt_fn is not None else ""
+check("_ensure_sector_gap" in _pt_src,
+      "produce_text 没有调用 `_ensure_sector_gap` —— "
+      "用旧快照补出来的板块行不会标数据时点")
+
 print(f"ALL PASS ({_ok} 断言)")

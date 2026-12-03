@@ -460,16 +460,21 @@ def _delivery_day_pick(rows, today):
     没有任何可用记录时返回 `(None, None)`。
 
     规则：
-      · 当日有轮次带 `ai_ms` 或 `ai_fallback` -> 当日；
-      · 否则取最近一个带这两者的更早日期（周末/节假日/停摆日没有
-        “真调 AI”记录，自然被跳过）；
+      · 当日有轮次带 `ai_ms` / `ai_fallback` / `status=error` -> 当日；
+      · 否则取最近一个带这三者的更早日期（周末/节假日/停摆日没有
+        “真调 AI/错误”记录，自然被跳过）；
       · 都找不到（全新部署）-> None。
     """
     _ai_days = set()
     for _r in rows:
         if not isinstance(_r, dict):
             continue                         # 标量行不能 .get
-        if not (_r.get("ai_ms") or _r.get("ai_fallback")):
+        # ⚠️ 2026-12-03（审查 P2）：**error 行也算“有轮次”**。某日
+        # analyze 每轮都在 AI 之前崩溃（没有 ai_ms/ai_fallback），只按 AI
+        # 轮次选日会跳过它 → ①a 报“最近交易日无 error”，当天的几十轮
+        # error 一条都不出现。error 行是“这天有活动且需要报告”的最强信号。
+        if not (_r.get("ai_ms") or _r.get("ai_fallback")
+                or _r.get("status") == "error"):
             continue
         _d = str(_r.get("t", ""))[:10]
         if len(_d) == 10:
@@ -1142,6 +1147,9 @@ def _snap_stubs():
                                     # 临时把 PROXY 置空/置值（测"未配代理"与
                                     # "配代理"两种语义），必须登记进名单。
                                     "PROXY",
+                                    # 2026-12-03：[取数全局上限] 的兜底探针
+                                    # 桩掉它，防真实云端调用/写生产用量。
+                                    "keenable_json",
                                     "PENDING", "DCACHE_FILE", "DEAD_HOST_FILE",
                                     "_FC_FAIL_FILE", "_PERM_DEAD_LOG_FILE",
                                     "_LEVELS_NONE_FILE",
@@ -3231,18 +3239,17 @@ def _main(ok_all):
         _unverified[0] += 1
         print(f"  ❌ {e}"); ok_all = False
 
-    # 1e9) 代理冷却期内**也要计一次失败**
+    # 1e9) 代理冷却期内**不得**再 bump（2026-12-03 审查 P1 改语义）
     #
-    # `proxy_get()` 在 `time.time() < _proxy_fail_get(_hk)` 时直接
-    # `_proxy_fail_bump(_hk)` 后 `return None`。
-    # 若只 `return None` 不计数：冷却到期时计数已经归零，
-    # 黑洞主机每 600s 又能重付一轮 20s —— **永远不会被彻底隔离**。
+    # `proxy_get()` 命中冷却分支时只 `return None`。原先还会
+    # `_proxy_fail_bump(_hk)`，而 bump 把 `until` 推到 `now + 600s`；
+    # analyze/collect 每 300s 一轮，间隔永远小于 600s —— 一次抖动武装
+    # 冷却后，只要还有流量就**永不自然过期**（实测 600→900→1200），
+    # 冷却期内又不发真实请求，隧道恢复也无从发现。
+    # 计数保留在文件里，到期后的第一次真实失败再累计/续期，成功则清零。
     #
-    # ⚠ 与变异体 `proxy-cooldown-gate-removed`（整个闸门删掉）**不同**：
-    # 那条靠「顶层 `_proxy_fail_get()` 无任何引用」的源码判据就能抓；
-    # 本条闸门还在、引用还在，只是**冷却分支里少了一次计数**。
-    # `[实测]` `grep -c 'proxy_fail_bump'` = 0 → 本项无断言，
-    # 变异体 `proxy-cooldown-no-count-while-cooling` 报「漏网」。
+    # 与变异体 `proxy-cooldown-gate-removed`（整个闸门删掉）不同：本条
+    # 闸门还在、引用还在，只是**冷却分支里多了一次 bump**。
     try:
         _src_px = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     "marketlib.py"), encoding="utf-8").read()
@@ -3251,37 +3258,35 @@ def _main(ok_all):
         if _i_px < 0:
             _bad_px.append("找不到代理冷却分支（本项未生效）")
         else:
-            # 取该分支后 200 字符，必须含计数调用
-            _seg_px = _src_px[_i_px:_i_px + 200]
-            if "_proxy_fail_bump(_hk)" not in _seg_px:
-                _bad_px.append("冷却期内也要计失败 —— "
-                               "`_proxy_fail_bump(_hk)` 不在冷却分支里，"
-                               "冷却到期时计数已归零，"
-                               "黑洞主机每 600s 重付一轮")
+            # 取该分支后 300 字符：不得含 bump，且必须直接返回 None
+            _seg_px = _src_px[_i_px:_i_px + 300]
+            if "_proxy_fail_bump(_hk)" in _seg_px:
+                _bad_px.append("冷却期内仍在 bump —— 会把 until 续到 "
+                               "now+600，300s/轮的请求会让代理永不恢复")
+            if "return None" not in _seg_px:
+                _bad_px.append("冷却分支没有直接返回 None（会继续发请求）")
         if _bad_px:
             for _x in _bad_px:
-                print(f"  ❌ 代理冷却计数失效: {_x}")
+                print(f"  ❌ 代理冷却续期守卫失效: {_x}")
             ok_all = False
         else:
-            print("  ✅ 代理冷却：冷却期内仍计失败 "
-                  "→ 黑洞主机能被彻底隔离（源码断言）")
+            print("  ✅ 代理冷却：跳过不续期（到期后由真实请求决定恢复）")
     except Exception as _epx_:
         _unverified[0] += 1
         print(f"  ⚠️  代理冷却计数断言未跑成（本项未验证）:"
               f"{type(_epx_).__name__}: {_epx_}")
 
-    # 1e9) 代理冷却期内**也要计一次失败**
+    # 1e9) 代理冷却期内**不得**再 bump（2026-12-03 审查 P1 改语义）
     #
-    # `proxy_get()` 在 `time.time() < _proxy_fail_get(_hk)` 时直接
-    # `_proxy_fail_bump(_hk)` 后 `return None`。
-    # 若只 `return None` 不计数：冷却到期时计数已经归零，
-    # 黑洞主机每 600s 又能重付一轮 20s —— **永远不会被彻底隔离**。
+    # `proxy_get()` 命中冷却分支时只 `return None`。原先还会
+    # `_proxy_fail_bump(_hk)`，而 bump 把 `until` 推到 `now + 600s`；
+    # analyze/collect 每 300s 一轮，间隔永远小于 600s —— 一次抖动武装
+    # 冷却后，只要还有流量就**永不自然过期**（实测 600→900→1200），
+    # 冷却期内又不发真实请求，隧道恢复也无从发现。
+    # 计数保留在文件里，到期后的第一次真实失败再累计/续期，成功则清零。
     #
-    # ⚠ 与变异体 `proxy-cooldown-gate-removed`（整个闸门删掉）**不同**：
-    # 那条靠「顶层 `_proxy_fail_get()` 无任何引用」的源码判据就能抓；
-    # 本条闸门还在、引用还在，只是**冷却分支里少了一次计数**。
-    # `[实测]` `grep -c 'proxy_fail_bump'` = 0 → 本项无断言，
-    # 变异体 `proxy-cooldown-no-count-while-cooling` 报「漏网」。
+    # 与变异体 `proxy-cooldown-gate-removed`（整个闸门删掉）不同：本条
+    # 闸门还在、引用还在，只是**冷却分支里多了一次 bump**。
     try:
         _src_px = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     "marketlib.py"), encoding="utf-8").read()
@@ -3290,19 +3295,18 @@ def _main(ok_all):
         if _i_px < 0:
             _bad_px.append("找不到代理冷却分支（本项未生效）")
         else:
-            _seg_px = _src_px[_i_px:_i_px + 200]
-            if "_proxy_fail_bump(_hk)" not in _seg_px:
-                _bad_px.append("冷却期内也要计失败 —— "
-                               "`_proxy_fail_bump(_hk)` 不在冷却分支里，"
-                               "冷却到期时计数已归零，"
-                               "黑洞主机每 600s 重付一轮")
+            _seg_px = _src_px[_i_px:_i_px + 300]
+            if "_proxy_fail_bump(_hk)" in _seg_px:
+                _bad_px.append("冷却期内仍在 bump —— 会把 until 续到 "
+                               "now+600，300s/轮的请求会让代理永不恢复")
+            if "return None" not in _seg_px:
+                _bad_px.append("冷却分支没有直接返回 None（会继续发请求）")
         if _bad_px:
             for _x in _bad_px:
-                print(f"  ❌ 代理冷却计数失效: {_x}")
+                print(f"  ❌ 代理冷却续期守卫失效: {_x}")
             ok_all = False
         else:
-            print("  ✅ 代理冷却：冷却期内仍计失败 "
-                  "→ 黑洞主机能被彻底隔离（源码断言）")
+            print("  ✅ 代理冷却：跳过不续期（到期后由真实请求决定恢复）")
     except Exception as _epx_:
         _unverified[0] += 1
         print(f"  ⚠️  代理冷却计数断言未跑成（本项未验证）:"
@@ -7724,15 +7728,26 @@ def _main(ok_all):
             _mem_ttl = 7 * 86400
         _exp = [p for p in _mfs
                 if _nowm - os.path.getmtime(p) > _mem_ttl]
+        _newest_age = ((_nowm - max(os.path.getmtime(p) for p in _mfs))
+                       if _mfs else None)
         if not _mfs:
-            _unverified[0] += 1
-            print("  ⚠️  成分股缓存为空（本项未验证）—— 热点榜会以子集运行；"
+            # 空缓存 = 预热从未成功或目录被清：热点榜只能按子集运行。
+            # 这是**可行动**的维护故障，置红（rc=1 → webhook），不能只
+            # 打 ⚠️ —— 否则 warm 任务某天失效永远没人知道（审查 P1）。
+            print("  ❌ 成分股缓存为空 —— 热点榜会以子集运行；"
                   "跑 `python3 tools/warm_members.py` 预热")
+            ok_all = False
+        elif _newest_age is not None and _newest_age > 3 * 86400:
+            # 每日 08:30 都会跑 warm；最新一份超过 3 天说明维护任务已失效。
+            print(f"  ❌ 成分股缓存最新一份已是 "
+                  f"{_newest_age / 86400:.1f} 天前 —— 预热任务可能失效；"
+                  f"跑 `python3 tools/warm_members.py`")
+            ok_all = False
         elif len(_exp) > len(_mfs) // 2:
             _unverified[0] += 1
             print(f"  ⚠️  成分股缓存 {len(_exp)}/{len(_mfs)} 已过期"
-                  f"（>7 天，本项未验证）—— 热点榜会以子集运行；"
-                  f"跑 `python3 tools/warm_members.py`")
+                  f"（>{_mem_ttl / 86400:.0f} 天，本项未验证）—— "
+                  f"热点榜会以子集运行；跑 `python3 tools/warm_members.py`")
         else:
             _ageh = (_nowm - max(os.path.getmtime(p) for p in _mfs)) / 3600
             print(f"  ✅ 成分股缓存 {len(_mfs)} 个，过期 {len(_exp)} 个"
@@ -12616,15 +12631,21 @@ def _main(ok_all):
         # 整轮 300s、AI 一分钱没拿到。用**钳制**而非跳过 —— firecrawl
         # 成功率约 24%（12 成功 / 50 次），一刀切会白丢这部分。
         try:
-            _svb = (_M5.proxy_json, _M5.firecrawl_json, _M5.log,
-                    _M5._daily_log_once, _M5.PERMANENTLY_DEAD)
+            _svb = (_M5.proxy_json, _M5.firecrawl_json, _M5.keenable_json,
+                    _M5.log, _M5._daily_log_once, _M5.PERMANENTLY_DEAD)
             try:
                 def _cap10(left):
                     _c10 = {}
-                    _M5.proxy_json = lambda u, ref=None, timeout=20: (
+                    _M5.proxy_json = lambda u, ref=None, timeout=20, **k: (
                         _c10.__setitem__("p", timeout), None)[1]
-                    _M5.firecrawl_json = lambda u, timeout=90: (
+                    _M5.firecrawl_json = lambda u, timeout=90, **k: (
                         _c10.__setitem__("f", timeout), None)[1]
+                    # ⚠️ 2026-12-03（审查 P1）：必须连第三级也桩掉。只桩
+                    # proxy/firecrawl 时 `_fallback_get` 会真实调用 keenable，
+                    # 每次自检/变异体都发云端请求并写生产用量（全量变异
+                    # 1600~2400 次真实请求）。
+                    _M5.keenable_json = lambda u, timeout=60, **k: (
+                        _c10.__setitem__("k", timeout), None)[1]
                     _M5.log = lambda m, lv=None: None
                     _M5._daily_log_once = lambda *a, **k: None
                     _M5.PERMANENTLY_DEAD = set()
@@ -12661,9 +12682,12 @@ def _main(ok_all):
                     _bad5 += 1
                     print(f"  ❌ 预算耗尽仍发起 firecrawl 云兜底（{_c10}）—— "
                           f"预算外只允许本地代理，不允许云")
+                if "k" in _c10:
+                    _bad5 += 1
+                    print(f"  ❌ 预算耗尽仍发起 keenable 云兜底（{_c10}）")
             finally:
-                (_M5.proxy_json, _M5.firecrawl_json, _M5.log,
-                 _M5._daily_log_once, _M5.PERMANENTLY_DEAD) = _svb
+                (_M5.proxy_json, _M5.firecrawl_json, _M5.keenable_json,
+                 _M5.log, _M5._daily_log_once, _M5.PERMANENTLY_DEAD) = _svb
         except Exception as _e10:
             _bad5 += 1
             print(f"  ❌ 兜底钳制判据异常: {_e10}")
@@ -17856,6 +17880,12 @@ def _main(ok_all):
         _err_note_dl = ""
         if _ddl_day is None:
             _n_err_dl = -1             # -1 = 无法判定（无流水/读取失败）
+            # 原先这里只是 pass —— 没有可用报告日时一行不打、也不计
+            # “未验证”，结论行会声称全部已验证。诚实计数并点名原因。
+            _unverified[0] += 1
+            print("  ℹ️  异常轮次：无可用 analyze 流水（本项未验证）"
+                  + ("—— runs.jsonl 缺失" if not os.path.exists(_runs_dl)
+                     else "—— 流水里没有 AI/error 轮次"))
         else:
             for _r_dl in _rows_dl:
                 if str(_r_dl.get("t", ""))[:10] != _ddl_day:
@@ -18477,7 +18507,11 @@ def _main(ok_all):
                               ("_push_kinds_today", 2),
                               ("_nowebhook_masked", 2),
                               ("_ai_fallback_verdict", 2),
-                              ("_ai_stall_split", 2)):
+                              ("_ai_stall_split", 2),
+                              # 报告日选择只有 1 个生产调用点（无本节自测）。
+                              # 调用被换成固定日期时，纯函数用例仍全绿 ——
+                              # 2026-12-03 审查的 M3 就是这个形态。
+                              ("_delivery_day_pick", 1)):
                 _c = _dlp_calls.count(_fn)
                 if _c < _min:
                     _dlp_bad.append(

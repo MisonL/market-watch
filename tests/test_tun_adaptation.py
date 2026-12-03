@@ -92,7 +92,7 @@ try:
     M._site_strike("https://push2.eastmoney.com")
     M._site_strike("https://push2delay.eastmoney.com")
     check(M._site_down("https://push2.eastmoney.com"), "前置条件：HTTPS 桶应为不可达")
-    M.proxy_json = lambda url, ref=None, timeout=None: {
+    M.proxy_json = lambda url, ref=None, timeout=None, **kw: {
         "data": {"diff": [{"f2": 3500.0}]}}
     _d = M._fallback_get("https://push2.eastmoney.com/api/qt/x",
                          host="push2.eastmoney.com")

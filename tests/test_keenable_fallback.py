@@ -89,16 +89,53 @@ try:
           and int(_av[_av.index("--max-chars") + 1]) >= 100000,
           "argv 的 --max-chars 太小，大页 clist 会被截断成非法 JSON")
 
+    # ①b CLI 定位不依赖 PATH（launchd 默认 PATH 不含 /usr/local/bin）
+    _td_cli = tempfile.mkdtemp(prefix="mw_cli_")
+    _bin_cli = os.path.join(_td_cli, "kc-test-bin")
+    with open(_bin_cli, "w", encoding="utf-8") as _f:
+        _f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(_bin_cli, 0o755)
+    check(M._which_cli("kc-test-bin", ()) == "",
+          "不存在的 CLI 被解析出了路径")
+    check(M._which_cli("kc-test-bin", (_td_cli,)) == _bin_cli,
+          "常见安装目录兜底没生效 —— launchd 里会找不到 keenable")
+
     # ② 成功：content 原样返回，计数清零
     _reset_state()
+    # 断言**实际执行**的 argv，而不只是 `_keenable_argv()` 的返回值 ——
+    # 否则把调用处换成一条裸命令（丢 --max-age-hours 0）测试仍绿。
+    _sink = []
     _stub_exec(0, json.dumps({"content": '{"rc":0,"data":{"diff":[1]}}',
-                              "url": "u"}))
+                              "url": "u"}), sink=_sink)
     _got = M.keenable_get("http://x/y")
+    check(_sink and _sink[0][0] == M._keenable_argv("http://x/y"),
+          "keenable_get 没把 `_keenable_argv()` 的结果交给执行器 —— "
+          f"实际 argv={_sink[0][0] if _sink else None}")
+    check(all("--max-age-hours" in _a and "0" in _a
+              for _a, _t in _sink),
+          "实际执行的 argv 丢了 `--max-age-hours 0`（会吃云端缓存）")
     check(_got == '{"rc":0,"data":{"diff":[1]}}',
           f"keenable_get 没返回 content 原文: {_got!r}")
     _d = M.keenable_json("http://x/y")
     check(_d == {"rc": 0, "data": {"diff": [1]}},
           f"keenable_json 解析错误: {_d!r}")
+
+    # ③a 探针失败**不得**写生产冷却（审查 P2-1）：自检的逐台探测
+    # 在盘中不能把生产兜底按停；真实请求失败才记账。
+    _reset_state()
+    _stub_exec(6, '{"error":"boom","type":"channel_down"}', 'error: boom')
+    _orig_kb = M._kc_fail_bump
+    _kb = []
+    M._kc_fail_bump = lambda *a, **k: (_kb.append(1), (120, 1))[1]
+    try:
+        check(M.keenable_get("http://x/probe", probe=True) is None,
+              "探针失败应返回 None")
+        check(not _kb, "probe=True 仍写生产 keenable 冷却 —— "
+              "自检探针会在盘中按停兜底")
+        M.keenable_get("http://x/real")
+        check(len(_kb) == 1, f"非探针失败应记账一次，实得 {len(_kb)} 次")
+    finally:
+        M._kc_fail_bump = _orig_kb
 
     # ③ 失败：rc!=0（stderr 是错误 JSON）-> None + 递增冷却（落盘）
     _reset_state()
@@ -129,6 +166,19 @@ try:
           or float(json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
                    .get("until") or 0) <= time.time(),
           "target_error 武装了 provider 级冷却 —— 同轮后续 URL 会被挡掉")
+    # 只带 code、没有 type 的 target_unreachable 也必须按 per-URL 处理
+    _reset_state()
+    _sink = []
+    _stub_exec(6, '{"error":"Bad gateway","code":"target_unreachable"}',
+               'error: Bad gateway', sink=_sink)
+    check(M.keenable_get("http://x/y") is None and len(_sink) == 2,
+          f"code=target_unreachable（无 type）未按 target 处理/未重试，"
+          f"实际调用 {len(_sink)} 次")
+    check(not os.path.exists(M._KC_FAIL_FILE)
+          or float(json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+                   .get("until") or 0) <= time.time(),
+          "code=target_unreachable 武装了通道冷却")
+
     # 通道级失败（鉴权）不重试、且要记账冷却
     _reset_state()
     _sink = []

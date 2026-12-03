@@ -113,6 +113,20 @@ try:
           "URL 必须原样作为最后一个参数（不要用 `&_cb=` 破缓存）：\n"
           f"    期望 {URL!r}\n    实得 {cmd[-1]!r}")
 
+    # ---------- ③b 探针失败不得写生产冷却（审查 P2-1） ----------
+    _bumps = []
+    _orig_bump = M._fc_fail_bump
+    M._fc_fail_bump = lambda *a, **k: (_bumps.append(1), (60, 1))[1]
+    try:
+        subprocess.run = lambda *a, **k: _R("", "boom", 1)
+        check(M.firecrawl_get(URL, probe=True) is None, "探针失败应返回 None")
+        check(not _bumps, "probe=True 仍写生产 firecrawl 冷却")
+        M.firecrawl_get(URL)
+        check(len(_bumps) == 1, f"非探针失败应记账一次，实得 {len(_bumps)} 次")
+    finally:
+        M._fc_fail_bump = _orig_bump
+    subprocess.run = _run          # 恢复成功桩，后面的 argv 断言继续用
+
     # ---------- ④其余参数不许被顺手改坏 ----------
     check(cmd[0] == sys.executable and cmd[1] == sys.executable,
           f"node/cli 前缀被改了：{cmd[:2]}")

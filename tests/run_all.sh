@@ -196,11 +196,16 @@ _run_one() {
         # ⚠️ 超时的退出码会是 124（coreutils 约定）。不能把它与"断言失败"
         # 混为一谈 —— 见下方汇总处对 124 的专门说明。
         if [ -n "$_TIMEOUT_BIN" ]; then
-            MW_DIR="$_d" PYTHONDONTWRITEBYTECODE=1 \
+            # ⚠️ 2026-12-03（审查 P1）：firecrawl 的配额窗口是**全局**文件
+            # （账号级），必须给每个用例指向沙箱 —— 否则测试/变异回归会
+            # 真实占用生产窗口（实测 9 次/套件，变异全量成百上千次）。
+            MW_DIR="$_d" MW_FC_PACE_FILE="$_d/firecrawl_pace.json" \
+                PYTHONDONTWRITEBYTECODE=1 \
                 "$_TIMEOUT_BIN" $_TO_KILL "$_TEST_TIMEOUT" "$_py" -B "$_t" \
                 > "$_TMPDIR/$_base.out" 2>&1
         else
-            MW_DIR="$_d" PYTHONDONTWRITEBYTECODE=1 \
+            MW_DIR="$_d" MW_FC_PACE_FILE="$_d/firecrawl_pace.json" \
+                PYTHONDONTWRITEBYTECODE=1 \
                 "$_SYS_PY" -B -c "$_PY_TIMEOUT" "$_TEST_TIMEOUT" \
                 "$_py" -B "$_t" > "$_TMPDIR/$_base.out" 2>&1
         fi
@@ -225,6 +230,13 @@ if [ "$_n_total" -eq 0 ]; then
     # 2026-12-03：空队列曾打印「通过 0 / 跳过 0 / 失败 0」并 exit 0，
     # CI 的 rc==0 分支直接报 ✅ —— 典型的"空跑当全绿"。
     echo "❌ tests/*.py 为空（目录不存在/被改名）—— 没有跑任何测试，判失败"
+    exit 2
+fi
+# ⚠️ 2026-12-03（审查 P2-10）：用例数量下限。删除/改名一个测试文件后，
+# 其余仍然全绿、汇总照样“通过 N”，CI 看不出少验了什么。改测试时同步改这里。
+_MIN_TESTS=119
+if [ "$_n_total" -lt "$_MIN_TESTS" ]; then
+    echo "❌ 只收集到 $_n_total 个用例（下限 $_MIN_TESTS）—— tests/*.py 被删/改名/漏跑"
     exit 2
 fi
 _n_dispatched=0
