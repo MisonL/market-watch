@@ -10,5 +10,7 @@
  "poll_seconds": 300,
  "market_open": "09:30",
  "market_close": "15:00",
- "quiet_after": "14:50"
+ "quiet_after": "14:50",
+ "_note_8": "代理兜底（可选）：填 http:// 或 socks5h:// 地址。fake-IP/TUN 宿主机必须用 socks5h://（本机解析出 198.18.x 时会交给代理解析）。环境变量 MW_PROXY 优先；改本文件后下一轮取数进程自动生效。",
+ "proxy": ""
 }

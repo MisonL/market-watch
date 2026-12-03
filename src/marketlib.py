@@ -2718,6 +2718,14 @@ def _proxy_fail_bump(host=""):
             _atomic_write_json(_PROXY_FAIL_FILE, _d)
     except Exception:
         pass
+    # ⚠️ 2026-12-03：连续失败到阈值（真正武装冷却）时留痕。原先空响应
+    # 失败是**静默**的 —— 隧道挂掉后 app 会悄悄退回云端兜底（计费），
+    # 而 watch.log 里没有任何信号。按日去重，避免冷却期内每次 skip 刷屏。
+    if _n_new >= PROXY_FAIL_THRESHOLD and _cool > 0:
+        _daily_log_once(f"proxyfail-{host}", "proxyfail",
+                        f"代理连续失败 {_n_new} 次（{host or '未知目标'}）"
+                        f"—— 冷却 {int(PROXY_COOLDOWN)}s；"
+                        f"检查 MW_PROXY / SSH 隧道是否存活")
     return _cool
 
 

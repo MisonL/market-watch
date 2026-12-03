@@ -151,4 +151,25 @@ finally:
     M.firecrawl_json = _orig_fj
     M.set_data_deadline(None)
 
+# ⑥ 代理连续失败到阈值要留痕（冷却生效时，watch.log 能看到"隧道挂了"）
+_orig_log = M.log
+_orig_daily = M._daily_log_once
+try:
+    try:
+        os.remove(M._PROXY_FAIL_FILE)
+    except FileNotFoundError:
+        pass
+    _msgs = []
+    M.log = lambda msg, lv=None: _msgs.append(str(msg))
+    M._daily_log_once = lambda host, key, msg: _msgs.append(str(msg))
+    for _ in range(M.PROXY_FAIL_THRESHOLD):
+        M._proxy_fail_bump("px.example")
+    check(any("代理连续失败" in m for m in _msgs),
+          "代理连续失败到阈值仍无日志 —— 隧道挂掉只会悄悄退回云端计费")
+    _n = sum(1 for m in _msgs if "代理连续失败" in m)
+    check(_n == 1, f"阈值日志重复了 {_n} 次（应按日/按次只留一条）")
+finally:
+    M.log = _orig_log
+    M._daily_log_once = _orig_daily
+
 print(f"ALL PASS ({_ok} 断言)")
