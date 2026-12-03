@@ -20,6 +20,9 @@ _acquire_lock() {
 }
 _acquire_lock
 trap 'rm -rf "$_LOCKDIR" 2>/dev/null' EXIT
+# 上一轮的失败现场不能留到下一轮：否则本地看 tests/*.log 会误以为是
+# 刚失败的（GI 上传产物同理）。每个用例只在失败时重写自己的 log。
+rm -f tests/*.log
 # 统一测试运行器 —— 2026-11-08 加，2026-11-17 加并行执行。
 #
 # ## 它解决什么问题

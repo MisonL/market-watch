@@ -68,4 +68,26 @@ def _bad(url):
 
 check(WM._paged_codes(_bad, "m:90+t:2") == ["BK9"], "坏行未跳过")
 
+# ⑥ 日志轮转：超限 copy+原地截断，未超限不动
+import tempfile as _tf
+_td = _tf.mkdtemp(prefix="mw_rot_")
+_p = os.path.join(_td, "x.out")
+with open(_p, "wb") as f:
+    f.write(b"A" * 200)
+WM._rotate(_p, limit=100)
+check(os.path.getsize(_p) == 0, "超限日志未被原地截断（launchd fd 会继续写旧 inode）")
+check(os.path.exists(_p + ".1") and os.path.getsize(_p + ".1") == 200,
+      "超限日志没有先 copy 到 .1（顺序错了会在两步之间丢数据）")
+check((os.stat(_p + ".1").st_mode & 0o777) == 0o600, ".1 的权限不是 600")
+
+_p2 = os.path.join(_td, "y.out")
+with open(_p2, "wb") as f:
+    f.write(b"B" * 50)
+WM._rotate(_p2, limit=100)
+check(os.path.getsize(_p2) == 50 and not os.path.exists(_p2 + ".1"),
+      "未超限的日志被轮转了 —— 会白丢历史")
+
+WM._rotate(os.path.join(_td, "nope.out"), limit=100)   # 不抛异常
+check(True, "不存在的路径应静默")
+
 print(f"ALL PASS ({_ok} 断言)")

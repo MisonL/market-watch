@@ -28,10 +28,40 @@ rate、daily 等）都写在临时 `MW_DIR` 沙箱里 —— 预热不改变生�
 import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _rotate(path, limit=512 * 1024):
+    """launchd 重定向日志的单代轮转：**copy + 原地截断**。
+
+    与 marketlib.rotate_logs 同一理由：launchd 在 exec 前持有 O_APPEND 的
+    fd，`os.replace` 会让后续输出继续写进 `.1`、原路径消失。copy 后截断
+    同一 inode，fd 仍有效。只处理超过 limit 的文件。
+    """
+    try:
+        if not (os.path.exists(path) and os.path.getsize(path) > limit):
+            return
+        sys.stdout.flush()
+        sys.stderr.flush()
+        with open(path, "rb") as src, open(path + ".1", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        try:
+            os.chmod(path + ".1", 0o600)
+        except Exception:
+            pass
+        with open(path, "r+b") as f:
+            f.truncate(0)
+        for _fd in (1, 2):
+            try:
+                os.lseek(_fd, 0, os.SEEK_END)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _paged_codes(fetch, fs, max_pn=20, pz=100):
@@ -65,6 +95,12 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=0,
                     help="只预热前 N 个板块（0 = 全部，调试用）")
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
+
+    # 维护任务（本预热任务 + SSH 隧道）的 launchd 日志没有 app 脚本轮转，
+    # 由本工具每天跑的时候顺手做一次单代轮转（阈值 512KB，与 selfcheck 同）。
+    for _n in ("marketwarm.out", "marketwarm.err",
+               "marketproxy.out", "marketproxy.err"):
+        _rotate(os.path.join(_ROOT, "logs", _n))
 
     # 沙箱：除 members 缓存外，不碰生产运行状态
     os.environ["MW_DIR"] = tempfile.mkdtemp(prefix="mw_warmer_")

@@ -7714,8 +7714,16 @@ def _main(ok_all):
             _mfs = [os.path.join(_memdir, f)
                     for f in os.listdir(_memdir) if f.endswith(".json")]
         _nowm = time.time()
+        # ⚠️ TTL 的**唯一真值**在 hot.MEMBERS_TTL（app 的缓存过期判据）。
+        # 这里抄字面量的话，改 TTL 时自检会与真实行为分叉；import 失败
+        # （诊断脚本不该因它崩）才退回同值常量。
+        try:
+            import hot as _hot_mem
+            _mem_ttl = float(_hot_mem.MEMBERS_TTL)
+        except Exception:
+            _mem_ttl = 7 * 86400
         _exp = [p for p in _mfs
-                if _nowm - os.path.getmtime(p) > 7 * 86400]
+                if _nowm - os.path.getmtime(p) > _mem_ttl]
         if not _mfs:
             _unverified[0] += 1
             print("  ⚠️  成分股缓存为空（本项未验证）—— 热点榜会以子集运行；"
