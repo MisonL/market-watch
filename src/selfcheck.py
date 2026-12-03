@@ -19596,6 +19596,14 @@ def _main(ok_all):
                 print(f"  ❌ {_fn}: 指向的脚本不存在 {_script}")
                 ok_all = False
                 continue
+            # ⚠️ 2026-12-03：`tools/` 下的维护脚本（成分股每日预热）不参与
+            # harden/rotate 对账 —— 它的 stdout 只有每日几行进度，launchd
+            # 日志靠 plist 的 Umask(63) 保证 600；没有轮转需求。
+            _tools3c = os.path.join(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))), "tools") + os.sep
+            if os.path.abspath(_fp3c).startswith(_tools3c):
+                print(f"  ✅ {_fn}: 维护脚本（tools/），不参与日志轮转对账")
+                continue
             try:
                 _src3c = open(_fp3c, encoding="utf-8").read()
             except Exception as _e3c:
