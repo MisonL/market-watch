@@ -26,10 +26,17 @@ def _killpg(p, grace: float = 10.0) -> None:
     当天**静默跳过**（下一小时重试的承诺落空）。grace 后仍不退说明它
     卡死了，SIGKILL 兜底（标记留着比进程泄漏可控 —— 超时本身就会记 ERR）。
     """
+    # ⚠️ 2026-12-03（Codex P1）：**必须先把 pgid 存下来**。`os.getpgid(p.pid)`
+    # 在 leader 已退出后抛 ESRCH；下面第二刀如果重新求值，就会永远发不出去，
+    # 忽略 SIGTERM 的孙进程（claude CLI/子 agent）继续写 plan.md/pushes。
     try:
-        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        _pgid = os.getpgid(p.pid)
     except (ProcessLookupError, PermissionError, OSError):
         return
+    try:
+        os.killpg(_pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
     _t0 = time.time()
     # ⚠️⚠️2026-11-21（P2）：**leader退出不等于整组退出**。
     #原写法 leader一退就 return，于是组里那些"忽略SIGTERM"的孙进程
@@ -44,9 +51,10 @@ def _killpg(p, grace: float = 10.0) -> None:
             _leader_gone = True
             break
         time.sleep(0.2)
-    #无论 leader是否已退，都对**整组**补一刀；组不存在时忽略 ESRCH。
+    #无论 leader是否已退，都对**整组**补一刀；用缓存的 pgid —— 重新
+    # `os.getpgid(p.pid)` 会在 leader 已退出时抛 ESRCH，第二刀永远不发。
     try:
-        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        os.killpg(_pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
     _ = _leader_gone #仅用于说明 leader早退是正常路径，不参与判断
@@ -173,6 +181,16 @@ except Exception as _e:
 if _rc != 0:
     # 任务失败时 agent 内部已回滚当日标记（见 mw_agent run()），17:55 前的
     # 下一轮 hourly 会自动重试；这里只负责让失败在 watch.log 可见。
-    M.log(f"agent 本轮失败 rc={_rc} —— 详见 agent.err"
-          f"（当日标记已回滚，下一小时重试）", "ERR")
+    # ⚠️ 2026-12-03（Codex P1）：回滚是 agent 侧做的，**不能无条件宣称已回滚**
+    # —— 硬上界 os._exit 曾绕过回滚。落日志前核对标记是否真的不在了。
+    _mw = os.environ.get("MW_DIR")
+    _marker = (os.path.join(_mw, "agent", "state", "last_run.json")
+               if _mw else os.path.join(_agent, "state", "last_run.json"))
+    if os.path.exists(_marker):
+        M.log(f"agent 本轮失败 rc={_rc} —— 详见 agent.err"
+              f"（⚠️ 当日标记未回滚：{_marker}；17:55 前的重试轮会被闸门挡住，"
+              f"需手动删除该文件）", "ERR")
+    else:
+        M.log(f"agent 本轮失败 rc={_rc} —— 详见 agent.err"
+              f"（当日标记已回滚，下一小时重试）", "ERR")
 sys.exit(_rc)

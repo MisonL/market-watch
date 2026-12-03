@@ -36,7 +36,17 @@ AGENT_DIR = os.path.dirname(os.path.dirname(PKG_DIR))           # ~/.market-watc
 # 生产目录**（plan.md / sectors.json / history/pushes.jsonl / agent/state），
 # 而这正是本项目"所有测试走 MW_DIR 沙箱"纪律的**唯一失效点**。agent/run.py
 # 由 launchd 拉起时环境干净、MW_DIR 未设 → 仍推导出生产根，行为不变。
-MW_DIR = os.environ.get("MW_DIR") or os.path.dirname(AGENT_DIR)  # ~/.market-watch
+# ⚠️⚠️ 2026-12-03（Codex P1）：空字符串必须 **fail-closed**。原写
+# `os.environ.get("MW_DIR") or 生产根`，`MW_DIR=`（mktemp 失败/变量为空）
+# 被 `or` 静默吞掉 → agent 把 memory/plan/pushes 写进生产根，绕过整个
+# 沙箱纪律。与 `src/paths.py` 的空值拒绝启动同口径。
+_MW_ENV = os.environ.get("MW_DIR")
+if _MW_ENV is not None and not _MW_ENV.strip():
+    raise SystemExit(
+        "mw_agent: MW_DIR 为空字符串 —— 疑似沙箱变量没取到值；为避免写穿"
+        "生产根，拒绝启动。unset 它或给一个非空路径。")
+MW_DIR = (_MW_ENV if _MW_ENV is not None
+          else os.path.dirname(AGENT_DIR))                 # ~/.market-watch
 
 # ⚠️⚠️ 主系统根（marketlib.py / analyze.py 所在）必须进 sys.path。
 # 生产调用链：launchd → agent/run.py → `uv run --project agent python -m mw_agent`。
@@ -949,6 +959,15 @@ async def append_memory(args):
         text = text[:1146] + "…"
     if not text:
         return {"content": [{"type": "text", "text": "(空记忆被拒)"}]}
+    # ⚠️ 2026-12-03（Codex P1）：CLAUDE.md 硬约束 5 要求记忆正文**必须含
+    # 「明日观察点」**（次日 ③ 段的「昨日判断验证」读的就是它）。原先只做
+    # 长度/前缀处理，缺观察点也返回「已写入」—— 次日验证静默缺料。
+    # 拒写而不是照写：让模型在**同一会话内**补写，比留下一条无法验证的
+    # 记忆更符合契约（与「产出不合格时保留旧内容」同向）。
+    if "明日观察点" not in text:
+        return {"content": [{"type": "text", "text": (
+            "(未写入：记忆正文缺少「明日观察点」。请补上逐条、带时间的"
+            "已知事件与价位触发条件后重新调用 append_memory。)")}]}
     line = f"- {time.strftime('%Y-%m-%d')}: {text}\n"
     _fdm = os.open(MEMORY, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(_fdm, "a", encoding="utf-8") as f:
@@ -2024,7 +2043,12 @@ def _webfetch_host_ok(url: str) -> bool:
     """URL 的 host 是否在 WebFetch 白名单内（子域放行：finance.sina.com.cn）。"""
     try:
         import urllib.parse as _up
-        _h = (_up.urlsplit(str(url or "")).hostname or "").lower()
+        _sp = _up.urlsplit(str(url or ""))
+        # ⚠️ 2026-12-03（Codex）：只校验 hostname 会让 `file://yahoo.com/x`
+        # 这类 URL 通过代码层守卫 —— scheme 必须是 http/https。
+        if (_sp.scheme or "").lower() not in ("http", "https"):
+            return False
+        _h = (_sp.hostname or "").lower()
     except Exception:
         return False
     if not _h:
@@ -2049,9 +2073,26 @@ async def _guard_read_hook(input_data, tool_use_id, context):
     """
     global _READ_PREFIX_OK
     try:
+        # ⚠️ 2026-12-03（Codex P1）：形状异常不能掉进外层 `except → allow`。
+        # 敏感工具（Read/Grep/Glob/WebFetch）的输入不是对象时无法做任何
+        # 校验，必须显式拒绝；否则一次畸形输入就是一次 fail-open。
+        if not isinstance(input_data, dict):
+            print(f"⛔ 守卫拦截图输入形状异常: {type(input_data).__name__}",
+                  file=sys.stderr)
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason":
+                    "工具输入形状异常（不是对象），无法做路径/域名校验。"}}
         _name = (input_data or {}).get("tool_name") or ""
         if _name == "WebFetch":
-            _ti_w = (input_data or {}).get("tool_input") or {}
+            _ti_w = (input_data or {}).get("tool_input")
+            if not isinstance(_ti_w, dict):
+                return {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason":
+                        "WebFetch 输入形状异常（tool_input 不是对象）。"}}
             _url = _ti_w.get("url") or _ti_w.get("URL") or ""
             if _webfetch_host_ok(_url):
                 return {"hookSpecificOutput": {
@@ -2070,7 +2111,13 @@ async def _guard_read_hook(input_data, tool_use_id, context):
             return {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "allow"}}
-        _ti = (input_data or {}).get("tool_input") or {}
+        _ti = (input_data or {}).get("tool_input")
+        if not isinstance(_ti, dict):
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason":
+                    "Read/Grep/Glob 输入形状异常（tool_input 不是对象）。"}}
         _raw = (_ti.get("file_path") or _ti.get("path") or _ti.get("pattern")
                 or "")
         if not isinstance(_raw, str) or not _raw:
@@ -2555,7 +2602,8 @@ AGENT_HARD_CAP = 1500
 
 
 def _arm_hard_cap(limit: float = AGENT_HARD_CAP,
-                  _mark=None, dry: bool | None = None) -> None:
+                  _mark=None, dry: bool | None = None,
+                  _ran_marker: str | None = None) -> None:
     """装一条硬上界看门狗。到点先落盘状态、再 `os._exit(1)`。
 
     `_mark` 允许调用方注入（测试用）；默认用模块里的 `_mark_run`。
@@ -2589,6 +2637,13 @@ def _arm_hard_cap(limit: float = AGENT_HARD_CAP,
                 (_mark or _mark_run)(
                     1, "hard_cap",
                     f"硬上界 {limit:.0f}s 触发，已运行 {_el:.0f}s")
+                # ⚠️ 2026-12-03（Codex P1）：`os._exit` 绕过了所有正常退出
+                # 路径，原先不回滚 last_run.json —— 下一小时 `_gate_now`
+                # 读到当日 marker 直接 done，"重试承诺"落空、当天静默。
+                # 这里先摘标记再退（`_rollback_ran` 对不存在视为成功）。
+                if not dry:
+                    _rollback_ran(_ran_marker or os.path.join(
+                        STATE_DIR, "last_run.json"))
             finally:
                 # ⚠️ 必须在 finally 里退：上面任何一步抛异常都不能让
                 # 看门狗自己先死掉，否则又回到"没人管"的状态。
@@ -2626,5 +2681,5 @@ async def run(dry: bool = False) -> int:
 if __name__ == "__main__":
     # ⚠️ 先装看门狗再进 asyncio —— 卡在 connect/initialize 时主线程根本
     # 走不到任何自己的代码，只有线程能在旁边数时间。
-    _arm_hard_cap()
+    _arm_hard_cap(dry="--dry" in sys.argv)
     sys.exit(asyncio.run(run(dry="--dry" in sys.argv)))
