@@ -3382,15 +3382,26 @@ def keenable_get(url, timeout=None):
                 _typ = str(_ej.get("type") or _ej.get("code") or "")
         except Exception:
             pass
-        # ⚠️ 2026-12-03：`target_unreachable` 是**目标瞬断**（错误体自己写
-        # "retrying is reasonable"），就地重试一次；其余失败（鉴权/额度/
-        # 格式）重试无意义，直接记账。
-        if _attempt == 1 and _typ == "target_error":
-            _daily_log_once("keenable-target-retry", "kcfallback",
-                            f"keenable target 不可达（瞬时抖动，不是额度）"
-                            f"—— 就地重试 1 次（等 {KEENABLE_RETRY_DELAY}s）")
-            time.sleep(KEENABLE_RETRY_DELAY)
-            continue
+        # ⚠️ 2026-12-03：`target_unreachable` 是**这个 URL** 的问题
+        # （云端出口到目标站），不是 keenable 通道故障。处置必须分两层：
+        #   · 就地重试一次（错误体自己写 "retrying is reasonable"）；
+        #   · 仍失败则**只为该 URL 返回 None，不武装 provider 级冷却** ——
+        #     否则一次 clist 页失败会把同轮后续请求（包括最关键的板块
+        #     行情）全部挡在门外。`[实测]` 12:53 生产轮：quotes 拿到
+        #     9/9 指数后，板块请求撞上刚被武装的冷却，12 个板块整段缺失。
+        # 鉴权/额度/格式才是通道故障，重试无意义、直接记账冷却。
+        if _typ == "target_error":
+            if _attempt == 1:
+                _daily_log_once("keenable-target-retry", "kcfallback",
+                                f"keenable target 不可达（瞬时抖动，不是额度）"
+                                f"—— 就地重试 1 次（等 {KEENABLE_RETRY_DELAY}s）")
+                time.sleep(KEENABLE_RETRY_DELAY)
+                continue
+            _daily_log_once("keenable-target-error", "kcfallback",
+                            f"keenable 无法到达目标 URL（target_error，"
+                            f"不是通道故障）—— 该 URL 本轮放弃，"
+                            f"**不冷却通道**，其它 URL 仍可兜底")
+            return None
         _dl, _n = _kc_fail_bump()
         log(f"keenable 抓取失败 rc={r.returncode}"
             + (f" type={_typ}" if _typ else "")

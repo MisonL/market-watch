@@ -102,8 +102,8 @@ try:
 
     # ③ 失败：rc!=0（stderr 是错误 JSON）-> None + 递增冷却（落盘）
     _reset_state()
-    _stub_exec(6, "", '{"error":"Bad gateway","type":"target_error"}\n'
-                       'error: Bad gateway')
+    _stub_exec(6, "", '{"error":"rate limited","type":"rate_limited"}\n'
+                       'error: rate limited')
     check(M.keenable_get("http://x/y") is None, "rc!=0 未返回 None")
     _fail = json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
     check(int(_fail.get("n") or 0) >= 1 and float(_fail.get("until") or 0) > 0,
@@ -121,11 +121,21 @@ try:
     check(M.keenable_get("http://x/y") is None, "target_error 未返回 None")
     check(len(_sink) == 2,
           f"target_error 应就地重试 1 次（共 2 次调用），实际 {len(_sink)} 次")
+    # ⚠️ target_error 是**这个 URL** 到不了目标，不是通道故障 —— 不得武装
+    # provider 级冷却，否则同轮后续 URL（含板块行情）会被全部挡掉。
+    check(not os.path.exists(M._KC_FAIL_FILE)
+          or float(json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+                   .get("until") or 0) <= time.time(),
+          "target_error 武装了 provider 级冷却 —— 同轮后续 URL 会被挡掉")
+    # 通道级失败（鉴权）不重试、且要记账冷却
     _reset_state()
     _sink = []
     _stub_exec(6, "", '{"error":"bad key","type":"auth_error"}', sink=_sink)
     check(M.keenable_get("http://x/y") is None and len(_sink) == 1,
           f"鉴权类失败不该重试，实际调用 {len(_sink)} 次")
+    check(float(json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+                .get("until") or 0) > 0,
+          "通道级失败（鉴权）未武装冷却")
 
     # ④ 恢复后成功要清计数（否则失败罚时会永久停在最大值）
     _reset_state()
