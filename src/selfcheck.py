@@ -7700,6 +7700,40 @@ def _main(ok_all):
         _unverified[0] += 1
         print(f"  ❌ {e}"); ok_all = False
 
+    print("\n[成分股缓存]")
+    # 成分股缓存是热点榜「名次完整」的前提：每轮 members 预算 40s，
+    # 冷启动 / 7 天 TTL 到期后填不满，热点榜先以子集运行（推送会标
+    # 「成分股未取全，N 个板块未参与排序」）。本机由 launchd
+    # `com.mison.marketwarm` 每日 08:30 跑 tools/warm_members.py 维护。
+    # 这里只报告新鲜度、不置红：缓存空/过半过期是**维护提示**，
+    # 不是行情故障（行情仍在，只是名次是子集）。
+    try:
+        _memdir = os.path.join(CACHE_DIR, "members")
+        _mfs = []
+        if os.path.isdir(_memdir):
+            _mfs = [os.path.join(_memdir, f)
+                    for f in os.listdir(_memdir) if f.endswith(".json")]
+        _nowm = time.time()
+        _exp = [p for p in _mfs
+                if _nowm - os.path.getmtime(p) > 7 * 86400]
+        if not _mfs:
+            _unverified[0] += 1
+            print("  ⚠️  成分股缓存为空（本项未验证）—— 热点榜会以子集运行；"
+                  "跑 `python3 tools/warm_members.py` 预热")
+        elif len(_exp) > len(_mfs) // 2:
+            _unverified[0] += 1
+            print(f"  ⚠️  成分股缓存 {len(_exp)}/{len(_mfs)} 已过期"
+                  f"（>7 天，本项未验证）—— 热点榜会以子集运行；"
+                  f"跑 `python3 tools/warm_members.py`")
+        else:
+            _ageh = (_nowm - max(os.path.getmtime(p) for p in _mfs)) / 3600
+            print(f"  ✅ 成分股缓存 {len(_mfs)} 个，过期 {len(_exp)} 个"
+                  f"（最新 {_ageh:.0f}h 前）")
+    except Exception as _e_mem:
+        _unverified[0] += 1
+        print(f"  ⚠️  成分股缓存检查异常（本项未验证）: "
+              f"{type(_e_mem).__name__}: {_e_mem}")
+
     # 11.45) 新鲜度闸门的**覆盖面**：每条取数路径都必须带上 _ts。
     #
     # ⚠️ 为什么单列一项：`quotes()` 末尾的陈旧数据闸门只对**带 _ts 的行**

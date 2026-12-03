@@ -105,6 +105,13 @@ def main(argv=None):
     if not codes:
         print("没取到任何板块代码（代理不可用？）", file=sys.stderr)
         return 1
+    # ⚠️ 少于 900 个基本可以断定是代理/列表半途失败（全市场常年在 1000+
+    # 个板块）。继续跑只会把一部分缓存烘热、其余留白，而且退出码还是 0
+    # —— 看起来"预热成功"，实际热点榜仍会缺。宁可失败退出，让人看见。
+    if len(codes) < 900:
+        print(f"板块代码只有 {len(codes)} 个（疑似列表/代理半途失败），"
+              f"中止以免只预热一部分", file=sys.stderr)
+        return 1
     print(f"板块代码 {len(codes)} 个，workers={a.workers}", flush=True)
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
