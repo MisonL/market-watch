@@ -1,0 +1,229 @@
+"""keenable 第三级云端兜底（2026-12-03）。
+
+## 现场
+
+`[实测]` 12-03 11:40~12:02：本机到东财 http/https 全部空回复，firecrawl
+网关连续 5xx 进入冷却 —— 直连/代理/云端同时不可用，collect 每轮
+`no_data` 整轮跳过。而 keenable 从自己的云端出口能取到同一份 JSON
+（实测 http push2his 2.4s、https push2 5.5s），返回的 `content` 是原始
+正文，可直接 json.loads。
+
+## 判据
+
+① `--max-age-hours 0` 必须逐字在 argv 里 —— 与 firecrawl 的 `--max-age 0`
+   同型的缓存坑：行情 URL 每轮完全相同，吃缓存会把旧价格伪装成实时
+② 失败要武装**递增冷却**（跨进程落盘）、成功清零计数
+③ 输出形状必须校验：错误响应是 `{"error": ...}`，没有 `content`，
+   不得当成"兜底成功"
+④ 每进程调用次数有上限（保护云端额度）
+⑤ 接线顺序：代理 -> firecrawl -> keenable；firecrawl 成功时 keenable
+   一次都不发
+"""
+import datetime
+import json
+import os
+import sys
+import tempfile
+import time
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SANDBOX = tempfile.mkdtemp(prefix="mw_keenable_")
+os.environ["MW_DIR"] = _SANDBOX
+for _d in ("state/history", "state/cache", "conf", "logs"):
+    os.makedirs(os.path.join(_SANDBOX, _d), exist_ok=True)
+sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+_ok = 0
+
+
+def check(cond, msg):
+    global _ok
+    if not cond:
+        raise SystemExit("FAIL: " + msg)
+    _ok += 1
+
+
+import marketlib as M  # noqa: E402
+
+
+class _R:
+    def __init__(self, rc, out, err=""):
+        self.returncode = rc
+        self.stdout = out
+        self.stderr = err
+
+
+_orig_exec = M._keenable_exec
+_orig_cli = M._KEENABLE_CLI
+_orig_delay = M.KEENABLE_RETRY_DELAY
+M.KEENABLE_RETRY_DELAY = 0          # 测试不真睡
+
+
+def _reset_state():
+    for _p in (M._KC_FAIL_FILE, M._KC_USAGE_FILE, M._FC_FAIL_FILE):
+        try:
+            os.remove(_p)
+        except FileNotFoundError:
+            pass
+    M._kc_calls[0] = 0
+
+
+def _stub_exec(rc, out, err="", sink=None):
+    def _f(argv, timeout):
+        if sink is not None:
+            sink.append((list(argv), timeout))
+        return _R(rc, out, err)
+    M._keenable_exec = _f
+
+
+try:
+    M._KEENABLE_CLI = "/bin/echo"        # 只过 isfile 闸门，不会真的执行
+
+    # ① argv：禁缓存 + 扩大截断上限
+    _av = M._keenable_argv("http://push2his.eastmoney.com/x?y=1")
+    check("--max-age-hours" in _av
+          and _av[_av.index("--max-age-hours") + 1] == "0",
+          "argv 缺 `--max-age-hours 0` —— keenable 会返回云端旧副本，"
+          "旧价格伪装成实时（与 firecrawl 的 --max-age 0 同型坑）")
+    check("--max-chars" in _av
+          and int(_av[_av.index("--max-chars") + 1]) >= 100000,
+          "argv 的 --max-chars 太小，大页 clist 会被截断成非法 JSON")
+
+    # ② 成功：content 原样返回，计数清零
+    _reset_state()
+    _stub_exec(0, json.dumps({"content": '{"rc":0,"data":{"diff":[1]}}',
+                              "url": "u"}))
+    _got = M.keenable_get("http://x/y")
+    check(_got == '{"rc":0,"data":{"diff":[1]}}',
+          f"keenable_get 没返回 content 原文: {_got!r}")
+    _d = M.keenable_json("http://x/y")
+    check(_d == {"rc": 0, "data": {"diff": [1]}},
+          f"keenable_json 解析错误: {_d!r}")
+
+    # ③ 失败：rc!=0（stderr 是错误 JSON）-> None + 递增冷却（落盘）
+    _reset_state()
+    _stub_exec(6, "", '{"error":"Bad gateway","type":"target_error"}\n'
+                       'error: Bad gateway')
+    check(M.keenable_get("http://x/y") is None, "rc!=0 未返回 None")
+    _fail = json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+    check(int(_fail.get("n") or 0) >= 1 and float(_fail.get("until") or 0) > 0,
+          f"失败未武装冷却/计数: {_fail}")
+    # 冷却期内第二次调用不得再执行 CLI（跨进程语义靠落盘文件）
+    _sink = []
+    _stub_exec(0, json.dumps({"content": "{}"}), sink=_sink)
+    check(M.keenable_get("http://x/y") is None and not _sink,
+          "冷却期内仍发起了 keenable 调用 —— 每轮都会白等/烧额度")
+
+    # ③b target_error 就地重试一次；其余错误不重试
+    _reset_state()
+    _sink = []
+    _stub_exec(6, "", '{"error":"Bad gateway","type":"target_error"}', sink=_sink)
+    check(M.keenable_get("http://x/y") is None, "target_error 未返回 None")
+    check(len(_sink) == 2,
+          f"target_error 应就地重试 1 次（共 2 次调用），实际 {len(_sink)} 次")
+    _reset_state()
+    _sink = []
+    _stub_exec(6, "", '{"error":"bad key","type":"auth_error"}', sink=_sink)
+    check(M.keenable_get("http://x/y") is None and len(_sink) == 1,
+          f"鉴权类失败不该重试，实际调用 {len(_sink)} 次")
+
+    # ④ 恢复后成功要清计数（否则失败罚时会永久停在最大值）
+    _reset_state()
+    _stub_exec(6, "", '{"error":"Bad gateway"}')
+    M.keenable_get("http://x/y")            # 先制造一次失败（n=1）
+    # 模拟"冷却已到期"：保留 n，只把 until 拨回过去（真实进程要等 120s）
+    _fd = json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+    _fd["until"] = 0
+    with open(M._KC_FAIL_FILE, "w", encoding="utf-8") as _f:
+        json.dump(_fd, _f)
+    _stub_exec(0, json.dumps({"content": "{}"}))
+    M.keenable_get("http://x/y")            # 冷却到期后成功
+    _fail2 = json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+    check(int(_fail2.get("n") or 0) == 0, f"成功后连续失败计数未清零: {_fail2}")
+
+    # ⑤ 形状校验：无 content / 非 JSON / 标量 JSON 都算失败
+    for _out, _why in (
+            (json.dumps({"error": "Bad gateway"}), "错误响应（无 content）"),
+            (json.dumps({"content": "not json"}), "content 非 JSON"),
+            (json.dumps({"content": "[1,2,3]"}), "content 是标量/数组 JSON")):
+        _reset_state()
+        _stub_exec(0, _out)
+        check(M.keenable_json("http://x/y") is None,
+              f"{_why} 被当成兜底成功")
+        check(float(json.load(open(M._KC_FAIL_FILE, encoding="utf-8"))
+                    .get("until") or 0) > 0,
+              f"{_why} 未武装冷却 —— 网关持续故障时每次调用都白付往返")
+
+    # ⑥ 每进程调用上限
+    _reset_state()
+    _sink = []
+    _stub_exec(0, json.dumps({"content": "{}"}), sink=_sink)
+    M._kc_calls[0] = M.KEENABLE_MAX_CALLS
+    check(M.keenable_get("http://x/y") is None and not _sink,
+          "达到每进程上限后仍发起了 keenable 调用 —— 长时间故障会无界烧额度")
+
+    # ⑥b 当日额度（跨进程成本上限）：达到后不再发起；成功调用会占用额度
+    _reset_state()
+    _sink = []
+    _reset_state()
+    _stub_exec(0, json.dumps({"content": "{}"}), sink=_sink)
+    with open(M._KC_USAGE_FILE, "w", encoding="utf-8") as _f:
+        json.dump({"date": datetime.date.today().isoformat(),
+                   "n": M.KEENABLE_DAILY_CAP}, _f)
+    check(M.keenable_get("http://x/y") is None and not _sink,
+          "达到当日额度上限后仍发起了 keenable 调用 —— 全站故障一天会烧穿余额")
+    _reset_state()
+    _stub_exec(0, json.dumps({"content": "{}"}))
+    M.keenable_get("http://x/y")
+    _u = json.load(open(M._KC_USAGE_FILE, encoding="utf-8"))
+    check(_u.get("date") and int(_u.get("n") or 0) == 1,
+          f"成功调用未计入当日额度: {_u}")
+
+    # ⑥c 重试判据：只要还有一家云端可用，就不得判成"云端全灭"
+    _reset_state()
+    check(M._cloud_fallback_down() is False, "两家云端都可用却判成不可用")
+    M._fc_fail_set(time.time() + 600)          # firecrawl 冷却
+    check(M._cloud_fallback_down() is False,
+          "firecrawl 冷却但 keenable 可用，仍被判成云端全灭 —— "
+          "clist 会提前放弃重试（正是 12-03 12:18 板块仍缺的放大器）")
+    # 判据只看**冷却**（CLI 缺失时调用本身会快速空回，不算"云端全灭"，
+    # 否则 CI/容器这种没装 CLI 的环境会与生产行为分叉）
+    M._kc_fail_bump()                          # keenable 也冷却
+    check(M._cloud_fallback_down() is True, "两家都冷却却没判成云端全灭")
+    _reset_state()
+
+    # ⑦ 接线与顺序：firecrawl 成功 -> keenable 一次都不发
+    _reset_state()
+    _orig_proxy, _orig_fc, _orig_kj = M.proxy_json, M.firecrawl_json, M.keenable_json
+    try:
+        M.set_data_deadline(None)
+        M.proxy_json = lambda *a, **k: None
+        M.firecrawl_json = lambda *a, **k: {"src": "fc"}
+        _boom = []
+        M.keenable_json = lambda *a, **k: _boom.append(1) or {"src": "kc"}
+        _r = M._fallback_get("https://kc-test.example/api", host="kc-test.example")
+        check(_r == {"src": "fc"}, f"兜底链顺序错（firecrawl 成功却返回 {_r}）")
+        check(not _boom, "firecrawl 成功时仍调用了 keenable —— 白白多付一次云端往返")
+
+        # firecrawl 失败 -> keenable 接上
+        M.firecrawl_json = lambda *a, **k: None
+        M.keenable_json = lambda *a, **k: {"src": "kc"}
+        _r2 = M._fallback_get("https://kc-test.example/api", host="kc-test.example")
+        check(_r2 == {"src": "kc"}, f"firecrawl 失败后 keenable 未接上: {_r2!r}")
+
+        # 全败 + probe=True：不记站点连击（承诺与 cj(probe=True) 一致）
+        M.keenable_json = lambda *a, **k: None
+        _k = M._site_key("https://kc-test.example/api")
+        M._SITE_STRIKES.pop(_k, None)
+        M._fallback_get("https://kc-test.example/api",
+                        host="kc-test.example", probe=True)
+        check(_k not in M._SITE_STRIKES, "probe=True 全败却记了站点连击")
+    finally:
+        M.proxy_json, M.firecrawl_json, M.keenable_json = \
+            _orig_proxy, _orig_fc, _orig_kj
+finally:
+    M._keenable_exec = _orig_exec
+    M._KEENABLE_CLI = _orig_cli
+    M.KEENABLE_RETRY_DELAY = _orig_delay
+
+print(f"ALL PASS ({_ok} 断言)")

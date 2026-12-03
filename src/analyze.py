@@ -5990,6 +5990,37 @@ def _quotes_from_snapshot(max_age_s=360, now=None):
         return None
 
 
+def _session_age_s(a, b):
+    """a→b 之间落在**A 股交易时段内**的秒数（午休不计，2026-12-03）。
+
+    判据要回答的是"这份行情放了多少交易时间"，不是"墙上过了多久"。
+    `[实测]` 11:08 的快照到 13:30 按墙钟是 142 分钟、按交易时间只有
+    52 分钟（11:08–11:30 + 13:00–13:30）—— 用墙钟会把午休算成陈旧，
+    让 13:30 槽位在本该可用时写「数据暂缺」。
+
+    时段取 marketlib 单一真值（`TH["session"]` = 09:25–15:05、
+    `_LUNCH` = 11:30–13:00），与新鲜度闸门/面板同源。非交易日退回
+    墙钟差（那天本来没有"交易分钟"可言）；未来时间戳同样退回墙钟
+    （保留原先的 abs 语义，不让时钟回拨把判据变成恒真）。
+    """
+    _wall = (b - a).total_seconds()
+    try:
+        if _wall <= 0 or not M.is_trading_day(a.date(), warn=False):
+            return abs(_wall)
+        _s0, _s1 = M.TH["session"]
+        _l0, _l1 = M._LUNCH
+        _am = a.hour * 60 + a.minute + a.second / 60.0
+        _bm = b.hour * 60 + b.minute + b.second / 60.0
+
+        def _ov(lo, hi):
+            return max(0.0, min(_bm, hi) - max(_am, lo))
+        # 上午 09:25–11:30 + 下午 13:00–15:05；午休 [11:30,13:00) 不计
+        _mins = _ov(_s0, min(_s1, _l0)) + _ov(max(_s0, _l1), _s1)
+        return _mins * 60.0
+    except Exception:
+        return abs(_wall)
+
+
 def _fill_sectors_from_today_snapshot(q, now=None, max_age_s=3600):
     """板块行**全缺**时，用当日最近快照补齐 brief 的渲染数据（2026-12-03）。
 
@@ -6001,8 +6032,9 @@ def _fill_sectors_from_today_snapshot(q, now=None, max_age_s=3600):
     约束（每条都对应一个已踩过的坑）：
       · 只补 `push` 配置里的板块，且只在**一个都没取到**时补 —— 部分缺失
         仍走「另有 N 个板块本轮无数据」披露，绝不把新旧行混在一段里；
-      · 快照必须是**当日**且 `max_age_s` 内（默认 1h）：更旧的资金流
-        说明不了"本轮"，宁可继续写「数据暂缺」；
+      · 快照必须是**当日**且 `max_age_s` 内（默认 1h，**按交易时间计**：
+        午休不算陈旧 —— 11:08 的快照在 13:30 只放了 52 分钟交易时间）：
+        更旧的资金流说明不了"本轮"，宁可继续写「数据暂缺」；
       · 每行打 `_snap_hhmm` 标记，`build_brief` 的段头与
         `_ensure_sector_gap` 的兜底句据此标注「数据截至 HH:MM 快照」；
       · **只用于渲染**：调用点在 detect/urgent 之后，旧价绝不回流到
@@ -6040,7 +6072,7 @@ def _fill_sectors_from_today_snapshot(q, now=None, max_age_s=3600):
         _snap_dt = datetime.datetime.strptime(_ts[:16], "%Y-%m-%d %H:%M")
     except ValueError:
         return q
-    if abs((_now - _snap_dt).total_seconds()) > max_age_s:
+    if _session_age_s(_snap_dt, _now) > max_age_s:
         return q
     _sec = _d.get("sec")
     if not isinstance(_sec, dict):

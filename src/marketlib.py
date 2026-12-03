@@ -3219,6 +3219,240 @@ def firecrawl_json(url, timeout=None):
     return d
 
 
+# ---------- keenable 云端兜底（第三级，2026-12-03） ----------
+#
+# 为什么加：firecrawl 一直是唯一的云端出口，而它**自己也会挂**。
+# `[实测]` 2026-12-03 11:40~12:02：本机到东财 http/https 全部空回复，
+# firecrawl 网关连续 5xx 进入冷却 —— 直连、代理、云端同时不可用，
+# collect 每轮 `no_data` 整轮跳过，pending 冻结在 11:08。
+# keenable 从它自己的云端出口抓取，两次实测都能取到东财 JSON
+# （http push2his 2.4s、https push2 5.5s），返回 `content` 即**原始正文**，
+# 调用方照常 json.loads。
+#
+# ⚠️ 与 firecrawl 的 `--max-age 0` 同型的坑：`keenable fetch` 默认接受
+# **云端存的旧副本**（`--max-age-hours` 不传时按服务端默认），行情 URL
+# 每轮完全相同，吃缓存会让旧价格伪装成实时 —— 必须显式
+# `--max-age-hours 0` 读实时页。
+_KEENABLE_CLI = shutil.which("keenable") or ""
+KEENABLE_TIMEOUT = 60           # 单次抓取上限（实测 2.4~5.5s，留足余量）
+# 每个进程最多发起几次。兜底只在直连/代理/firecrawl 全败时才走，而全站
+# 故障的一轮可能有十几条 URL。`[实测]` 12-03 12:17 那轮 quotes 一项就
+# 用掉 8 次（21 个标的逐个取），随后 clist 首页已经没有额度 —— 板块仍缺。
+# 24 次覆盖 quotes + clist 两个 fs 首页 + 少量关键位，仍在 240s 数据预算内
+# （每次云端往返 2.4~5.5s）；真正的成本上限由下面的**当日额度**兜底。
+KEENABLE_MAX_CALLS = 24
+# target_unreachable 的就地重试间隔（秒）。keenable 的错误体明确写
+# "often transient: wait a few seconds and retry"；只对 target_error 重试
+# 一次，其余失败（鉴权/额度/格式）重试无意义。测试置 0 以免真睡。
+KEENABLE_RETRY_DELAY = 2
+# 当日总调用上限（跨进程落盘）。每次 fetch 1 credit（约 $0.004），
+# 1500 次/日 ≈ $6：足以覆盖一整天的全站故障，又不会让一次持续故障
+# 把余额烧穿（余额 ~99200）。并发下允许少量超发 —— 这是成本上限，
+# 不是账本，不值得为它引入锁。
+KEENABLE_DAILY_CAP = 1500
+_KC_USAGE_FILE = p_cache("keenable_usage.json")
+_KC_FAIL_FILE = p_cache("keenable_fail.json")
+# 冷却口径与 firecrawl **同源**（同为云端兜底商、失败形态同类：5xx/超时/
+# 不可达）。不抄字面量，避免"同一真值两份"。
+_KC_ESCALATE_BASE = FC_ESCALATE_BASE
+_KC_ESCALATE_MAX = FC_ESCALATE_MAX
+_kc_calls = [0]                 # 本进程已发起的 keenable 抓取次数
+
+
+def _kc_fail_get():
+    """读 keenable 冷却截止时刻（跨进程）。失败/损坏一律返回 0.0。"""
+    try:
+        _d = _load_json(_KC_FAIL_FILE, {}) or {}
+        return float(_d.get("until") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _kc_fail_bump():
+    """按连续失败次数递增冷却（与 `_fc_fail_bump` 同款）。"""
+    _n = 1
+    try:
+        _d = _load_json(_KC_FAIL_FILE, {}) or {}
+        _prev = _d.get("n")
+        _n = (int(_prev) + 1) if isnum(_prev) and int(_prev) >= 1 else 1
+    except Exception:
+        _n = 1
+    _delay = min(_KC_ESCALATE_BASE * (2 ** (_n - 1)), _KC_ESCALATE_MAX)
+    try:
+        _atomic_write_json(_KC_FAIL_FILE,
+                           {"until": time.time() + _delay,
+                            "n": _n,
+                            "t": datetime.datetime.now().strftime(
+                                "%Y-%m-%d %H:%M:%S")})
+    except Exception:
+        pass
+    return _delay, _n
+
+
+def _kc_usage_take():
+    """占用一次当日额度；已达上限返回 False。
+
+    并发下允许少量超发（读-改-写无锁）：这是**成本上限**，不是精确账本。
+    日期变了自动重置 —— 与 `rate.json` 的日切同款语义。
+    """
+    _today = datetime.date.today().isoformat()
+    try:
+        _d = _load_json(_KC_USAGE_FILE, {}) or {}
+    except Exception:
+        _d = {}
+    if not isinstance(_d, dict) or _d.get("date") != _today:
+        _d = {"date": _today, "n": 0}
+    _n = int(_d.get("n") or 0)
+    if _n >= KEENABLE_DAILY_CAP:
+        return False
+    _d["n"] = _n + 1
+    try:
+        _atomic_write_json(_KC_USAGE_FILE, _d)
+    except Exception:
+        pass
+    return True
+
+
+def _kc_ok():
+    """成功一次 -> 连续失败计数清零（只清 n、不动 until，同 `_fc_ok`）。"""
+    try:
+        _d = _load_json(_KC_FAIL_FILE, {}) or {}
+        if isinstance(_d, dict) and _d.get("n"):
+            _d["n"] = 0
+            _atomic_write_json(_KC_FAIL_FILE, _d)
+    except Exception:
+        pass
+
+
+def _keenable_argv(url):
+    """构造 keenable CLI 参数。单独成函数是为了让「必须禁缓存」可被测试
+    逐字断言 —— 这个参数一旦漏掉，兜底就会把旧行情当实时（见上方注释）。"""
+    return [_KEENABLE_CLI, "fetch", "--json",
+            "--max-age-hours", "0",      # ⚠️ 禁缓存：行情 URL 每轮相同
+            "--max-chars", "400000",     # 默认 5 万会截断大页 clist
+            url]
+
+
+def _keenable_exec(argv, timeout):
+    """subprocess 缝：测试替换它，保证回归**绝不真的发云端请求**。"""
+    return subprocess.run(argv, capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def keenable_get(url, timeout=None):
+    """经 keenable 云端抓取 URL，返回**原始文本**；不可用/失败返回 None。
+
+    与 `firecrawl_get` 同接口，供 `_fallback_get` 与 `feeds._curl` 使用。
+    冷却、递增失败计数、每进程上限都在这里；失败不抛异常。
+    """
+    if time.time() < _kc_fail_get():
+        return None                              # 冷却期内
+    if not _KEENABLE_CLI or not os.path.exists(_KEENABLE_CLI):
+        return None
+    _to = timeout or KEENABLE_TIMEOUT
+    for _attempt in (1, 2):
+        if _kc_calls[0] >= KEENABLE_MAX_CALLS:
+            _daily_log_once("keenable-cap", "kcfallback",
+                            f"keenable 本轮已达 {KEENABLE_MAX_CALLS} 次上限，"
+                            f"后续 URL 不再走该通道（数据预算与成本双重保护；"
+                            f"缺失数据按既有披露路径呈现）")
+            return None
+        if not _kc_usage_take():
+            _daily_log_once("keenable-daily-cap", "kcfallback",
+                            f"keenable 当日额度已达 {KEENABLE_DAILY_CAP} 次上限，"
+                            f"今日剩余请求不再走该通道（保护云端余额；"
+                            f"缺失数据按既有披露路径呈现）")
+            return None
+        _kc_calls[0] += 1
+        try:
+            r = _keenable_exec(_keenable_argv(url), _to)
+        except Exception as e:
+            _dl, _n = _kc_fail_bump()
+            log(f"keenable 调用异常: {type(e).__name__}: {str(e)[:120]} —— "
+                f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+            return None
+        out = (r.stdout or "").strip()
+        if not (r.returncode != 0 or not out):
+            break                              # 成功出包，去解析
+        # CLI 失败时错误 JSON 在 stderr（首行），第二行是给人看的 error: …
+        _typ = ""
+        try:
+            _ej = json.loads((r.stderr or "").strip().splitlines()[0])
+            if isinstance(_ej, dict):
+                _typ = str(_ej.get("type") or _ej.get("code") or "")
+        except Exception:
+            pass
+        # ⚠️ 2026-12-03：`target_unreachable` 是**目标瞬断**（错误体自己写
+        # "retrying is reasonable"），就地重试一次；其余失败（鉴权/额度/
+        # 格式）重试无意义，直接记账。
+        if _attempt == 1 and _typ == "target_error":
+            _daily_log_once("keenable-target-retry", "kcfallback",
+                            f"keenable target 不可达（瞬时抖动，不是额度）"
+                            f"—— 就地重试 1 次（等 {KEENABLE_RETRY_DELAY}s）")
+            time.sleep(KEENABLE_RETRY_DELAY)
+            continue
+        _dl, _n = _kc_fail_bump()
+        log(f"keenable 抓取失败 rc={r.returncode}"
+            + (f" type={_typ}" if _typ else "")
+            + f": {(r.stderr or '')[:120]!r} —— "
+              f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        return None
+    try:
+        _d = json.loads(out)
+    except Exception:
+        _dl, _n = _kc_fail_bump()
+        log(f"keenable 输出非 JSON: {out[:120]!r} —— "
+            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        return None
+    if not isinstance(_d, dict) or not isinstance(_d.get("content"), str) \
+            or not _d["content"].strip():
+        # 形状校验：错误响应是 {"error": …, "type": …}，没有 content。
+        # 不校验会把错误页当成"兜底成功"喂给调用方（同 firecrawl 的 502 页）。
+        _dl, _n = _kc_fail_bump()
+        log(f"keenable 返回无 content: {out[:120]!r} —— "
+            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        return None
+    _kc_ok()
+    return _d["content"]
+
+
+def keenable_json(url, timeout=None):
+    """经 keenable 取 JSON 并解析；失败返回 None。供 `_fallback_get` 使用。"""
+    txt = keenable_get(url, timeout=timeout)
+    if not txt:
+        return None
+    try:
+        d = json.loads(txt)
+    except Exception:
+        _dl, _n = _kc_fail_bump()
+        log(f"keenable 返回非 JSON: {txt[:120]!r} —— "
+            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        return None
+    if not isinstance(d, dict):
+        _dl, _n = _kc_fail_bump()
+        log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
+            f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
+        return None
+    return d
+
+
+def _cloud_fallback_down():
+    """**两家云端兜底都**不可用（冷却中或 CLI 缺失）时为 True。
+
+    只用于「重试这一页还有没有意义」：只要 firecrawl / keenable 还有一家
+    可用，重试就可能经云端拿到数据；两家都不可用时 `cj()` 才会 0.0s 空回。
+    ⚠️ 2026-12-03：此前这个判据只看 firecrawl 冷却 —— keenable 接入后
+    那个假设失效（firecrawl 冷却期间 keenable 仍可能取到数据）。
+
+    只看**冷却**，不看 CLI 是否安装：CLI 缺失时 `firecrawl_get` /
+    `keenable_get` 只做一次文件存在检查就空回，重试的代价可以忽略；
+    把"没装"也算成"云端全灭"会让无 CLI 的环境（CI/容器）行为与生产分叉。
+    """
+    _fc = time.time() < _fc_fail_get()
+    _kc = time.time() < _kc_fail_get()
+    return _fc and _kc
+
+
 def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     """curl 取 JSON（python urllib 会被东财封，必须用 curl 子进程）。
     带限流、指数退避、熔断。直连全败时经 firecrawl 云端兜底。
@@ -3541,8 +3775,22 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
         # （TUN/代理宿主机上常见）。清零连击，避免直连失败把兜底关掉。
         _site_reset(_sited)
         return _d
-    # **两条兜底都失败 = 站点级信号**（2026-12-01）。放在这里而不是
-    # `cj()` 的各个调用点，原因是：
+    # 第三级云端兜底：keenable（2026-12-03）。firecrawl 自己 5xx/限流时
+    # 整条链会只剩"本机直连"，而今天正是本机两协议都空回复 —— 换一个
+    # 云端出口是唯一还能取到数据的路径。冷却与失败计数在 keenable_get 内。
+    _d = keenable_json(url, timeout=min(KEENABLE_TIMEOUT,
+                                        max(5, int(timeout or 0) * 2)))
+    if _d is not None:
+        _daily_log_once(host or _sited or "", "kcfallback",
+                        f"直连、代理与 firecrawl 均失败，经 keenable 兜底成功: "
+                        f"{host or _sited or url[:60]}"
+                        f"（本日首次，同主机后续不再重复）")
+        # 旁路标记：同 firecrawl 分支，health() 据此区分「源通」与「靠兜底」
+        _fb_mark(host)
+        _site_reset(_sited)
+        return _d
+    # **三条兜底都失败 = 站点级信号**（2026-12-01，2026-12-03 加 keenable）。
+    # 放在这里而不是 `cj()` 的各个调用点，原因是：
     #   · 语义更准 —— 直连与云端都不通才说明"不是某台主机的问题"；
     #     只判直连失败会误伤（单台抖动但兜底成功，站点其实好好的）
     #   · `cj()` 里那个 `_host_dead` 早退分支有一条**自检强制的结构约定**
@@ -6148,12 +6396,15 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
             # `cj()` 会在 0.0s 内空回（不发任何请求）—— 此时重试 2 次
             # 只是把同一页白打 3 遍，且让出口的"名单不完整"晚 3 倍时间才报。
             # 当天实测 14:31 一轮里 13 次 clist 请求全是这种空转。
-            _fc_cooling = time.time() < _fc_fail_get()
-            if _fc_cooling:
-                log(f"clist({fs}) 第 {pn} 页失败，但 firecrawl 正在冷却"
-                    f"（限流/故障），重试无意义，直接放弃该页", "FEED")
+            # ⚠️ 2026-12-03：判据从「firecrawl 冷却」改为「两家云端兜底
+            # 都不可用」—— keenable 接入后，firecrawl 冷却期间重试仍可能
+            # 经 keenable 取到数据，不能再提前放弃。
+            _cloud_down = _cloud_fallback_down()
+            if _cloud_down:
+                log(f"clist({fs}) 第 {pn} 页失败，但云端兜底（firecrawl/"
+                    f"keenable）均不可用，重试无意义，直接放弃该页", "FEED")
             _tried = 0
-            for _try in range(0 if _fc_cooling else _PAGE_RETRY):
+            for _try in range(0 if _cloud_down else _PAGE_RETRY):
                 if budget_s is not None and time.monotonic() - _t0 > budget_s:
                     # ⚠️（2026-11-23 codex P1）这条 `break` 会**跳过 `for...else`**，
                     # 于是"重试用尽"不打印。若不在此处单独记一笔，出口只会看到

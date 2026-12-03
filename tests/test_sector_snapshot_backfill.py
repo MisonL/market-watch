@@ -89,6 +89,26 @@ try:
     check(A._fill_sectors_from_today_snapshot(_Q_LIVE, now=_NOW) is _Q_LIVE,
           "超过 1 小时的快照被拿来补板块了")
 
+    # ②b 年龄按**交易时间**计，午休不算陈旧（2026-12-03 下午修）：
+    #     11:08 → 13:30 墙钟 142 分钟，交易时间只有 52 分钟（22 + 30），
+    #     必须仍可补 —— 否则 13:30 槽位在东财故障时会再次写「数据暂缺」。
+    _pending("2026-12-03", "11:08", _ROWS)
+    _now1330 = datetime.datetime(2026, 12, 3, 13, 30)
+    _q2 = A._fill_sectors_from_today_snapshot(_Q_LIVE, now=_now1330)
+    check("90.BK1036" in _q2,
+          "午休被算进快照年龄：11:08 的快照到 13:30（52 交易分钟）被拒绝补齐")
+    # 下午放太久（11:08 → 14:30 = 112 交易分钟）仍要拒绝
+    _now1430 = datetime.datetime(2026, 12, 3, 14, 30)
+    check(A._fill_sectors_from_today_snapshot(_Q_LIVE, now=_now1430) is _Q_LIVE,
+          "11:08 快照到 14:30 已 112 交易分钟，仍被拿来补")
+    # 计龄函数本身：11:08→13:30 = 52 分钟；10:00→13:05 = 95 分钟（90 + 5）
+    _sa = A._session_age_s(datetime.datetime(2026, 12, 3, 11, 8),
+                           datetime.datetime(2026, 12, 3, 13, 30))
+    check(abs(_sa - 52 * 60) < 61, f"11:08→13:30 交易秒数应为 3120，得 {_sa}")
+    _sb = A._session_age_s(datetime.datetime(2026, 12, 3, 10, 0),
+                           datetime.datetime(2026, 12, 3, 13, 5))
+    check(abs(_sb - 95 * 60) < 61, f"10:00→13:05 交易秒数应为 5700，得 {_sb}")
+
     # ③ 已有任一板块行：不补（部分缺失交给"另有 N 个"披露，不混新旧）
     _pending("2026-12-03", "11:08", _ROWS)
     _q_live_sec = {"1.000001": {"f2": 3661.6, "f3": -0.17},

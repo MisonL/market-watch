@@ -132,6 +132,15 @@ def _curl(url, ref=None, timeout=12, enc="auto"):
                               f"直连与代理均失败，经 firecrawl 兜底成功: {url[:60]}"
                               f"（本日首次，同源后续不再重复）")
             return _ft
+        # 第三级云端兜底（2026-12-03，与 marketlib._fallback_get 同链）：
+        # firecrawl 5xx/限流时换 keenable 的云端出口再试一次。
+        _kt = M.keenable_get(url, timeout=M.KEENABLE_TIMEOUT)
+        if _kt:
+            M._daily_log_once(host or url, "curl-kc",
+                              f"直连、代理与 firecrawl 均失败，经 keenable "
+                              f"兜底成功: {url[:60]}"
+                              f"（本日首次，同源后续不再重复）")
+            return _kt
     else:
         try: M.RL.ok()
         except Exception: pass

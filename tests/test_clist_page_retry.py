@@ -90,6 +90,12 @@ class _Harness:
         # （实测踩到，且当时误以为是代码坏了）。
         self._orig_fc = M._fc_fail_get
         M._fc_fail_get = lambda: 0.0
+        # ⚠️ 2026-12-03：`clist()` 的"重试有没有意义"判据现在看**两家**
+        # 云端兜底（firecrawl/keenable 任一可用就重试）。keenable 冷却
+        # 同样读生产状态文件，必须一起桩掉，否则机器上刚好在冷却时
+        # 本文件会从"重试后取全"变成"提前放弃"，红得莫名其妙。
+        self._orig_kc = M._kc_fail_get
+        M._kc_fail_get = lambda: 0.0
         return self
 
     def __exit__(self, *a):
@@ -98,6 +104,7 @@ class _Harness:
         M.log = self.orig_log
         M.data_cap = self.orig_budget
         M._fc_fail_get = self._orig_fc
+        M._kc_fail_get = self._orig_kc
         return False
 
     def _cj(self, url, **kw):
@@ -291,11 +298,15 @@ check(any("不是源坏了" in s for s in h.logs),
 # `for...else` 会在空循环时立刻执行 else，日志变成"重试 2 次仍失败" ——
 # 而一次都没试过。必须直接说真实原因。
 with _Harness(fail_times=99) as h:
+    # ⚠️ 2026-12-03：必须**两家云端兜底都冷却**才等价于"重试无意义"。
+    # 只桩 firecrawl 的话 keenable 仍可用（`_cloud_down` 为 False），
+    # clist 会照常重试 —— 这正是 keenable 接入后的正确行为。
     M._fc_fail_get = lambda: time.time() + 300     # 冷却中
+    M._kc_fail_get = lambda: time.time() + 300     # 另一家也冷却
     got9 = M.clist("m:90+t:3", "f12", pz=500, max_pn=12, fid="f62",
                    budget_s=180)
-check(any("firecrawl 正在冷却" in s for s in h.logs),
-      "冷却期内没说明真实原因：" + repr(h.logs))
+check(any("云端兜底（firecrawl/keenable）均不可用" in s for s in h.logs),
+      "两家云端都冷却时没说明真实原因：" + repr(h.logs))
 check(not any("仍失败" in s for s in h.logs),
       "冷却期内一次都没重试，却报了『重试 N 次仍失败』—— 在编造没发生的事："
       + repr(h.logs))

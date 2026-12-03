@@ -21,8 +21,8 @@
 ##判据
 
 1. `_fb_mark/_fb_used/_fb_clear`三个函数存在且语义正确（标记按主机、可清空）；
-2. `_fallback_get`的**两条**兜底成功路径（代理、firecrawl）都打标
- ——只打一处的话，另一条路径的数据仍会被当成"直连通"；
+2. `_fallback_get`的**三条**云端兜底成功路径（代理、firecrawl、keenable）
+ 都打标 ——只打一处的话，另一条路径的数据仍会被当成"直连通"；
 3. `health()`探测前 `_fb_clear()`，且 `ok`时按 `_fb_used`打
  `eastmoney_fallback`；
 4. `health()`的 `eastmoney`布尔语义**不变**（走兜底仍算True ——
@@ -73,9 +73,9 @@ with io.open(os.path.join(ROOT, "src", "marketlib.py"),
 #只数**调用点**（缩进行），不数 `def _fb_mark(host)`定义行
 _n_mark = sum(1 for _ln in _ml.split("\n")
  if "_fb_mark(host)" in _ln and not _ln.lstrip().startswith("def "))
-check(_n_mark ==2,
- f"_fallback_get的兜底成功路径只有 {_n_mark}处打了标记（应为2："
- f"代理 +firecrawl）——漏掉的那条数据仍会被当成「直连通」")
+check(_n_mark ==3,
+ f"_fallback_get的兜底成功路径只有 {_n_mark}处打了标记（应为3："
+ f"代理 +firecrawl +keenable）——漏掉的那条数据仍会被当成「直连通」")
 # ⚠️ 2026-12-01：搜索范围必须**限定在 `_fallback_get` 函数体内**。
 #
 # 原实现 `_ml.find("_proxy_fallback_log_once(host)")` 命中的是**函数定义行**
@@ -92,10 +92,10 @@ _FB_END = _ml.find("\ndef ", _FB_START + 1)
 if _FB_END < 0:
 	_FB_END = len(_ml)
 _FB_BODY = _ml[_FB_START:_FB_END]
-check(_FB_BODY.count("_fb_mark(host)") == 2,
+check(_FB_BODY.count("_fb_mark(host)") == 3,
       f"`_fallback_get` 里只有 {_FB_BODY.count('_fb_mark(host)')} 处打标记"
-      f"（应为 2：代理 + firecrawl）")
-for _anchor in ("_proxy_fallback_log_once(host)", '"fcfallback"'):
+      f"（应为 3：代理 + firecrawl + keenable）")
+for _anchor in ("_proxy_fallback_log_once(host)", '"fcfallback"', '"kcfallback"'):
 	_i = _FB_BODY.find(_anchor)
 	check(_i > 0, f"`_fallback_get` 里找不到兜底锚点 {_anchor!r}（结构变了）")
 	#窗口：到该段**第一次** `return _d`为止（标记必须出现在它之前）

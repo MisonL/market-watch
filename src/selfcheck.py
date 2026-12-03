@@ -443,6 +443,45 @@ def _error_streak_verdict(n_err):
     return "fail" if n_err >= _ERR_ROUND_ALERT else "warn"
 
 
+def _delivery_day_pick(rows, today):
+    """选 [投递结果] 统计的「报告日」：当日有真调 AI 轮次就用当日，否则
+    用最近一个有 AI 轮次的更早日期（2026-12-03）。
+
+    ## 为什么必须有
+
+    定时自检固定 08:4x 跑在开盘前，当日只有 `out_of_window` 轮次 ——
+    原先 ①a/①b/①c 全部按“当日”过滤，于是「模板兜底率」在**每一次定时
+    运行**里都是「当日尚无真调 AI 的轮次」，闸门从未真正评估过任何一天
+    （12-01 / 12-02 / 12-03 连续三次实据；唯一一次咬人 —— 8/9 轮模板
+    兜底 —— 是手工下午跑的）。判据本身没问题，错的是“统计哪一天”。
+
+    rows 是已解析的 analyze/end 流水（任意顺序）。返回 `(day, label)`：
+    day 为 ISO 日期，label 直接用于文案（“当日” / “最近交易日 YYYY-MM-DD”）；
+    没有任何可用记录时返回 `(None, None)`。
+
+    规则：
+      · 当日有轮次带 `ai_ms` 或 `ai_fallback` -> 当日；
+      · 否则取最近一个带这两者的更早日期（周末/节假日/停摆日没有
+        “真调 AI”记录，自然被跳过）；
+      · 都找不到（全新部署）-> None。
+    """
+    _ai_days = set()
+    for _r in rows:
+        if not isinstance(_r, dict):
+            continue                         # 标量行不能 .get
+        if not (_r.get("ai_ms") or _r.get("ai_fallback")):
+            continue
+        _d = str(_r.get("t", ""))[:10]
+        if len(_d) == 10:
+            _ai_days.add(_d)
+    if today in _ai_days:
+        return today, "当日"
+    _older = sorted(d for d in _ai_days if d < today)
+    if _older:
+        return _older[-1], f"最近交易日 {_older[-1]}"
+    return None, None
+
+
 # 当日「模板兜底轮数占真调 AI 轮数」的告警阈值（2026-11-03 加，P1）。
 #
 # ⚠️ 存在的理由：AI **成功时一行日志都不打**，只有失败留痕。于是
@@ -2414,7 +2453,7 @@ def _main(ok_all):
         print(f"  ❌ 检查项自身异常（本项未生效）: {type(_e_fd).__name__}: {_e_fd}")
         ok_all = False
 
-    # 1b) 网络降级链 —— 直连 -> 代理 -> firecrawl
+    # 1b) 网络降级链 —— 直连 -> 代理 -> firecrawl -> keenable
     #
     # 为什么单列一项：这两层兜底是**纯增强**，坏了不会让任何检查项变红
     # —— `cj()` 直连成功时它们根本不被执行。也就是说兜底失效后，
@@ -2449,10 +2488,22 @@ def _main(ok_all):
             # 只有 2 处用了 ⚠️（本处与 [定时任务] 的产物判定），
             # 于是这两处一旦触发，结论行就变成"指不到任何东西的 ⚠️"。
             # `[实测]` 2026-10-02：全量自检零 ❌ 却报 ⚠️，排查时无从下手。
-            # 语义上它确实够 ❌：firecrawl 是直连与代理都失败后的**最后
-            # 一道**兜底，缺了它整条降级链只剩两级。
+            # 语义上它确实够 ❌：firecrawl 是两级云端兜底里靠前的一级，
+            # 缺了它云端只剩 keenable（容错下降一档，且 keenable 的配额/
+            # 出口特性不同，不能互相替代）。
             print(f"  ❌ firecrawl CLI 缺失: node={_Mfb._FIRECRAWL_NODE} "
                   f"cli={_Mfb._FIRECRAWL_CLI} —— 该层兜底无效")
+            ok_all = False
+        # (3b) keenable CLI 是否在位（第三级云端兜底，2026-12-03 加）。
+        # 背景：firecrawl 自己会 5xx/限流，而它一冷却，云端兜底就整段消失
+        # （`[实测]` 12-03 11:40 本机两协议空回复 + firecrawl 网关 5xx，
+        # collect 整轮跳过）。keenable 是另一个出口，缺了它这条链仍只剩
+        # 本机直连 + firecrawl。只查文件，不真发请求（省额度）。
+        if _Mfb._KEENABLE_CLI and os.path.exists(_Mfb._KEENABLE_CLI):
+            print("  ✅ keenable CLI 在位（第三级云端兜底）")
+        else:
+            print(f"  ❌ keenable CLI 缺失: {_Mfb._KEENABLE_CLI or '未找到'} "
+                  f"—— 云端兜底只剩 firecrawl 一级（它 5xx 时整链失效）")
             ok_all = False
         # (4) 兜底**真的被接进了调用链**（源码级，防被改回去）
         #     这是本项的核心：上面 (1)(3) 只证明"有能力"，
@@ -2543,6 +2594,19 @@ def _main(ok_all):
                 _miss.append("feeds._curl() 未接代理兜底")
             if _curl.count("firecrawl_get") < 1:
                 _miss.append("feeds._curl() 未接 firecrawl 兜底")
+            if _curl.count("keenable_get") < 1:
+                _miss.append("feeds._curl() 未接 keenable 兜底"
+                             "（firecrawl 5xx 时该入口的云端兜底整段失效）")
+        # marketlib._fallback_get 的第三级：keenable（2026-12-03）。
+        # 与上面的结构约定不同，这里只要求"函数体里确实调了" —— 顺序
+        # （代理 -> firecrawl -> keenable）按代价排，由 `_fallback_get`
+        # 自身的实现与本文件的构造值测试保证。
+        _fb = _calls_in(_mb_src, "_fallback_get")
+        if _fb is None:
+            _miss.append("marketlib._fallback_get() 不存在")
+        elif _fb.count("keenable_json") < 1:
+            _miss.append("marketlib._fallback_get() 未接 keenable 兜底"
+                         "（firecrawl 5xx/限流时云端兜底整链失效）")
         # (5) 日K取数（腾讯分支）是否接入代理兜底（2026-11-03 加，P3）
         #     `_kline_ohlc` 的腾讯分支此前是**裸 curl**，是全库唯一不走
         #     降级链的取数路径。`[实测]` 2026-11-02 本机 IP 被腾讯风控后
@@ -2590,7 +2654,8 @@ def _main(ok_all):
                 print(f"  ❌ {_m2}")
             ok_all = False
         else:
-            print("  ✅ 两个网络入口（cj / _curl）均已接入降级链")
+            print("  ✅ 两个网络入口（cj / _curl）均已接入三级云端降级链"
+                  "（代理 → firecrawl → keenable）")
             print("  ✅ 日K取数（腾讯分支）已接入代理兜底（`_tx_kline_fetch`）")
         # (7) 兜底判据的**构造值自测**（2026-11-03 加）—— 上面是接线断言
         #     （函数被调用），这里验行为（直连失败真的会走代理）。
@@ -17688,37 +17753,51 @@ def _main(ok_all):
         _runs_dl = p_hist("runs.jsonl")
         _push_dl = p_hist("pushes.jsonl")
 
-        # ---- ① 当日 analyze 异常轮次 ----
-        _n_err_dl = 0
-        _err_note_dl = ""
+        # ---- 流水预解析与「报告日」选择（2026-12-03） ----
+        # 原先 ①a/①b 各自按 `_today_dl` 过滤 runs.jsonl，而定时自检固定
+        # 08:4x 跑在开盘前：当日只有 out_of_window 轮次，“当日模板兜底”
+        # 永远是「尚无真调 AI 的轮次」，闸门从未真正评估过任何一天
+        # （12-01/12-02/12-03 连续三次实据；唯一一次咬人是手工下午跑）。
+        # 现在先读一次，由 `_delivery_day_pick` 选「当日有 AI 轮次则当日，
+        # 否则最近一个有 AI 轮次的日期」，①a/①b/①c 共用同一天。
+        _rows_dl = []
         try:
-            with open(_runs_dl, encoding="utf-8", errors="replace") as _f_dl:
-                for _l_dl in _f_dl:
-                    _l_dl = _l_dl.strip()
-                    if not _l_dl:
+            with open(_runs_dl, encoding="utf-8", errors="replace") as _f_dl0:
+                for _l_dl0 in _f_dl0:
+                    _l_dl0 = _l_dl0.strip()
+                    if not _l_dl0:
                         continue
                     try:
-                        _r_dl = _js_dl.loads(_l_dl)
+                        _r_dl0 = _js_dl.loads(_l_dl0)
                     except Exception:
                         continue
-                    if not isinstance(_r_dl, dict):   # 标量行不能 .get
+                    if not isinstance(_r_dl0, dict):   # 标量行不能 .get
                         continue
-                    if (_r_dl.get("script") != "analyze"
-                            or _r_dl.get("phase") != "end"):
+                    if (_r_dl0.get("script") != "analyze"
+                            or _r_dl0.get("phase") != "end"):
                         continue
-                    if str(_r_dl.get("t", ""))[:10] != _today_dl:
-                        continue
-                    if _r_dl.get("status") == "error":
-                        _n_err_dl += 1
-                        if not _err_note_dl and _r_dl.get("note"):
-                            _err_note_dl = str(_r_dl["note"])
+                    _rows_dl.append(_r_dl0)
         except FileNotFoundError:
-            _n_err_dl = -1             # -1 = 无法判定
-        except Exception as _e_dl1:
+            pass                        # runs.jsonl 缺失已由①计入未验证
+        except Exception as _e_dl0:
             _unverified[0] += 1
-            print(f"  ⚠️  读 runs.jsonl 失败，异常轮次未验证: "
-                  f"{type(_e_dl1).__name__}: {_e_dl1}")
-            _n_err_dl = -1
+            print(f"  ⚠️  读 runs.jsonl 失败，投递统计未验证: "
+                  f"{type(_e_dl0).__name__}: {_e_dl0}")
+        _ddl_day, _ddl_label = _delivery_day_pick(_rows_dl, _today_dl)
+
+        # ---- ① analyze 异常轮次（报告日见上） ----
+        _n_err_dl = 0
+        _err_note_dl = ""
+        if _ddl_day is None:
+            _n_err_dl = -1             # -1 = 无法判定（无流水/读取失败）
+        else:
+            for _r_dl in _rows_dl:
+                if str(_r_dl.get("t", ""))[:10] != _ddl_day:
+                    continue
+                if _r_dl.get("status") == "error":
+                    _n_err_dl += 1
+                    if not _err_note_dl and _r_dl.get("note"):
+                        _err_note_dl = str(_r_dl["note"])
 
         if _n_err_dl < 0:
             pass                       # 上面已计未验证
@@ -17726,19 +17805,19 @@ def _main(ok_all):
             _ev_dl = _error_streak_verdict(_n_err_dl)
             if _ev_dl == "fail":
                 _dl_bad.append(
-                    f"当日 analyze 已 **{_n_err_dl} 轮**以 error 结束"
+                    f"{_ddl_label} analyze 已 **{_n_err_dl} 轮**以 error 结束"
                     f"（阈值 {_ERR_ROUND_ALERT}）"
                     + (f"，末次: {_err_note_dl[:90]}" if _err_note_dl else "")
                     + " —— 这些轮次**一条消息都发不出**，而 rc 恒 0、"
                       "过程性判据全部照常通过（详见 watch.log 的 RUN EXC）")
             elif _ev_dl == "warn":
-                print(f"  ℹ️  异常轮次：当日 {_n_err_dl} 轮（未达阈值 "
+                print(f"  ℹ️  异常轮次：{_ddl_label} {_n_err_dl} 轮（未达阈值 "
                       f"{_ERR_ROUND_ALERT}）"
                       + (f"，末次: {_err_note_dl[:60]}" if _err_note_dl else ""))
             else:
-                print("  ✅ 异常轮次：当日 analyze 无 error 轮次")
+                print(f"  ✅ 异常轮次：{_ddl_label} analyze 无 error 轮次")
 
-        # ---- ①b 当日模板兜底率（2026-11-03 加，P1 观测缺口） ----
+        # ---- ①b 模板兜底率（2026-11-03 加，P1 观测缺口；报告日见上） ----
         # AI 成功时**不写日志**，失败才写 —— 于是"今天 AI 挂了 3/7"这件
         # 事在 watch.log 里只能看到 3 条失败，看不到分母。本项按 runlog 的
         # `ai_fallback`（兜底轮）与 `ai_ms`（真调 AI 轮）算比率并报警。
@@ -17752,61 +17831,48 @@ def _main(ok_all):
         _stall_dl = {}
         _fb_dms_dl = []          # 兜底轮的取数耗时（毫秒），供 _ai_budget_vs_data 用
         try:
-            with open(_runs_dl, encoding="utf-8", errors="replace") as _f_dl3:
-                for _l_dl3 in _f_dl3:
-                    _l_dl3 = _l_dl3.strip()
-                    if not _l_dl3:
-                        continue
-                    try:
-                        _r_dl3 = _js_dl.loads(_l_dl3)
-                    except Exception:
-                        continue
-                    if not isinstance(_r_dl3, dict):   # 标量行不能 .get
-                        continue
-                    if (_r_dl3.get("script") != "analyze"
-                            or _r_dl3.get("phase") != "end"):
-                        continue
-                    if str(_r_dl3.get("t", ""))[:10] != _today_dl:
-                        continue
-                    if _r_dl3.get("ai_ms"):
-                        _n_ai_dl += 1
-                    if _r_dl3.get("ai_fallback"):
-                        _n_fb_dl += 1
-                        # ⚠️ 只统计**兜底轮**的原因：非兜底轮的 ai_stall
-                        # （例如"保留部分结果但结构仍完整"）不代表读者收到
-                        # 模板，掺进来会让分母失真。
-                        _sk_dl = _r_dl3.get("ai_stall") or "unknown"
-                        _stall_dl[_sk_dl] = _stall_dl.get(_sk_dl, 0) + 1
-                        # ⚠️⚠️ 2026-11-23（P1 归因跑偏）：**必须记下每轮的
-                        # 取数耗时**，否则下面那句"取数耗时把它压没了"是在
-                        # 没有证据的情况下下的结论。
-                        #
-                        # `[实测]` 当日 7 轮全是 budget 掐停，但取数耗时是
-                        # **1.3s / 3.2s / 23.6s / 31.9s / 55.2s / 74.2s / 122.5s**
-                        # —— 前 5 轮取数只占全轮预算的 0.6%~23%，AI 拿到的
-                        # 预算高达 185~239s，**仍然全部超时**。
-                        # 也就是说那 5 轮真正的原因是「AI 自身耗时逼近/超过
-                        # 单轮预算」，跟取数快慢毫无关系。
-                        # 而自检当时一律写「是『全轮预算 240s − 取数耗时』把
-                        # 它压没了」并让运维去查 `data_ms` —— 把 5/7 的排查
-                        # 方向指错了地方（data_ms 只有 1.3s，查它什么也查不出）。
-                        #
-                        # 判据：记下 (取数耗时, 该轮 AI 预算) 两个数，
-                        # 由下方 `_ai_budget_vs_data` 决定措辞。
-                        if isinstance(_r_dl3.get("data_ms"), (int, float)):
-                            _fb_dms_dl.append(float(_r_dl3["data_ms"]))
-                    # ⚠️ 2026-11-08（复核 F8）：「回退首版但结构仍缺段」的轮次。
-                    # 这不是故障（回退是刻意的取舍：缺一段的真实内容优于
-                    # 机械模板），但读者确实少看到一个段。原先它只在
-                    # 日志里有一行「回退首版（结构仍缺：…）」，无法统计。
-                    if _r_dl3.get("struct_partial"):
-                        _n_sp_dl += 1
+            for _r_dl3 in (_rows_dl if _ddl_day is not None else []):
+                if str(_r_dl3.get("t", ""))[:10] != _ddl_day:
+                    continue
+                if _r_dl3.get("ai_ms"):
+                    _n_ai_dl += 1
+                if _r_dl3.get("ai_fallback"):
+                    _n_fb_dl += 1
+                    # ⚠️ 只统计**兜底轮**的原因：非兜底轮的 ai_stall
+                    # （例如"保留部分结果但结构仍完整"）不代表读者收到
+                    # 模板，掺进来会让分母失真。
+                    _sk_dl = _r_dl3.get("ai_stall") or "unknown"
+                    _stall_dl[_sk_dl] = _stall_dl.get(_sk_dl, 0) + 1
+                    # ⚠️⚠️ 2026-11-23（P1 归因跑偏）：**必须记下每轮的
+                    # 取数耗时**，否则下面那句"取数耗时把它压没了"是在
+                    # 没有证据的情况下下的结论。
+                    #
+                    # `[实测]` 当日 7 轮全是 budget 掐停，但取数耗时是
+                    # **1.3s / 3.2s / 23.6s / 31.9s / 55.2s / 74.2s / 122.5s**
+                    # —— 前 5 轮取数只占全轮预算的 0.6%~23%，AI 拿到的
+                    # 预算高达 185~239s，**仍然全部超时**。
+                    # 也就是说那 5 轮真正的原因是「AI 自身耗时逼近/超过
+                    # 单轮预算」，跟取数快慢毫无关系。
+                    # 而自检当时一律写「是『全轮预算 240s − 取数耗时』把
+                    # 它压没了」并让运维去查 `data_ms` —— 把 5/7 的排查
+                    # 方向指错了地方（data_ms 只有 1.3s，查它什么也查不出）。
+                    #
+                    # 判据：记下 (取数耗时, 该轮 AI 预算) 两个数，
+                    # 由下方 `_ai_budget_vs_data` 决定措辞。
+                    if isinstance(_r_dl3.get("data_ms"), (int, float)):
+                        _fb_dms_dl.append(float(_r_dl3["data_ms"]))
+                # ⚠️ 2026-11-08（复核 F8）：「回退首版但结构仍缺段」的轮次。
+                # 这不是故障（回退是刻意的取舍：缺一段的真实内容优于
+                # 机械模板），但读者确实少看到一个段。原先它只在
+                # 日志里有一行「回退首版（结构仍缺：…）」，无法统计。
+                if _r_dl3.get("struct_partial"):
+                    _n_sp_dl += 1
             _fbv_dl = _ai_fallback_verdict(_n_fb_dl, _n_ai_dl, _stall_dl)
             if _fbv_dl == "fail":
                 if _n_ai_dl <= 0:
                     # 全兜底且一次都没真调：三者的共同点是 AI 调用**根本没发起**
                     _dl_bad.append(
-                        f"当日模板兜底 **{_n_fb_dl} 轮，且真调 AI **0 轮**"
+                        f"{_ddl_label}模板兜底 **{_n_fb_dl} 轮，且真调 AI **0 轮**"
                         f" —— AI 调用一次都没发起（熔断开启中 / claude CLI "
                         f"缺失 / 首调预算已被取数吃光），读者全程收到模板文案。"
                         f"查 watch.log 的「熔断中」「预算已耗尽」「CLI 未找到」")
@@ -17851,7 +17917,7 @@ def _main(ok_all):
                         if _ab_dl > _db_dl:
                             # 主因是 AI 自身耗时 —— 明确**不要**去查取数
                             _dl_bad.append(
-                                f"当日模板兜底 **{_n_fb_dl}/{_n_ai_dl} 轮**"
+                                f"{_ddl_label}模板兜底 **{_n_fb_dl}/{_n_ai_dl} 轮**"
                                 f"（≥ 半数）—— 掐停原因是我方单轮预算"
                                 f"（{_mix_dl}），但**取数不是主因**："
                                 f"{_ab_dl}/{_ab_dl + _db_dl} 轮取数占预算"
@@ -17865,7 +17931,7 @@ def _main(ok_all):
                                 f"更不要去查网关**")
                         else:
                             _dl_bad.append(
-                                f"当日模板兜底 **{_n_fb_dl}/{_n_ai_dl} 轮**"
+                                f"{_ddl_label}模板兜底 **{_n_fb_dl}/{_n_ai_dl} 轮**"
                                 f"（≥ 半数）—— 但掐停原因以**我方单轮预算**为主"
                                 f"（{_mix_dl}）：AI 通道没坏，是"
                                 f"「全轮预算 {_rb_txt} − 取数耗时」把它压没了"
@@ -17876,26 +17942,26 @@ def _main(ok_all):
                                 f"**不要去查网关**")
                     else:
                         _dl_bad.append(
-                            f"当日模板兜底 **{_n_fb_dl}/{_n_ai_dl} 轮**"
+                            f"{_ddl_label}模板兜底 **{_n_fb_dl}/{_n_ai_dl} 轮**"
                             f"（≥ 半数）—— AI 通道实质不可用"
                             f"（原因分布：{_mix_dl or '无记录'}），读者拿到的多为"
                             f"模板文案（只有盘面事实，缺隔夜/关键位/热点等判断段）。"
                             f"查 watch.log 的「AI 终止」与 `docker logs new-api` 的"
                             f" stream disconnected")
             elif _fbv_dl == "warn":
-                print(f"  ℹ️  模板兜底：当日 {_n_fb_dl}/{_n_ai_dl} 轮"
+                print(f"  ℹ️  模板兜底：{_ddl_label} {_n_fb_dl}/{_n_ai_dl} 轮"
                       f"（未过半，设计内噪声）")
             else:
                 if _n_ai_dl:
-                    print(f"  ✅ 模板兜底：当日 {_n_ai_dl} 轮真调 AI "
+                    print(f"  ✅ 模板兜底：{_ddl_label} {_n_ai_dl} 轮真调 AI "
                           f"全部产出可用正文")
-                else:
-                    print("  ✅ 模板兜底：当日尚无真调 AI 的轮次")
-        except FileNotFoundError:
-            pass                        # runs.jsonl 缺失已由①计入未验证
+                elif _rows_dl:
+                    # 只有真的看过流水才敢说"尚无"；runs.jsonl 缺失时
+                    # 由上面的读取分支计未验证，这里不得打绿。
+                    print(f"  ✅ 模板兜底：{_ddl_label or '全部记录'}尚无真调 AI 的轮次")
         except Exception as _e_dl3:
             _unverified[0] += 1
-            print(f"  ⚠️  读 runs.jsonl 失败，模板兜底率未验证: "
+            print(f"  ⚠️  模板兜底率统计失败（未验证）: "
                   f"{type(_e_dl3).__name__}: {_e_dl3}")
 
         # ---- ①c 当日「结构缺段」推送数（2026-11-08 加） ----
@@ -17905,11 +17971,11 @@ def _main(ok_all):
         # 分母用真调 AI 的轮数（与兜底率同一个分母）。
         if _n_sp_dl:
             _sp_pct = (100.0 * _n_sp_dl / _n_ai_dl) if _n_ai_dl else 0.0
-            print(f"  ℹ️  结构缺段：当日 {_n_sp_dl}/{_n_ai_dl} 轮"
+            print(f"  ℹ️  结构缺段：{_ddl_label} {_n_sp_dl}/{_n_ai_dl} 轮"
                   f"（{_sp_pct:.0f}%）—— 重写空产出时回退了首版，"
                   f"消息比完整稿少一个必带段（设计内取舍，不置❌）")
         elif _n_ai_dl:
-            print(f"  ✅ 结构缺段：当日 {_n_ai_dl} 轮推送均含完整必带段")
+            print(f"  ✅ 结构缺段：{_ddl_label} {_n_ai_dl} 轮推送均含完整必带段")
 
         # ---- ② 槽位投递（滚动 24h 窗，2026-10-30 改） ----
         # 原判据只查**当日**（`_slot_missed(_hm_dl, ...)`），而本检查每天固定
