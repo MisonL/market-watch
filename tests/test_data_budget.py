@@ -643,9 +643,15 @@ try:
           f"剩 0.5s 时 proxy 超时变成 {_c9.get('proxy')!r} —— "
           f"int(0.5)=0 会让 curl 变成「不限制」，比不钳更糟")
 
-    # 已耗尽：兜底链一步都不发起
+    # 已耗尽：只允许**本地代理**再试一次（0.2s、不耗外部额度），
+    # 云兜底（firecrawl/keenable）一步都不发起。
+    # ⚠️ 2026-12-03：原实现连代理一起跳过，于是"直连重试烧光预算 →
+    # 代理根本没轮到"（13:27 clist 只取到 94/1058）。
     _c9 = _capture9(-1)
-    check(not _c9, f"预算已耗尽时仍发起了兜底（{_c9}）")
+    check(_c9.get("proxy") is not None and _c9["proxy"] <= 5,
+          f"预算耗尽时代理超时未收紧到 ≤5s（实得 {_c9.get('proxy')!r}）")
+    check("fc" not in _c9,
+          f"预算耗尽时仍发起了 firecrawl/keenable 云兜底（{_c9}）")
 finally:
     _M8.proxy_json = _save9["proxy"]
     _M8.firecrawl_json = _save9["fc"]

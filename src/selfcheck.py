@@ -1138,6 +1138,10 @@ def _snap_stubs():
                                     # 进名单 —— [桩泄漏] 的 AST 覆盖面扫描
                                     # 当场抓到（「1 个被桩符号不在名单里」）。
                                     "_mark_dead",
+                                    # ⚠️ 2026-12-03：[取数全局上限] 的预算探针
+                                    # 临时把 PROXY 置空/置值（测"未配代理"与
+                                    # "配代理"两种语义），必须登记进名单。
+                                    "PROXY",
                                     "PENDING", "DCACHE_FILE", "DEAD_HOST_FILE",
                                     "_FC_FAIL_FILE", "_PERM_DEAD_LOG_FILE",
                                     "_LEVELS_NONE_FILE",
@@ -12500,7 +12504,7 @@ def _main(ok_all):
             _sv9 = (_M5c.RL.wait, _M5c._fallback_get, _M5c.log,
                     _M5c._daily_log_once, _M5c._host_dead,
                     _M5c.PERMANENTLY_DEAD, _M5c.RL.fail, _M5c.RL.ok,
-                    _M5c._mark_dead)
+                    _M5c._mark_dead, _M5c.PROXY)
             try:
                 _cnt9 = {"try": 0, "fb": 0}
                 _M5c.RL.wait = lambda h=None: (
@@ -12522,6 +12526,8 @@ def _main(ok_all):
                 # 双保险：下面两次 cj 也传 `probe=True`（cj 本就不判死）。
                 _M5c._mark_dead = lambda h: None
                 _M5c.PERMANENTLY_DEAD = set()
+                # 先测"未配置代理"的原语义；配代理的豁免另测（见下）。
+                _M5c.PROXY = ""
                 _badurl = "http://127.0.0.1:1/x"   # 关闭端口，立刻失败
                 # 预算充足 → 3 次尝试 + 1 次兜底
                 _cnt9 = {"try": 0, "fb": 0}
@@ -12538,14 +12544,26 @@ def _main(ok_all):
                 _M5c.cj(_badurl, retries=3, timeout=1, probe=True)
                 if _cnt9["try"] != 1 or _cnt9["fb"] != 0:
                     _bad5 += 1
-                    print(f"  ❌ 预算耗尽时 cj 应只放行首次、不兜底，"
+                    print(f"  ❌ 未配代理且预算耗尽时 cj 应只放行首次、不兜底，"
                           f"实得 try={_cnt9['try']} fb={_cnt9['fb']} —— "
                           f"重试/兜底链（最坏再 175s）没被拦住")
+                # 配代理：预算耗尽仍放行**一次本地代理兜底**（不发起云）。
+                # ⚠️ 2026-12-03：原实现连代理一起跳过，13:27 的 clist 扫描
+                # 因此只拿到 94/1058（名次不完整）。
+                _M5c.PROXY = "socks5h://127.0.0.1:1080"
+                _cnt9 = {"try": 0, "fb": 0}
+                _M5c.set_data_deadline(time.time() - 1)
+                _M5c.cj(_badurl, retries=3, timeout=1, probe=True)
+                if _cnt9["try"] != 1 or _cnt9["fb"] != 1:
+                    _bad5 += 1
+                    print(f"  ❌ 配代理且预算耗尽时 cj 应只放行首次 + 1 次"
+                          f"代理兜底，实得 try={_cnt9['try']} "
+                          f"fb={_cnt9['fb']}")
             finally:
                 (_M5c.RL.wait, _M5c._fallback_get, _M5c.log,
                  _M5c._daily_log_once, _M5c._host_dead,
                  _M5c.PERMANENTLY_DEAD, _M5c.RL.fail,
-                 _M5c.RL.ok, _M5c._mark_dead) = _sv9
+                 _M5c.RL.ok, _M5c._mark_dead, _M5c.PROXY) = _sv9
                 _M5c.set_data_deadline(None)
         except Exception as _e9:
             _bad5 += 1
@@ -12592,9 +12610,15 @@ def _main(ok_all):
                     print(f"  ❌ 剩 0.5s 时超时变成 {_c10.get('p')!r} —— "
                           f"int() 截成 0 等于 curl「不限制」，比不钳更糟")
                 _c10 = _cap10(-1)
-                if _c10:
+                # ⚠️ 2026-12-03：预算耗尽时仍允许**本地代理**再试一次
+                # （0.2s、不耗外部额度）；云兜底（firecrawl/keenable）禁止。
+                if _c10.get("p") is None or _c10.get("p", 99) > 5:
                     _bad5 += 1
-                    print(f"  ❌ 预算已耗尽仍发起兜底链（{_c10}）")
+                    print(f"  ❌ 预算耗尽时代理未按 ≤5s 收紧（{_c10}）")
+                if "f" in _c10:
+                    _bad5 += 1
+                    print(f"  ❌ 预算耗尽仍发起 firecrawl 云兜底（{_c10}）—— "
+                          f"预算外只允许本地代理，不允许云")
             finally:
                 (_M5.proxy_json, _M5.firecrawl_json, _M5.log,
                  _M5._daily_log_once, _M5.PERMANENTLY_DEAD) = _svb
@@ -19543,6 +19567,16 @@ def _main(ok_all):
                 ok_all = False
                 continue
             _pa = _pd.get("ProgramArguments") or []
+            # ⚠️ 2026-12-03：非 Python 的常驻 job（如 SSH 隧道）没有"脚本"
+            # 参数 —— args[1] 是 `-N` 这类开关。原判据把 -N 当脚本路径，
+            # 必然报「指向的脚本不存在」并把自检置红。只对 python* 解释器
+            # 校验 args[1]；其它 job 只校验可执行文件本身存在。
+            _exe3c = str(_pa[0]) if _pa else ""
+            if not os.path.basename(_exe3c).startswith("python"):
+                if not _exe3c or not os.path.exists(_exe3c):
+                    print(f"  ❌ {_fn}: 可执行文件不存在 {_exe3c or '(空)'}")
+                    ok_all = False
+                continue
             # ⚠️ _pa[1] 可能是**绝对路径**（如 agent 的 wrapper 在
             # .market-watch/agent/ 子目录）—— 原先取 basename 拼到
             # selfcheck 同目录，子目录形态必然误报「脚本不存在」。

@@ -2393,7 +2393,26 @@ def _clear_dead(host):
 # 改成空串默认，需要代理的人自己设
 # `MW_PROXY`（例如 `export MW_PROXY=http://127.0.0.1:7890`）。
 # 设成空串与不设等效，都是禁用（`proxy_get` 见到空 PROXY 直接返回 None）。
-PROXY = os.environ.get("MW_PROXY", "")
+#
+# ⚠️ 2026-12-03：也支持 `conf/config.json` 的 `proxy` 字段（环境变量优先）。
+# 原因：`MW_PROXY` 必须写进 launchd 的 EnvironmentVariables，而 launchd 在
+# job 加载时固化 env —— 改完要么重载 job、要么等重新登录。写进配置文件则
+# **下一轮进程启动即生效**（analyze/collect 每 300s 各起一个新进程），
+# 符合「迁移类改动只改配置、不重启在跑的服务」。
+# 支持 `http://` 与 `socks5h://`（后者把 DNS 交给代理解析 —— 本机 TUN
+# 是 fake-IP 时用普通 socks5 会把 198.18.x 发给代理，必然超时）。
+def _proxy_from_conf(path=None):
+    """读 conf/config.json 的 `proxy`；空/非字符串/文件坏一律返回 ""。"""
+    try:
+        _p = path if path is not None else p_conf("config.json")
+        _d = _load_json(_p, {}) or {}
+        _v = _d.get("proxy") if isinstance(_d, dict) else None
+        return _v.strip() if isinstance(_v, str) and _v.strip() else ""
+    except Exception:
+        return ""
+
+
+PROXY = os.environ.get("MW_PROXY", "") or _proxy_from_conf()
 
 
 def proxy_get(url, ref=None, timeout=12, enc=None):
@@ -3571,6 +3590,14 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     #
     # 减少配额消耗的正确做法是**减少无效发包**（见下面 except 分支对
     # 网关错误页的早退），不是改记账口径。
+    #
+    # ⚠️ 2026-12-03：配置了代理且目标是东财时，直连只试 **1 次**。
+    # `[实测]` 出口被东财按 IP 封禁时（HTTPS/HTTP 的 /api 路径空回），
+    # 3 次重试 × 20s 超时会把整轮扫描预算（85s）烧在第一页 —— 13:27 的
+    # clist 扫描因此只拿到 94/1058，代理根本没轮到。直连失败一次后仍会
+    # 走 `_fallback_get`（代理优先），兜底能力不受影响。
+    if PROXY and not probe and host and "eastmoney.com" in host:
+        retries = 1
     for i in range(retries):
         # ⚠️ 2026-11-21（P1）：取数预算耗尽后**不再追加重试**。
         # 只拦 `i > 0` 与最后的兜底链，**首次尝试永远放行** ——
@@ -3696,12 +3723,14 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     # 兜底成功了也不该改变"直连确实不通"这个事实（否则主机不会被标死，
     # 下一轮又白白重试 3 次）。两者互不干扰。
     if limit:
-        # ⚠️ 2026-11-21（P1）：预算耗尽就不再发起兜底链。
-        # 代理 25s + firecrawl 90s 是整条链里**最贵**的尾巴，而它只在
-        # "直连已经失败"之后才走 —— 那时预算早已耗尽，等于纯超支。
-        # `[实测]` 11:40:20「curl 超时(17s)」之后又拖到 11:42:10 的
-        # firecrawl 超时，就是这一段。
-        if data_expired():
+        # ⚠️ 2026-11-21（P1）：预算耗尽就不再发起**云端**兜底链。
+        # firecrawl 90s 是整条链里最贵的尾巴，而它只在"直连已经失败"之后
+        # 才走 —— 那时预算早已耗尽，等于纯超支。
+        # ⚠️ 2026-12-03：**配置了代理时不跳过** —— 本地代理实测 0.2s、
+        # 不耗外部额度，`_fallback_get` 内部会把它的超时压到 ≤5s，并且
+        # 预算耗尽时只试代理、不试云。原写法把代理和云一起跳过，导致
+        # "直连重试烧光预算 → 代理根本没轮到"（13:27/13:30 实据）。
+        if data_expired() and not PROXY:
             _daily_log_once(f"budget-no-fb-{host or ''}", "budget-no-fb",
                             f"取数预算已耗尽，跳过代理/firecrawl 兜底: "
                             f"{url[:60]}")
@@ -3752,20 +3781,25 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     # 成功率约 24%，不能一刀切掉）。只把它的超时压到"剩余多久"。
     # 预算**已耗尽**时不发起（`cj()` 已在调用前拦过一次，这里是防御层）。
     _lft = data_left()
+    _budget_out = False
     if _lft is not None:
         if _lft <= 0:
-            _daily_log_once(f"no-grace-{host or ''}", "fcfallback",
-                            f"取数预算已耗尽，不发起代理/firecrawl 兜底: "
-                            f"{url[:60]}")
-            return None
-        _t_want = max(1, int(timeout or 20))
-        if _lft < _t_want:
-            _daily_log_once(f"clamp-{host or ''}", "fallback-clamp",
-                            f"兜底超时按剩余预算收紧: {_t_want}s → "
-                            f"{int(_lft)}s（{host or '未命名主机'}）")
-            # ⚠️ 必须 `max(1, …)`：`int(0.5)` = 0，会把超时传成 **0 秒**
-            # （curl `--max-time 0` 语义是"不限制"，比不钳还糟）。
-            timeout = max(1, int(_lft))
+            # ⚠️ 2026-12-03：预算耗尽时**仍允许本地代理**再试一次。
+            # 代理 0.2s、不耗外部额度，而云兜底（firecrawl/keenable）必须
+            # 跳过。`[实测]` 13:27 clist 扫描：直连重试把 85s 预算烧光后
+            # 连代理都被一并跳过，热点榜只拿到 94/1058（名次不完整）。
+            # 这里只压超时到 ≤5s，不让一条已耗尽的链路再拖 20s。
+            _budget_out = True
+            timeout = min(max(1, int(timeout or 20)), 5)
+        else:
+            _t_want = max(1, int(timeout or 20))
+            if _lft < _t_want:
+                _daily_log_once(f"clamp-{host or ''}", "fallback-clamp",
+                                f"兜底超时按剩余预算收紧: {_t_want}s → "
+                                f"{int(_lft)}s（{host or '未命名主机'}）")
+                # ⚠️ 必须 `max(1, …)`：`int(0.5)` = 0，会把超时传成 **0 秒**
+                # （curl `--max-time 0` 语义是"不限制"，比不钳还糟）。
+                timeout = max(1, int(_lft))
     _d = proxy_json(url, ref=ref, timeout=timeout)
     if _d is not None:
         _proxy_fallback_log_once(host)
@@ -3775,6 +3809,12 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
         # 否则直连的失败会攒到阈值、把后续请求的兜底也一起关掉。
         _site_reset(_sited)
         return _d
+    if _budget_out:
+        _daily_log_once(f"no-grace-{host or ''}", "fcfallback",
+                        f"取数预算已耗尽，不发起 firecrawl/keenable 云兜底: "
+                        f"{url[:60]}")
+        # 预算耗尽不是站点故障：照旧不记站点连击（与原先的早退语义一致）
+        return None
     # ⚠⚠ 2026-11-11（审查，P2）：**firecrawl 不能硬编码自己的 90s**。
     # 原写 `timeout=FIRECRAWL_TIMEOUT`（固定 90s），而 `cj()` 的 `timeout` 参数
     # 已经贯穿了直连重试与代理两档 —— 只有末端这档不认账。
