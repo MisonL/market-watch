@@ -3618,7 +3618,22 @@ def build_brief(q, sg, hits, now, hot=None, slot=None):
             L.append(f"  （本段缺 {len(_miss)} 项数据未取到："
                      f"{'、'.join(_miss)}）")
     _sec("【指数】" + _idx_tag, ("index",), False)
-    _sec("【关注板块】" + _a_tag, ("push",), True)
+    # ⚠️ 2026-12-03：板块行来自当日旧快照时（见 `_fill_sectors_from_today_snapshot`），
+    # 段头必须写明数据时点 —— 否则读者会把 20 分钟前的资金流当成当前。
+    _snap_hhmm = ""
+    for _sgx, _itx in _cfg_items("push"):
+        if not isinstance(_itx, dict):
+            continue
+        _cx = M._cfg_id(_itx, "code")
+        if not _cx:
+            continue
+        _xx = _pq(q, M._sid(_cx), _cx)
+        if isinstance(_xx, dict) and _xx.get("_snap_hhmm"):
+            _snap_hhmm = str(_xx["_snap_hhmm"])
+            break
+    _sec("【关注板块】" + _a_tag
+         + (f"（数据截至 {_snap_hhmm} 快照）" if _snap_hhmm else ""),
+         ("push",), True)
     # ⚠️ 港股**整日休市**（重阳/佛诞/受难节等 A 股照常交易的日子）时，
     # 【港股】段拿不到当日行情，若不标注，读者看到的就是一串「（本段无数据）」
     # —— 与"数据源坏了"完全同形。实测 2026-10-19 重阳节翌日，用户两次追问
@@ -5973,6 +5988,85 @@ def _quotes_from_snapshot(max_age_s=360, now=None):
         return out or None
     except Exception:
         return None
+
+
+def _fill_sectors_from_today_snapshot(q, now=None, max_age_s=3600):
+    """板块行**全缺**时，用当日最近快照补齐 brief 的渲染数据（2026-12-03）。
+
+    `[实测]` 2026-12-03 11:30「上午小结」：东财两种协议同时被判不可达，
+    collect 整轮跳过（快照停在 11:08），analyze 自取也只拿到指数/港股 ——
+    推送里「关注板块」只剩「数据暂缺」，而 22 分钟前的板块事实其实是有的。
+    "没取到 ≠ 没有"：旧数据可以用，但必须**标明时点**。
+
+    约束（每条都对应一个已踩过的坑）：
+      · 只补 `push` 配置里的板块，且只在**一个都没取到**时补 —— 部分缺失
+        仍走「另有 N 个板块本轮无数据」披露，绝不把新旧行混在一段里；
+      · 快照必须是**当日**且 `max_age_s` 内（默认 1h）：更旧的资金流
+        说明不了"本轮"，宁可继续写「数据暂缺」；
+      · 每行打 `_snap_hhmm` 标记，`build_brief` 的段头与
+        `_ensure_sector_gap` 的兜底句据此标注「数据截至 HH:MM 快照」；
+      · **只用于渲染**：调用点在 detect/urgent 之后，旧价绝不回流到
+        事件判定（见 `_quotes_from_snapshot` 的 360s 闸门）。
+      · 短码镜像键一并写入 —— `row()` 用配置里的短码 `_pq(q, k)` 取值，
+        quotes() 末尾也是这么补的；只写完整 secid 会渲染不出来。
+    """
+    if not isinstance(q, dict):
+        return q
+    try:
+        _items = [M._cfg_id(_i, "code") for _seg, _i in _cfg_items("push")
+                  if isinstance(_i, dict)]
+    except Exception:
+        return q
+    _codes = [c for c in _items if c]
+    if not _codes:
+        return q
+    for _c in _codes:
+        _x = _pq(q, M._sid(_c), _c)
+        if isinstance(_x, dict) and M.isnum(_x.get("f3")):
+            return q          # 已有任一板块行：不混新旧，交给披露逻辑
+    try:
+        _d = M._load_json(M.PENDING, None)
+    except Exception:
+        return q
+    if not isinstance(_d, dict):
+        return q
+    _now = now if isinstance(now, datetime.datetime) else datetime.datetime.now()
+    if _d.get("date") != _now.date().isoformat():
+        return q
+    _ts = _d.get("time")
+    if not isinstance(_ts, str) or len(_ts) < 16:
+        return q
+    try:
+        _snap_dt = datetime.datetime.strptime(_ts[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        return q
+    if abs((_now - _snap_dt).total_seconds()) > max_age_s:
+        return q
+    _sec = _d.get("sec")
+    if not isinstance(_sec, dict):
+        return q
+    _hhmm = _ts[11:16]
+    _out = dict(q)
+    _n = 0
+    for _c in _codes:
+        _r = _sec.get(M._sid(_c)) or _sec.get(_c)
+        if not isinstance(_r, dict) or not M.isnum(_r.get("px")):
+            continue
+        _row = {f: _r[s] for s, f in _SNAP_TO_F.items()
+                if M.isnum(_r.get(s)) or (s == "name" and _r.get(s))}
+        if M.isnum(_row.get("f62")):
+            _row["f62"] = _row["f62"] * _F62_SCALE      # 亿 -> 元，与 quotes() 同口径
+        _row["_snap_hhmm"] = _hhmm
+        _out[M._sid(_c)] = _row
+        # 短码镜像键：`row()` 用配置里的 code 调 `_pq(q, k)`，而 `_pq`
+        # 只会「完整→短」兜底、不会反向补 —— 配置写完整码时也必须能查到。
+        _out[str(_c).split(".")[-1]] = _row
+        _n += 1
+    if not _n:
+        return q
+    _log(f"板块行全部未取到，已用当日 {_hhmm} 快照补齐 {_n} 个"
+         f"（仅用于渲染，段头标注数据时点）")
+    return _out
 
 
 def _storage_from_snapshot(max_age_s=360, now=None):
@@ -8813,6 +8907,30 @@ def _ensure_sector_gap(txt, q):
         # 就不会补披露（2026-12-03）。
         if not isinstance(_x, dict) or not M.isnum(_x.get("f3")):
             _miss.append(_i.get("name") or _code)
+    # ⚠️ 2026-12-03：q 被当日快照补齐时（`_fill_sectors_from_today_snapshot`），
+    # 段落必须自报数据时点 —— 否则读者会把旧资金流当成当前。
+    # 必须放在 `if not _miss: return txt` **之前**：补齐后 `_miss` 为空，
+    # 走不到后面的"全部缺失"兜底分支，标注就丢了。
+    _snap_hhmm = ""
+    for _i0 in _items:
+        _c0 = M._cfg_id(_i0, "code")
+        if not _c0:
+            continue
+        _x0 = _pq(q, M._sid(_c0), _c0)
+        if isinstance(_x0, dict) and _x0.get("_snap_hhmm"):
+            _snap_hhmm = str(_x0["_snap_hhmm"])
+            break
+    if _snap_hhmm:
+        _l0 = txt.split("\n")
+        _h0 = next((_n0 for _n0, _ln0 in enumerate(_l0)
+                    if _ln0.strip().startswith("**关注板块")), None)
+        if _h0 is not None:
+            _near = "\n".join(_l0[_h0:_h0 + 3])
+            if "快照" not in _near:
+                _l0.insert(_h0 + 1,
+                           f"（数据截至 {_snap_hhmm} 快照，本轮板块源未取到）")
+                txt = "\n".join(_l0)
+                _log(f"关注板块来自 {_snap_hhmm} 快照，已在段内标注数据时点")
     if not _miss:
         return txt
     _lines = txt.split("\n")
@@ -9483,6 +9601,11 @@ def _run_after_inflight(now, force, dry, hm, st, q, sg, hits, hourly, urgent,
             for _k, _ in hits:
                 if _k in SLOTS:
                     slot = _k; break
+    # ⚠️ 2026-12-03（用户实报 11:30「关注板块 数据暂缺」）：板块行全缺、
+    # 但当日已有成功快照时，用最近一份补齐 brief 的**渲染数据**。
+    # 位置必须在 detect/urgent 之后 —— 旧价只用于展示，不参与事件判定；
+    # 段头会标注「数据截至 HH:MM 快照」（见 build_brief 与 _ensure_sector_gap）。
+    q = _fill_sectors_from_today_snapshot(q, now=now)
     brief=build_brief(q,sg,hits,now,hot=hot,slot=slot)
     # ⚠⚠ 2026-11-07（复核 F7）：快讯是**外部不可信数据**，必须有断言边界。
     # 原先它只经过单行/标记符净化就被直接拼进 brief，而 brief 与可信写作
