@@ -31,6 +31,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -38,6 +39,29 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 能锁住它：删掉/拼错一个名字（审查 M12 的形态）必须变红。
 _MAINT_LOGS = ("marketwarm.out", "marketwarm.err",
                "marketproxy.out", "marketproxy.err")
+
+# 每次**完整**预热落一份状态，供 selfcheck 在 08:4x 直接判红。
+# 只写完整运行（`--limit` 调试运行不写，否则会用 rc=0 掩盖当天失败）。
+_LAST_LIMIT = 0
+
+
+def _status_path():
+    return (os.environ.get("MW_WARM_STATUS_FILE")
+            or os.path.join(_ROOT, "state", "cache",
+                            "marketwarm_status.json"))
+
+
+def _write_status(path, rc, reason):
+    """原子写状态（0600）。selfcheck 的 `[预热任务]` 读它。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {"ts": time.time(),
+               "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "rc": int(rc), "reason": str(reason)[:200]}
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 def _rotate(path, limit=512 * 1024):
@@ -111,13 +135,15 @@ def _paged_codes(fetch, fs, max_pn=20, pz=100, with_meta=False):
     return (_codes, _complete) if with_meta else _codes
 
 
-def main(argv=None):
+def _run(argv=None):
+    global _LAST_LIMIT
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--workers", type=int, default=6,
                     help="并发抓取数（默认 6）")
     ap.add_argument("--limit", type=int, default=0,
                     help="只预热前 N 个板块（0 = 全部，调试用）")
     a = ap.parse_args(argv if argv is not None else sys.argv[1:])
+    _LAST_LIMIT = int(a.limit or 0)
 
     # 维护任务（本预热任务 + SSH 隧道）的 launchd 日志没有 app 脚本轮转，
     # 由本工具每天跑的时候顺手做一次单代轮转（阈值 512KB，与 selfcheck 同）。
@@ -202,6 +228,30 @@ def main(argv=None):
     # 部分失败不能报成功（审查 P2）：列表分页未确认、抓取异常、或过多
     # 板块 miss（>3，容忍个别无成分股的板块）都按失败退出。
     return 0 if (err == 0 and not _incomplete and miss <= 3) else 1
+
+
+def main(argv=None):
+    """执行预热并落状态；`--limit` 调试运行不覆盖生产状态。"""
+    _sp = _status_path()
+    try:
+        rc = _run(argv)
+    except SystemExit:
+        raise                       # --help 等，状态不变
+    except Exception as e:
+        try:
+            _write_status(_sp, 99, f"{type(e).__name__}: {str(e)[:160]}")
+        except Exception:
+            pass
+        raise
+    if _LAST_LIMIT == 0:
+        try:
+            _write_status(_sp, rc, {0: "ok",
+                                    1: "list/members incomplete",
+                                    2: "proxy not configured"}.get(rc, "failed"))
+        except Exception as e:
+            print(f"警告：预热状态写入失败: {type(e).__name__}: {e}",
+                  file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":

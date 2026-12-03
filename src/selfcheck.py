@@ -487,6 +487,43 @@ def _delivery_day_pick(rows, today):
     return None, None
 
 
+# 预热任务状态（2026-12-04）。`tools/warm_members.py` 每次完整运行后写
+# `state/cache/marketwarm_status.json`；自检在 08:4x 读它，失败/超过
+# 36h 未跑直接置红。原先只看缓存是否为空/陈旧 3 天，warm 失败后最多
+# 静默 3 天（w3 审查 P1）。
+_WARM_STATUS_MAX_AGE = 36 * 3600
+
+
+def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE):
+    """返回 `(state, message)`；state ∈ ok / fail / unverified。
+
+    判据顺序：先判“有没有可用状态”（缺文件/坏形状 -> unverified，不伪造
+    失败），再判时间（>36h 视为任务未运行/睡眠错过），最后判 rc。
+    """
+    if not isinstance(payload, dict):
+        return ("unverified", "预热任务尚无状态记录（下次完整运行后生效）")
+    try:
+        _ts = float(payload.get("ts"))
+    except (TypeError, ValueError):
+        return ("unverified", "预热状态缺少有效时间戳")
+    _now = time.time() if now is None else float(now)
+    _age = _now - _ts
+    if _age < -300:
+        return ("unverified", f"预热状态时间戳在未来（{-_age:.0f}s）")
+    if _age > max_age:
+        return ("fail", f"上次完整预热已是 {_age / 3600:.1f}h 前"
+                        f"（>{max_age / 3600:.0f}h）—— 任务可能未运行/"
+                        f"被睡眠错过")
+    try:
+        _rc = int(payload.get("rc"))
+    except (TypeError, ValueError):
+        return ("unverified", "预热状态缺少有效 rc")
+    if _rc != 0:
+        _rs = str(payload.get("reason") or "failed")
+        return ("fail", f"上次预热 rc={_rc}（{_rs}）—— 看 logs/marketwarm.err")
+    return ("ok", f"上次完整预热 {_age / 3600:.1f}h 前成功")
+
+
 # 当日「模板兜底轮数占真调 AI 轮数」的告警阈值（2026-11-03 加，P1）。
 #
 # ⚠️ 存在的理由：AI **成功时一行日志都不打**，只有失败留痕。于是
@@ -7756,6 +7793,31 @@ def _main(ok_all):
         _unverified[0] += 1
         print(f"  ⚠️  成分股缓存检查异常（本项未验证）: "
               f"{type(_e_mem).__name__}: {_e_mem}")
+
+    # 11.44) 预热任务状态：每次完整运行的 rc + 时间。
+    print("\n[预热任务]")
+    try:
+        import json as _json_wst
+        _wst_path = p_cache("marketwarm_status.json")
+        _wst_payload = None
+        try:
+            with open(_wst_path, encoding="utf-8") as _f_wst:
+                _wst_payload = _json_wst.load(_f_wst)
+        except FileNotFoundError:
+            _wst_payload = None
+        _wst_state, _wst_msg = _warm_status_verdict(_wst_payload)
+        if _wst_state == "ok":
+            print(f"  ✅ {_wst_msg}")
+        elif _wst_state == "fail":
+            print(f"  ❌ {_wst_msg}")
+            ok_all = False
+        else:
+            _unverified[0] += 1
+            print(f"  ⚠️  {_wst_msg}（本项未验证）")
+    except Exception as _e_wst:
+        _unverified[0] += 1
+        print(f"  ⚠️  预热状态检查异常（本项未验证）: "
+              f"{type(_e_wst).__name__}: {_e_wst}")
 
     # 11.45) 新鲜度闸门的**覆盖面**：每条取数路径都必须带上 _ts。
     #

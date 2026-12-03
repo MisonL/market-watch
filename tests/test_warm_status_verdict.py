@@ -1,0 +1,87 @@
+"""预热任务状态判据（2026-12-04）。
+
+## 现场
+
+`tools/warm_members.py` 失败时只写 stderr 并返回非 0；launchd 不告警，
+自检原先只看缓存空/陈旧 3 天 —— warm 连续失败最多静默 3 天（w3 P1）。
+
+现在每次**完整**运行写 `state/cache/marketwarm_status.json`，自检在
+08:4x 读它：rc≠0 或 >36h 未跑直接置红，走既有 webhook。
+
+## 判据
+
+① 缺文件/坏形状 -> unverified（不伪造失败）
+② 时间戳在未来（时钟回拨）-> unverified
+③ >36h 未跑 -> fail（任务未运行/被睡眠错过）
+④ rc≠0 -> fail，带原因指向 marketwarm.err
+⑤ rc=0 且新鲜 -> ok
+⑥ 自检 `_main` 真的调用判据（AST，注释不算）
+"""
+import ast
+import os
+import sys
+import tempfile
+import time
+
+os.environ["MW_DIR"] = tempfile.mkdtemp(prefix="mw_wstv_")
+for _d in ("state/history", "state/cache", "conf", "logs"):
+    os.makedirs(os.path.join(os.environ["MW_DIR"], _d), exist_ok=True)
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+import selfcheck as SC  # noqa: E402
+
+_ok = 0
+
+
+def check(cond, msg):
+    global _ok
+    if not cond:
+        raise SystemExit("FAIL: " + msg)
+    _ok += 1
+
+
+_NOW = 1_800_000_000.0
+
+
+def _v(payload, now=_NOW, **kw):
+    return SC._warm_status_verdict(payload, now=now, **kw)
+
+
+# ① 缺状态/坏形状
+check(_v(None)[0] == "unverified", "缺状态应 unverified（不能伪造失败）")
+check(_v({})[0] == "unverified", "空 dict 应 unverified")
+check(_v({"ts": "x"})[0] == "unverified", "坏时间戳应 unverified")
+check(_v({"ts": _NOW, "rc": "x"})[0] == "unverified", "坏 rc 应 unverified")
+
+# ② 未来时间戳
+check(_v({"ts": _NOW + 3600, "rc": 0})[0] == "unverified",
+      "未来时间戳应 unverified")
+
+# ③ 超过 36h
+_s, _m = _v({"ts": _NOW - 37 * 3600, "rc": 0})
+check(_s == "fail" and "36h" in _m, f"37h 未跑应 fail：{_s}/{_m}")
+
+# ④ rc 非 0
+_s, _m = _v({"ts": _NOW - 3600, "rc": 2, "reason": "proxy not configured"})
+check(_s == "fail" and "rc=2" in _m and "marketwarm.err" in _m,
+      f"rc=2 应 fail 并指向日志：{_s}/{_m}")
+
+# ⑤ 成功且新鲜
+_s, _m = _v({"ts": _NOW - 3600, "rc": 0})
+check(_s == "ok" and "成功" in _m, f"rc=0 新鲜应 ok：{_s}/{_m}")
+
+# ⑥ 接线：`_main` 里必须有真正的 Call（注释掉会变红）
+_src = open(os.path.join(_ROOT, "src", "selfcheck.py"),
+            encoding="utf-8").read()
+_t = ast.parse(_src)
+_main = next((n for n in _t.body
+              if isinstance(n, ast.FunctionDef) and n.name == "_main"), None)
+check(_main is not None, "selfcheck.py 里找不到 _main")
+_calls = [n for n in ast.walk(_main)
+          if isinstance(n, ast.Call)
+          and isinstance(n.func, ast.Name)
+          and n.func.id == "_warm_status_verdict"]
+check(_calls, "自检没有调用 `_warm_status_verdict` —— warm 失败仍只能等缓存陈旧")
+
+print(f"ALL PASS ({_ok} 断言)")

@@ -121,7 +121,7 @@ check(True, "不存在的路径应静默")
 # `--limit 5` 被当成“列表只有 5 个”而中止，调试路径根本走不通）。
 import ast as _ast2
 import inspect as _inspect2
-_t2 = _ast2.parse(_inspect2.getsource(WM.main))
+_t2 = _ast2.parse(_inspect2.getsource(WM._run))
 _guard_l = [_n.lineno for _n in _ast2.walk(_t2)
             if isinstance(_n, _ast2.Compare)
             and any(isinstance(_c, _ast2.Constant) and _c.value == 900
@@ -134,13 +134,61 @@ _lim_l = [_n.lineno for _n in _ast2.walk(_t2)
 check(_guard_l and _lim_l and min(_guard_l) < min(_lim_l),
       "`--limit` 截断排在 <900 完整性守卫之前 —— 调试参数会被误判中止")
 
+# ⑦b 每次完整运行落状态；`--limit` 调试运行不覆盖生产状态
+import json as _json
+_td_st = _tf.mkdtemp(prefix="mw_wst_")
+_sp = os.path.join(_td_st, "status.json")
+_orig_run = WM._run
+_orig_lim = WM._LAST_LIMIT
+_orig_env = os.environ.get("MW_WARM_STATUS_FILE")
+os.environ["MW_WARM_STATUS_FILE"] = _sp
+try:
+    def _fake_ok(argv=None):
+        WM._LAST_LIMIT = 0
+        return 0
+    WM._run = _fake_ok
+    check(WM.main([]) == 0, "包装器未透传 rc")
+    _st = _json.load(open(_sp, encoding="utf-8"))
+    check(_st.get("rc") == 0 and isinstance(_st.get("ts"), float),
+          f"完整运行没写成功状态：{_st}")
+    check((os.stat(_sp).st_mode & 0o777) == 0o600, "状态文件权限不是 600")
+
+    os.remove(_sp)
+    def _fake_lim(argv=None):
+        WM._LAST_LIMIT = 5
+        return 0
+    WM._run = _fake_lim
+    WM.main([])
+    check(not os.path.exists(_sp),
+          "`--limit` 调试运行覆盖了生产状态 —— 会用 rc=0 掩盖当天失败")
+
+    def _fake_raise(argv=None):
+        WM._LAST_LIMIT = 0
+        raise RuntimeError("boom")
+    WM._run = _fake_raise
+    try:
+        WM.main([])
+        check(False, "异常应向上抛")
+    except RuntimeError:
+        pass
+    _st = _json.load(open(_sp, encoding="utf-8"))
+    check(_st.get("rc") == 99 and "boom" in str(_st.get("reason")),
+          f"异常运行没有落 rc=99：{_st}")
+finally:
+    WM._run = _orig_run
+    WM._LAST_LIMIT = _orig_lim
+    if _orig_env is None:
+        os.environ.pop("MW_WARM_STATUS_FILE", None)
+    else:
+        os.environ["MW_WARM_STATUS_FILE"] = _orig_env
+
 # ⑦ 维护日志清单：名字与调用两侧都锁住
 check(WM._MAINT_LOGS == ("marketwarm.out", "marketwarm.err",
                          "marketproxy.out", "marketproxy.err"),
       f"维护日志清单被改了：{WM._MAINT_LOGS!r}")
 import ast as _ast
 import inspect as _inspect
-_tm = _ast.parse(_inspect.getsource(WM.main))
+_tm = _ast.parse(_inspect.getsource(WM._run))
 _used = {_n.id for _n in _ast.walk(_tm) if isinstance(_n, _ast.Name)}
 check("_MAINT_LOGS" in _used,
       "main 没使用 `_MAINT_LOGS` —— 轮转清单又变回散落字面量，"
