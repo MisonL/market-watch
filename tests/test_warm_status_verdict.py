@@ -68,6 +68,15 @@ check(_s == "ok" and "无交易日" in _m,
       f"长假期间 50h 未跑应放行：{_s}/{_m}")
 _s, _m = _v({"ts": _NOW - 50 * 3600, "rc": 0}, trading_days_elapsed=1)
 check(_s == "fail", f"期间有 1 个交易日时 50h 未跑应 fail：{_s}/{_m}")
+# rc 失败不能被“期间无交易日”放过
+_s, _m = _v({"ts": _NOW - 50 * 3600, "rc": 2}, trading_days_elapsed=0)
+check(_s == "fail" and "rc=2" in _m,
+      f"跨长假的失败状态被放过了：{_s}/{_m}")
+# 非交易日跳过的成功状态文案要区分“完整预热”
+_s, _m = _v({"ts": _NOW - 3600, "rc": 0,
+             "reason": "non-trading-day, cache fresh"})
+check(_s == "ok" and "非交易日跳过" in _m,
+      f"非交易日跳过的文案不对：{_s}/{_m}")
 
 # ③c 交易日计数：周六到周一 = 1；国庆 10-01..10-07 = 0
 import datetime as _dt

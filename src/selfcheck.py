@@ -539,13 +539,7 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
     _age = _now - _ts
     if _age < -300:
         return ("unverified", f"预热状态时间戳在未来（{-_age:.0f}s）")
-    if _age > max_age:
-        if trading_days_elapsed == 0:
-            return ("ok", f"上次预热 {_age / 3600:.1f}h 前，期间无交易日"
-                          f" —— 无需运行")
-        return ("fail", f"上次完整预热已是 {_age / 3600:.1f}h 前"
-                        f"（>{max_age / 3600:.0f}h）—— 任务可能未运行/"
-                        f"被睡眠错过")
+    # rc 先于“时间容差”判：失败状态不能因为跨了周末/长假就被放过。
     try:
         _rc = int(payload.get("rc"))
     except (TypeError, ValueError):
@@ -553,6 +547,17 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
     if _rc != 0:
         _rs = str(payload.get("reason") or "failed")
         return ("fail", f"上次预热 rc={_rc}（{_rs}）—— 看 logs/marketwarm.err")
+    if _age > max_age:
+        if trading_days_elapsed == 0:
+            return ("ok", f"上次预热 {_age / 3600:.1f}h 前，期间无交易日"
+                          f" —— 无需运行")
+        return ("fail", f"上次完整预热已是 {_age / 3600:.1f}h 前"
+                        f"（>{max_age / 3600:.0f}h）—— 任务可能未运行/"
+                        f"被睡眠错过")
+    _rs_ok = str(payload.get("reason") or "ok")
+    if _rs_ok.startswith("non-trading-day"):
+        return ("ok", f"上次运行 {_age / 3600:.1f}h 前在非交易日跳过"
+                      f"（缓存仍新鲜）")
     return ("ok", f"上次完整预热 {_age / 3600:.1f}h 前成功")
 
 

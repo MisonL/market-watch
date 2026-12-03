@@ -179,6 +179,31 @@ def _run(argv=None):
     import marketlib as M
     import hot
 
+    hot.CACHE = os.path.join(_ROOT, "state", "cache", "members")
+    hot._mem_deadline[0] = 0                 # 不设预算
+
+    # 非交易日且缓存新鲜 -> 跳过（w3 P2-8：周末/节假日仍打 1058 个请求，
+    # 集中同一出口会加大东财风控面）。缓存接近 TTL 时仍预热。
+    # ⚠️ 这一步放在代理检查**之前**：周末缓存新鲜时，代理临时停掉也不该
+    # 报 rc=2（没有需要预热的东西）；缓存陈旧/缺失时才要求代理可用。
+    try:
+        _is_td = bool(M.is_trading_day(datetime.date.today(), warn=False))
+    except Exception:
+        _is_td = True                        # 日历不可用时不拦，宁可多跑
+    _newest_mt = None
+    try:
+        _mfs = [os.path.join(hot.CACHE, f) for f in os.listdir(hot.CACHE)]
+        _mfs = [f for f in _mfs if os.path.isfile(f)]
+        if _mfs:
+            _newest_mt = max(os.path.getmtime(f) for f in _mfs)
+    except Exception:
+        pass
+    if _nontrading_skip(_is_td, _newest_mt):
+        print("非交易日且成分股缓存最新一份 <5 天，跳过本轮预热",
+              flush=True)
+        _LAST_REASON = "non-trading-day, cache fresh"
+        return 0
+
     _cfg = {}
     try:
         with open(os.path.join(_ROOT, "conf", "config.json"),
@@ -199,28 +224,6 @@ def _run(argv=None):
     # 本地限流（预热是一次性批量操作，不需要为每个板块付一次直连失败）。
     M.cj = M.proxy_json
     M.set_data_deadline(None)
-    hot.CACHE = os.path.join(_ROOT, "state", "cache", "members")
-    hot._mem_deadline[0] = 0                 # 不设预算
-
-    # 非交易日且缓存新鲜 -> 跳过（w3 P2-8：周末/节假日仍打 1058 个请求，
-    # 集中同一出口会加大东财风控面）。缓存接近 TTL 时仍预热。
-    try:
-        _is_td = bool(M.is_trading_day(datetime.date.today(), warn=False))
-    except Exception:
-        _is_td = True                        # 日历不可用时不拦，宁可多跑
-    _newest_mt = None
-    try:
-        _mfs = [os.path.join(hot.CACHE, f) for f in os.listdir(hot.CACHE)]
-        _mfs = [f for f in _mfs if os.path.isfile(f)]
-        if _mfs:
-            _newest_mt = max(os.path.getmtime(f) for f in _mfs)
-    except Exception:
-        pass
-    if _nontrading_skip(_is_td, _newest_mt):
-        print("非交易日且成分股缓存最新一份 <5 天，跳过本轮预热",
-              flush=True)
-        _LAST_REASON = "non-trading-day, cache fresh"
-        return 0
 
     _t2, _ok2 = _paged_codes(M.proxy_json, "m:90+t:2", with_meta=True)
     _t3, _ok3 = _paged_codes(M.proxy_json, "m:90+t:3", with_meta=True)
