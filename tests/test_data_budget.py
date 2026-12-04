@@ -606,6 +606,12 @@ _save9 = {"proxy": _M8.proxy_json, "fc": _M8.firecrawl_json,
 def _capture9(left):
     """在给定剩余预算下调用 _fallback_get，返回 (proxy超时, firecrawl超时)。"""
     _cap9 = {}
+    # ⚠️ 2026-12-04：`_budget_proxy_calls` 是**每进程**累计的，前面几个小节
+    # 在预算耗尽路径上可能已经试过代理；轮到本项时若已到 8 次上限，
+    # `_fallback_get` 会在调代理前直接返回，用例就得到 None —— 这是
+    # 测试顺序依赖，不是钳制逻辑坏了。每次快照并清零，结束恢复。
+    _bpc9 = _M8._budget_proxy_calls[0]
+    _M8._budget_proxy_calls[0] = 0
     _M8.proxy_json = lambda url, ref=None, timeout=20, **kw: (
         _cap9.__setitem__("proxy", timeout), None)[1]
     _M8.firecrawl_json = lambda url, timeout=90, **k: (
@@ -621,6 +627,7 @@ def _capture9(left):
         _M8._fallback_get("http://x.test/a", timeout=20)
     finally:
         _M8.set_data_deadline(None)
+        _M8._budget_proxy_calls[0] = _bpc9
     return _cap9
 
 
