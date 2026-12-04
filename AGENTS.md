@@ -1,0 +1,50 @@
+# 项目约定（market-watch）
+
+全局约定见 `~/.agents/AGENTS.md`；这里只写本项目特有的规则。冲突时按
+「用户当次的话 > 本文件 > 全局约定 > 工具默认行为」取舍。
+
+## 测试与门禁
+
+- 所有测试必须走 `MW_DIR` 沙箱；`tests/run_all.sh` 已为每个用例导出独立的
+  `MW_DIR` 与 `MW_FC_PACE_FILE`。新增用例不得写生产 `state/`、`logs/` 或
+  firecrawl 账号级配额窗口。
+- 测试文件数下限 121（`tests/run_all.sh` 的 `_MIN_TESTS`）；新增/删除测试时
+  同步修改下限。
+- 变异锚点在 `src/selfcheck_mutation.py`：改源码必须同步 `old` 文本；锚点
+  完整性 411 条必须全过。
+- 关键修复先证明故障注入/变异会红，再修绿。还原变异用 `cp` 备份恢复，
+  **不要**用 `git checkout`（会抹掉未提交改动）。
+- 发布前至少：`run_all` 全绿、`src/selfcheck.py` rc=0、锚点 411/0。
+  大改应跑全量变异（2~6 小时）；没跑要在发布说明里明确写“未跑全量”。
+
+## 生产运行
+
+- 本目录就是生产根。不要重启/停止 launchd 服务；配置改动只改文件，等下次
+  加载生效。
+- 不写生产 `state/`/`logs/`；不删别人的锁文件；不清正在跑的进程。
+- 改 plist 前备份，改完 `plutil -lint`；不要在未说明影响和回滚方式时动生产配置。
+- 密钥只在 `conf/config.json`（600），不进代码、日志、提交、示例。
+
+## Git 与发布
+
+- 小改可直接提交 `main`；功能、重构、跨文件改动走分支 + PR，CI 绿再合。
+  主分支不 force-push，不重写共享历史。
+- `push`、打 tag、发 Release 必须得到用户明确授权。
+- 发版顺序固定为：目标 commit CI 全绿 → annotated tag → push tag →
+  GitHub Release。**已推送的 tag 不移动、不删除**；CI 红了就修完用新
+  commit 和新 tag。
+- 版本用日期 tag `release-YYYY-MM-DD`；每次发布更新 `CHANGELOG.md`
+  的 Added/Changed/Fixed/Security 与验证结果。
+
+## 文档
+
+- 行为、配置、测试约定变了，同步 README / CONTRIBUTING / CHANGELOG。
+- 文档里的反引号仓库路径必须真实存在（`tests/test_doc_contract.py`）；
+  纯运行态文件名不要放进反引号路径契约。
+- 不新增文档覆盖率/格式门禁脚本；现有契约检查已经够用。
+
+## 工具与清理
+
+- 联网默认 keenable；整站抓取用 firecrawl；浏览器默认 ego-browser。
+- 长任务放后台/远程，不在本机跑满；用完清理临时目录、worktree、worker、
+  终端和自建进程。只清自己的，删前先确认没有未合并改动。

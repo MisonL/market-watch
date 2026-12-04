@@ -1,6 +1,7 @@
 # market-watch
 
 [![test](https://github.com/MisonL/market-watch/actions/workflows/test.yml/badge.svg)](https://github.com/MisonL/market-watch/actions/workflows/test.yml)
+[![release](https://img.shields.io/github/v/release/MisonL/market-watch?label=release)](https://github.com/MisonL/market-watch/releases)
 
 A 股 / 港股盘中盯盘与推送系统。定时抓取行情、判断异动、生成简报并推送
 到企业微信群。
@@ -252,6 +253,16 @@ python3 src/selfcheck_mutation.py
 
 自检除了数据源/契约检查，还会看 `[预热任务]`（最近一次完整预热的
 rc 与按交易日计龄）和 `[代理隧道]`（marketproxy 是否已加载且运行）。
+
+---
+
+## 版本与发布
+
+- 版本用日期 tag `release-YYYY-MM-DD`，变更见 `CHANGELOG.md`。
+- 发版顺序：目标提交 CI 全绿 → annotated tag → push tag → GitHub Release；
+  **已推送的 tag 不移动、不删除**，CI 红了用新 commit 和新 tag。
+- 项目内开发、测试、生产操作约定见 `AGENTS.md`；提交流程见
+  `CONTRIBUTING.md`。
 
 ---
 

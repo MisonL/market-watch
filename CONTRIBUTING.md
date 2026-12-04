@@ -104,3 +104,24 @@ MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 - 资金流字段 `f62`/`f184` 是东财独有加工数据，降级源没有
 - 降级链改动请先读 `marketlib.py` 里 `DEAD_TTL` / `_host_dead` / `_fallback_get`
   的长注释 —— 那里记录了 2026-11-17 一次真实事故的教训
+
+## 分支、提交与发布
+
+- 小改可直接提交 `main`；功能、重构、跨文件改动走分支 + PR，CI 绿再合。
+  主分支不 force-push，不重写共享历史。
+- 提交信息用 Conventional Commits；一个提交只做一件事，功能/格式化/重构
+  不混在一起。
+- `push`、打 tag、发 Release 必须得到用户明确授权。
+- 版本用日期 tag `release-YYYY-MM-DD`；每次发布更新 `CHANGELOG.md`。
+- 发版顺序固定：目标 commit CI 全绿 → annotated tag → push tag →
+  GitHub Release；已推送 tag 不移动。CI 红了用新 commit 和新 tag。
+
+发布前检查清单：
+
+1. `git status` 干净；没有密钥/生成物/无关改动。
+2. `bash tests/run_all.sh` 121/0。
+3. `python3 src/selfcheck.py` rc=0。
+4. `python3 tests/test_anchor_integrity.py` 411/0。
+5. 大改跑全量变异，或在发布说明里写明“未跑全量”。
+6. 在目标 commit 上跑 CI 并等绿，再打 tag / 发 Release。
+7. 备份与回滚路径明确；发布后盯一轮核心推送与自检。
