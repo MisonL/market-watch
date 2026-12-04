@@ -371,11 +371,13 @@ if [ -z "${MW_NO_CLAUDE_CLI:-}" ]; then
  #绿 ——这个"防复发闸门"自己就是假绿。
  _pd=$(mktemp -d "$_TMPDIR/parity_XXXXXX") || _pd=""
  if [ -n "$_TIMEOUT_BIN" ]; then
- MW_DIR="$_pd" MW_NO_CLAUDE_CLI=1 PYTHONDONTWRITEBYTECODE=1 \
+ MW_DIR="$_pd" MW_FC_PACE_FILE="${_pd:-$TMPDIR}/firecrawl_pace.json" \
+ MW_NO_CLAUDE_CLI=1 PYTHONDONTWRITEBYTECODE=1 \
  "$_TIMEOUT_BIN" "$_TEST_TIMEOUT" "$_SYS_PY" -B "$_t" \
  >/dev/null 2>&1 || _parity_fail="$_parity_fail $(basename "$_t")"
  else
- MW_DIR="$_pd" MW_NO_CLAUDE_CLI=1 PYTHONDONTWRITEBYTECODE=1 \
+ MW_DIR="$_pd" MW_FC_PACE_FILE="${_pd:-$TMPDIR}/firecrawl_pace.json" \
+ MW_NO_CLAUDE_CLI=1 PYTHONDONTWRITEBYTECODE=1 \
  "$_SYS_PY" -B "$_t" \
  >/dev/null 2>&1 || _parity_fail="$_parity_fail $(basename "$_t")"
  fi
