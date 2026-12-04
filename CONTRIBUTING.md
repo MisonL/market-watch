@@ -8,11 +8,15 @@
 ### 第一层：单元测试 + 自检
 
 ```bash
-bash tests/run_all.sh        # 48 个测试文件，约 20s（并发度自适应）
+bash tests/run_all.sh        # 121 个测试文件，分钟级（并发度自适应）
 python3 src/selfcheck.py     # 契约校验 + 健康检查，1~3 分钟
 ```
 
 这一层跟普通项目一样，改坏了会红。
+
+`run_all` 对每个用例导出独立的 `MW_DIR` 与 `MW_FC_PACE_FILE`，用例不得写
+生产状态或 firecrawl 账号级配额窗口。用例数下限 121（删/改名一个文件会
+直接判失败，改测试时同步调 `tests/run_all.sh` 的 `_MIN_TESTS`）。
 
 ### 第二层：变异测试（关键）
 

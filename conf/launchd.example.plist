@@ -44,8 +44,12 @@
   <!-- launchd 默认 PATH 很短，找不到 curl / python 的第三方工具时会静默失败 -->
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- HOME 必设：部分子进程直接读 os.environ["HOME"]；PATH 把
+         ~/.local/bin 放前面，claude CLI 才会跟随日常升级版本 -->
+    <key>HOME</key>
+    <string>___HOME___</string>
     <key>PATH</key>
-    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    <string>___HOME___/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
     <!-- 需要代理兜底时打开：
     <key>MW_PROXY</key>
     <string>http://127.0.0.1:7890</string>

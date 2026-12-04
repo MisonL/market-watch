@@ -110,9 +110,11 @@ python3 src/analyze.py
 # 自检
 python3 src/selfcheck.py
 
-#单元测试（本仓库 113 个用例；全新克隆是 110 通过 + 3 跳过 ——
-#那 3 个需要 agent/.venv，而 agent/ 是独立仓库、不随本仓库分发）
+#单元测试（本仓库 121 个用例；CI 缺 agent/.venv 时为 113 通过 + 8 跳过 ——
+#agent/ 是独立仓库、不随本仓库分发）
 bash tests/run_all.sh
+#注意：run_all 给每个用例导出独立的 MW_DIR 与 MW_FC_PACE_FILE，
+#     新增用例不要写生产状态/配额窗口。用例数下限 121，删/改名会直接报错。
 ```
 
 ### 4. 常驻（macOS）
@@ -176,6 +178,8 @@ docker compose logs -f
 | `MW_JOBS` | 3 | 变异测试并行度（**CPU 密集型**，刻意取小） |
 | `MW_TEST_JOBS` | 动态 | 单元测试并行度（**IO 密集型**；不设则按实测吞吐自适应 4~12 路） |
 | `MW_SKIP_AI_PROBE` | — | 跳过 AI 探活（离线自检用） |
+| `MW_PROBE_NO_CLOUD` | — | `probe=True` 时跳过 firecrawl/keenable 云端兜底（变异回归默认开） |
+| `MW_FC_PACE_FILE` | `~/.market-watch-firecrawl-pace.json` | firecrawl 配额窗口文件覆盖（测试隔离用） |
 | `MW_NO_LOCK` | — | 跳过 run 锁（仅调试） |
 | `MW_HOST` | `127.0.0.1` | webui 监听地址（容器里需 `0.0.0.0`） |
 | `MW_HOST_ALLOW_REMOTE` | — | 允许 webui 绑非回环地址（它无认证，慎用） |
@@ -200,7 +204,14 @@ docker compose logs -f
 **成分股缓存**（`state/cache/members/`，TTL 7 天）：冷启动/过期后热点榜
 会先以子集运行（推送标注「成分股未取全」）。可运行
 `python3 tools/warm_members.py` 走代理并行预热（全市场约 1058 个板块，
-实测 74s），之后各轮直接命中；可配成每日 08:30 的 launchd 任务。工具只写这份缓存，其它状态都在临时沙箱里。
+实测 74s；`--limit N` 只预热前 N 个，调试用），之后各轮直接命中。
+launchd 每日 08:30 跑一次；非交易日且缓存 <5 天、期间无交易日时自动跳过，
+缓存接近 TTL 或工作日漏跑时会在周末补跑。
+
+每次**完整**运行会写 `state/cache/marketwarm_status.json`（0600，含
+`ts/rc/reason`）；`--limit` 调试运行不覆盖它。自检 `[预热任务]` 在
+rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过）时置红；
+除 members 缓存和这份状态外，其它运行状态仍在临时沙箱。
 
 **代理怎么配**：环境变量 `MW_PROXY`（如 `socks5h://127.0.0.1:1080`）优先，
 其次 `conf/config.json` 的 `proxy` 字段。配置文件在每轮取数进程启动时读取，
@@ -236,7 +247,11 @@ python3 src/selfcheck_mutation.py
 
 **变异测试是本项目的核心质量保障**：它不检查「代码写对没有」，而是
 检查「自检有没有判别力」——往源码里注入一个已知缺陷，看自检是否
-报错。411 条变异体覆盖全部检查段。
+报错。411 条变异体覆盖全部检查段。变异回归默认设置
+`MW_PROBE_NO_CLOUD=1`，避免探针消耗云端账号额度。
+
+自检除了数据源/契约检查，还会看 `[预热任务]`（最近一次完整预热的
+rc 与按交易日计龄）和 `[代理隧道]`（marketproxy 是否已加载且运行）。
 
 ---
 
