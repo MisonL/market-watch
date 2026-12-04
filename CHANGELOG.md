@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- 项目级约定与发布标准：`AGENTS.md`、本 CHANGELOG、README「版本与发布」、
+  CONTRIBUTING 发布检查清单（2026-12-04 发布后补，进入下个版本）。
+
 ## [2026-12-04]
 
 ### Added
@@ -13,8 +18,6 @@
 - 预热任务完整运行写 `state/cache/marketwarm-status.json`，自检新增
   `[预热任务]`（rc、按交易日计龄、08:35 前不把当天算作错过）。
 - 自检新增 `[代理隧道]`：marketproxy 是否已加载且运行。
-- 测试/文档/发布约定：`AGENTS.md`、本 CHANGELOG、`CONTRIBUTING.md`
-  的发布检查清单。
 
 ### Changed
 

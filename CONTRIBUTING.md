@@ -121,7 +121,8 @@ MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 1. `git status` 干净；没有密钥/生成物/无关改动。
 2. `bash tests/run_all.sh` 121/0。
 3. `python3 src/selfcheck.py` rc=0。
-4. `python3 tests/test_anchor_integrity.py` 411/0。
+4. `python3 tests/test_anchor_integrity.py`：411 条变异体、0 条失配
+   （29 条特殊注入器跳过）。
 5. 大改跑全量变异，或在发布说明里写明“未跑全量”。
 6. 在目标 commit 上跑 CI 并等绿，再打 tag / 发 Release。
 7. 备份与回滚路径明确；发布后盯一轮核心推送与自检。
