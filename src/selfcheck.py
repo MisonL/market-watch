@@ -502,17 +502,23 @@ def _trading_days_between(ts_start, ts_end, cap=60):
     """
     try:
         import marketlib as _Mtd
-        _d0 = datetime.date.fromtimestamp(float(ts_start))
-        _d1 = datetime.date.fromtimestamp(float(ts_end))
+        _dt0 = datetime.datetime.fromtimestamp(float(ts_start))
+        _dt1 = datetime.datetime.fromtimestamp(float(ts_end))
+        _d0, _d1 = _dt0.date(), _dt1.date()
     except Exception:
         return None
     if _d1 < _d0:
         return 0
+    # 今天 08:30 的预热还没到点（08:35 前）时，今天不算“错过”—— 否则
+    # 周一 07:00 跑自检会把“周五 08:30 的状态 + 今天还没到 08:30”误判红。
+    _today_ready = _dt1.time() >= datetime.time(8, 35)
     _n, _steps = 0, 0
     _d = _d0
     while _d < _d1 and _steps < cap:
         _d += datetime.timedelta(days=1)
         _steps += 1
+        if _d == _d1 and not _today_ready:
+            continue
         try:
             if _Mtd.is_trading_day(_d, warn=False):
                 _n += 1

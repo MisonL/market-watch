@@ -84,6 +84,13 @@ _sat = _dt.datetime(2026, 12, 5, 8, 30).timestamp()
 _mon = _dt.datetime(2026, 12, 7, 9, 0).timestamp()
 check(SC._trading_days_between(_sat, _mon) == 1,
       f"周六到周一应计 1 个交易日：{SC._trading_days_between(_sat, _mon)}")
+# 周一 08:35 前，今天的预热还没到点，不能算“错过”
+_mon_early = _dt.datetime(2026, 12, 7, 7, 0).timestamp()
+check(SC._trading_days_between(_sat, _mon_early) == 0,
+      f"周一 07:00 不应把今天算作错过：{SC._trading_days_between(_sat, _mon_early)}")
+_mon_late = _dt.datetime(2026, 12, 7, 8, 40).timestamp()
+check(SC._trading_days_between(_sat, _mon_late) == 1,
+      f"周一 08:40 应把今天算作已到点：{SC._trading_days_between(_sat, _mon_late)}")
 _oct1 = _dt.datetime(2026, 10, 1, 8, 30).timestamp()
 _oct7 = _dt.datetime(2026, 10, 7, 20, 0).timestamp()
 _oct8 = _dt.datetime(2026, 10, 8, 9, 0).timestamp()
