@@ -22,7 +22,7 @@
 ## 状态边界
 
 除 `<repo>/state/cache/members/` 这份缓存、以及供自检读取的
-`state/cache/marketwarm_status.json`（最近一次**完整**运行的 ts/rc/reason）
+`state/cache/marketwarm-status.json`（最近一次**完整**运行的 ts/rc/reason）
 外，其余运行状态（dead_hosts、rate、daily 等）都写在临时 `MW_DIR` 沙箱里
 —— 预热不改变生产的熔断/配额状态。缓存文件本身与 app 正常跑出来的完全
 同构（同一把锁、同一格式）。
@@ -70,7 +70,7 @@ def _nontrading_skip(is_td, newest_mtime, now=None, fresh_s=5 * 86400,
 def _status_path():
     return (os.environ.get("MW_WARM_STATUS_FILE")
             or os.path.join(_ROOT, "state", "cache",
-                            "marketwarm_status.json"))
+                            "marketwarm-status.json"))
 
 
 def _write_status(path, rc, reason):

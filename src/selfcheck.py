@@ -488,7 +488,7 @@ def _delivery_day_pick(rows, today):
 
 
 # 预热任务状态（2026-12-04）。`tools/warm_members.py` 每次完整运行后写
-# `state/cache/marketwarm_status.json`；自检在 08:4x 读它，失败/超过
+# `state/cache/marketwarm-status.json`；自检在 08:4x 读它，失败/超过
 # 36h 未跑直接置红。原先只看缓存是否为空/陈旧 3 天，warm 失败后最多
 # 静默 3 天（w3 审查 P1）。
 _WARM_STATUS_MAX_AGE = 36 * 3600
@@ -7857,7 +7857,7 @@ def _main(ok_all):
     print("\n[预热任务]")
     try:
         import json as _json_wst
-        _wst_path = p_cache("marketwarm_status.json")
+        _wst_path = p_cache("marketwarm-status.json")
         _wst_payload = None
         try:
             with open(_wst_path, encoding="utf-8") as _f_wst:

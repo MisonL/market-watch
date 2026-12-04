@@ -208,7 +208,7 @@ docker compose logs -f
 launchd 每日 08:30 跑一次；非交易日且缓存 <5 天、期间无交易日时自动跳过，
 缓存接近 TTL 或工作日漏跑时会在周末补跑。
 
-每次**完整**运行会写 `state/cache/marketwarm_status.json`（0600，含
+每次**完整**运行会写 `state/cache/marketwarm-status.json`（0600，含
 `ts/rc/reason`）；`--limit` 调试运行不覆盖它。自检 `[预热任务]` 在
 rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过）时置红；
 除 members 缓存和这份状态外，其它运行状态仍在临时沙箱。
