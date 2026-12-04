@@ -8,6 +8,12 @@
 
 - 项目级约定与发布标准：`AGENTS.md`、本 CHANGELOG、README「版本与发布」、
   CONTRIBUTING 发布检查清单（2026-12-04 发布后补，进入下个版本）。
+- `docs/RELEASE.md`：回滚、备份、发布失败处理 runbook。
+- README 拆分：目录结构移到 `docs/ARCHITECTURE.md`；环境变量、数据源、
+  已知限制移到 `docs/CONFIGURATION.md`；主 README 187 行，补 license badge。
+- GitHub 仓库设置：`release-*` tag ruleset（禁删除/更新/force-push）、
+  main 禁删除/force-push ruleset、仓库 topics。
+- `AGENTS.md` 记录既有 `⚠️`/`❌`/`✅` 标记例外；新增代码优先用文字。
 
 ## [2026-12-04]
 

@@ -36,7 +36,9 @@
 - `push`、打 tag、发 Release 必须得到用户明确授权。
 - 发版顺序固定为：目标 commit CI 全绿 → annotated tag → push tag →
   GitHub Release。**已推送的 tag 不移动、不删除**；CI 红了就修完用新
-  commit 和新 tag。
+  commit 和新 tag。GitHub 已启用 `release-*` tag ruleset 与 main
+  禁止删除/force-push 的 ruleset；仓库设置变更需同步说明。
+- 回滚、备份、发布失败处理见 `docs/RELEASE.md`。
 - 版本用日期 tag `release-YYYY-MM-DD`；每次发布更新 `CHANGELOG.md`
   的 Added/Changed/Fixed/Security 与验证结果。
 
@@ -46,6 +48,8 @@
 - 文档里的反引号仓库路径必须真实存在（`tests/test_doc_contract.py`）；
   纯运行态文件名不要放进反引号路径契约。
 - 不新增文档覆盖率/格式门禁脚本；现有契约检查已经够用。
+- 既有代码/文档沿用 `⚠️`/`❌`/`✅` 作为语义标记（历史约定）；新增代码
+  优先用文字，避免引入新的表情符号。全量替换会破坏变异锚点，收益低。
 
 ## 工具与清理
 
