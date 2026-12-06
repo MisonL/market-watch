@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2026-12-06]
+
 ### Added
 
 - 自检 `[AI 通道]` 新增 `ai_final_floor` 收缩的已知答案锚（summary 240 /
@@ -176,6 +178,12 @@
   229s 被 227s 预算掐停；15:00 收盘定局 low 206s 被 204s 预算掐停。
   已加 summary/15:00 的 240s 最终地板（15:00 宽限尾部自适应收缩）；
   沙箱同口径 summary low 111s 产出完整结构（关键位/板块/风险机会齐全）。
+- 发布门槛偏离（按 CONTRIBUTING 第 5 条写明范围）：本机
+  `python3 src/selfcheck.py` 仍 rc=1，唯一红项是修复前轮次的历史兜底
+  8/14（最近交易日 2026-12-04），非本轮代码缺陷；413 条全量变异本轮
+  未跑（周末该历史项把基线判脏，框架按设计拒绝出结论），目标变异
+  `ai-tools-not-disabled` 与全量回归待下一交易日补跑。CI（3.11/3.13/
+  3.14）在目标 commit 全绿后才打 tag。
 
 ## [2026-12-04]
 
@@ -232,6 +240,7 @@
 - 全面复核：`_fmt_yi` 非有限值、`_site_of` 端口/IPv4、`source_stat.json`
   只写不读（已接入 `/api/summary.sources`）。
 
-[Unreleased]: https://github.com/MisonL/market-watch/compare/release-2026-12-04...main
+[Unreleased]: https://github.com/MisonL/market-watch/compare/release-2026-12-06...main
+[2026-12-06]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-06
 [2026-12-04]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-04
 [2026-12-01]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-01
