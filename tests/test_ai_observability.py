@@ -23,6 +23,7 @@
 故本测试用**能过闸门**的正文，并在前后各删一次熔断文件。
 """
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -172,4 +173,124 @@ finally:
     except OSError:
         pass
 
-print(f"ALL PASS (AI 调用留痕（模型名/耗时/输出量/掐停）{_ok[0]} 个断言)")
+# ---------- ③ --effort 参数形态与 analyze CLI 接线（2026-12-04） ----------
+# 同一条 "回复 OK" 冒烟实测：默认 effort 125s、medium 17s、low 10s；
+# 默认 low + 收盘槽位 240s 地板，避免盘中/收盘轮空转撞预算后退模板。
+import ast  # noqa: E402
+
+_old_effort = M.AI_EFFORT
+try:
+    M.AI_EFFORT = "low"
+    check(M.ai_effort_args() == ["--effort", "low"],
+          "low 必须拼成 --effort low（默认档要能压住实际轮次耗时）")
+    M.AI_EFFORT = "medium"
+    check(M.ai_effort_args() == ["--effort", "medium"],
+          "medium 必须拼成 --effort medium")
+    M.AI_EFFORT = ""
+    check(M.ai_effort_args() == [],
+          "default/none 映射为空串后必须不传 --effort")
+finally:
+    M.AI_EFFORT = _old_effort
+
+with open(os.path.join(ROOT, "src", "analyze.py"), encoding="utf-8") as _f:
+    _tree = ast.parse(_f.read())
+_called_effort = any(
+    isinstance(_n, ast.Call)
+    and isinstance(_n.func, ast.Attribute)
+    and _n.func.attr == "ai_effort_args"
+    for _n in ast.walk(_tree)
+)
+check(_called_effort, "analyze.py 未调用 ai_effort_args() —— "
+      "默认 effort 未接进真实 AI 调用，测试要能变红")
+
+# ---------- ④ env → AI_EFFORT 的模块级映射（2026-12-04 评审 P1） ----------
+# ⚠️ 上面的 ③ 是直接给 `M.AI_EFFORT` 赋值，**从不执行** marketlib 的
+# env 解析（默认 low、default/none 映射、非法值回落）。把默认改回空串
+# （本特性实质失效）时 ③ 与自检都是绿的 —— 必须用子进程真跑一次
+# `import marketlib`，模块级代码才会被执行。
+def _probe_env(raw):
+    """在子进程里 import marketlib，返回 'effort|argv|invalid'。"""
+    _env = {k: v for k, v in os.environ.items() if k != "MW_AI_EFFORT"}
+    _env["PYTHONPATH"] = os.path.join(ROOT, "src")
+    _env["MW_DIR"] = _SB
+    if raw is not None:
+        _env["MW_AI_EFFORT"] = raw
+    _p = subprocess.run(
+        [sys.executable, "-c",
+         "import marketlib as M;"
+         "print(M.AI_EFFORT + '|' + repr(M.ai_effort_args())"
+         " + '|' + str(M.AI_EFFORT_INVALID))"],
+        env=_env, capture_output=True, text=True, timeout=60)
+    check(_p.returncode == 0,
+          f"env 探针 import marketlib 失败（MW_AI_EFFORT={raw!r}）："
+          f"{_p.stderr[-200:]}")
+    return _p.stdout.strip()
+
+check(_probe_env(None) == "low|['--effort', 'low']|False",
+      "未设置 MW_AI_EFFORT 时必须默认 low —— 改回 default/none"
+      "（默认不传 flag）会让降档失效且直接改常量的旧测试全绿")
+check(_probe_env("medium") == "medium|['--effort', 'medium']|False",
+      "MW_AI_EFFORT=medium 必须原样生效")
+check(_probe_env(" High ") == "high|['--effort', 'high']|False",
+      "大小写/空白必须被规范化（strip().lower()）")
+check(_probe_env("default") == "|[]|False",
+      "default 必须映射为不传 --effort")
+check(_probe_env("none") == "|[]|False",
+      "none 必须映射为不传 --effort")
+check(_probe_env("hgih") == "low|['--effort', 'low']|True",
+      "非法值必须回落 low 且标记 AI_EFFORT_INVALID（自检 [AI 通道] 据此置红）")
+
+# ---------- ⑤ 非法值的**原文**不得出现在输出（2026-12-05 收官审查 P1） ----------
+# MW_AI_EFFORT 可能被误填成 token/AK/连接串；stderr 会进日志，自检首条
+# ❌ 还会被 _alert_msg 截进企微告警正文 —— 原文回显就是外发密钥（§7）。
+# 告警改用「长度 + sha1 指纹」，既能定位又不泄漏。
+_SECRET_E = "Sk-SecretLike-AK-123456"
+_env_sec = {k: v for k, v in os.environ.items() if k != "MW_AI_EFFORT"}
+_env_sec["PYTHONPATH"] = os.path.join(ROOT, "src")
+_env_sec["MW_DIR"] = _SB
+_env_sec["MW_AI_EFFORT"] = _SECRET_E
+_p_sec = subprocess.run(
+    [sys.executable, "-c",
+     "import marketlib as M;print(str(M.AI_EFFORT_INVALID))"],
+    env=_env_sec, capture_output=True, text=True, timeout=60)
+check(_p_sec.returncode == 0,
+      f"非法值探针失败：{_p_sec.stderr[-200:]}")
+check(_SECRET_E not in (_p_sec.stdout + _p_sec.stderr),
+      "非法 MW_AI_EFFORT 的原始值出现在进程输出里 —— stderr 会进日志、"
+      "自检首条 ❌ 还会进企微告警正文，误填的密钥会外发（日志脱敏约定）")
+check("指纹" in _p_sec.stderr,
+      "非法值告警缺少「指纹」，操作者无法定位是哪个值被拒")
+
+# ---------- ⑥ selfcheck 侧脱敏守卫（2026-12-05 审查 P3） ----------
+# selfcheck 的两处非法值 ❌ 会经 _alert_msg 进企微告警正文；单测不跑
+# 自检打印，这里用源码级守卫补上（仓库已有同类先例）：
+#   · 两处告警都必须带「长度 + 指纹」格式；
+#   · 全文件不得存在同时引用 os.environ 原值与 !r 的行 —— 那正是本批
+#     修掉的「原文回显」形态。
+_src_sc = open(os.path.join(ROOT, "src", "selfcheck.py"),
+               encoding="utf-8").read()
+check(_src_sc.count("MW_AI_EFFORT 非法值（长度") >= 2,
+      "selfcheck 的非法值告警缺少「长度 + 指纹」格式 —— 可能回显原文")
+_bad_sc = [ln for ln in _src_sc.splitlines()
+           if "os.environ.get" in ln and "!r" in ln]
+check(not _bad_sc,
+      f"selfcheck 有行同时引用 os.environ 原值与 !r（可能回显密钥）："
+      f"{_bad_sc[:2]}")
+# 告警发送失败路径：urllib 异常/响应正文可能含完整 webhook URL（带 key），
+# 必须「先脱敏、后截断」——先截断会把长 URL 截成 key 残段，replace 匹配
+# 不到（2026-12-05 审查 P2 实测）。
+check("webhook(已脱敏)" in _src_sc,
+      "selfcheck 的告警发送失败路径缺少 webhook 脱敏替换 —— "
+      "异常文本可能把 key 写进 selfcheck.err")
+check("_redact_hook_text(_resp, _hook)[:120]" in _src_sc
+      and "_redact_hook_text(_es, _hook)[:200]" in _src_sc,
+      "告警失败路径没有按「先脱敏、后截断」调用 _redact_hook_text")
+import selfcheck as _S_sc  # noqa: E402  （导入本身无副作用，main 有 guard）
+_HOOK_LONG = ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key="
+              + "K" * 300)
+_out_long = _S_sc._redact_hook_text(
+    "HTTP Error: url " + _HOOK_LONG + " tail", _HOOK_LONG)[:120]
+check("K" * 20 not in _out_long and "webhook(已脱敏)" in _out_long,
+      "长 webhook URL 截断后仍残留 key 前缀（先截断后替换的顺序 bug）")
+
+print(f"ALL PASS (AI 调用留痕（模型名/耗时/输出量/掐停/effort）{_ok[0]} 个断言)")

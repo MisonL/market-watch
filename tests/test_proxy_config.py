@@ -319,4 +319,79 @@ try:
 finally:
     M.log = _orig_log
 
+# ⑬ 代理 URL 脱敏：异常文本不得带凭据（2026-12-05 审查 P1）
+# `TimeoutExpired` 的 str(e) 会拼进完整 curl argv（含 `-x PROXY`）；
+# 代理 URL 可能含 user:pass，原样落盘等于把凭据写进 watch.log（webui 可读）。
+import subprocess as _sp_leak  # noqa: E402
+_SECRET_PX = "http://alice:ProxySecret@proxy.example:8080"
+_saved_proxy = M.PROXY
+_saved_run = M.subprocess.run
+_secret_logs = []
+_sv_log2 = M.log
+try:
+    M.PROXY = _SECRET_PX
+
+    def _boom(*a, **k):
+        raise _sp_leak.TimeoutExpired(a[0], 3)
+
+    M.subprocess.run = _boom
+    M.log = lambda m, tag="": _secret_logs.append((tag, str(m)))
+    check(M.proxy_get("https://example.com/", timeout=3, probe=True) is None,
+          "超时异常时 proxy_get 应返回 None")
+finally:
+    M.PROXY = _saved_proxy
+    M.subprocess.run = _saved_run
+    M.log = _sv_log2
+_txt_px = " ".join(m for _, m in _secret_logs)
+check("ProxySecret" not in _txt_px and "alice" not in _txt_px,
+      f"代理凭据出现在日志里：{_txt_px[:160]!r}")
+check("proxy.example" in _txt_px,
+      f"脱敏后应保留主机名以便排查，实得：{_txt_px[:160]!r}")
+
+# ⑭ 凭据含换行/反斜杠：TimeoutExpired 的 repr 会转义成 `\n`，字符串
+# 替换匹配不上、截断后仍漏前缀（2026-12-05 复核实测 P1 形态）。
+# 新实现超时分支**不记录 str(e)**，只记目标主机+超时+脱敏代理。
+# ⚠️ 必须临时缩短 UA：默认 UA 很长，会把 `-x PROXY` 挤出 200 字截断
+# 窗口 —— 测试就复现不到泄漏形态（注入验证时实测过这个坑）。
+_SECRET_PX2 = "http://AKIA1234567890\nNewlineSecret@proxy.example:8080"
+_saved_proxy2 = M.PROXY
+_saved_ua = M.UA
+_secret_logs2 = []
+_sv_log3 = M.log
+try:
+    M.PROXY = _SECRET_PX2
+    M.UA = "UA"
+    M.subprocess.run = _boom
+    M.log = lambda m, tag="": _secret_logs2.append((tag, str(m)))
+    check(M.proxy_get("https://example.com/", timeout=3, probe=True) is None,
+          "超时异常时 proxy_get 应返回 None（换行凭据）")
+finally:
+    M.PROXY = _saved_proxy2
+    M.UA = _saved_ua
+    M.subprocess.run = _saved_run
+    M.log = _sv_log3
+_txt_px2 = " ".join(m for _, m in _secret_logs2)
+check("AKIA" not in _txt_px2 and "NewlineSecret" not in _txt_px2,
+      f"含换行的代理凭据仍有前缀漏进日志：{_txt_px2[:160]!r}")
+check("proxy.example" in _txt_px2,
+      f"脱敏后应保留主机名（换行凭据场景），实得：{_txt_px2[:160]!r}")
+
+# ⑮ mask_proxy_url 的统一脱敏形态（2026-12-05 P3：IPv6 字面量必须带回
+# 方括号 —— urlparse 的 hostname 会去掉 `[]`，直接拼接得到
+# `socks5h://::1:1080`，既歧义又容易被误读成别的端口格式）。
+check(M.mask_proxy_url("socks5h://bob:pw@[::1]:1080")
+      == "socks5h://[::1]:1080", "IPv6 代理脱敏丢了方括号")
+check(M.mask_proxy_url("http://alice:secret@proxy.example:8080")
+      == "http://proxy.example:8080", "userinfo 未被剥掉")
+check(M.mask_proxy_url("http://proxy.example") == "http://proxy.example",
+      "无端口形态不对")
+check(M.mask_proxy_url("http://h:99999") == "(已配置，原值不回显)",
+      "非法端口应整体回落占位符")
+check(M.mask_proxy_url("") == "(已配置，原值不回显)",
+      "空串应整体回落占位符")
+# 控制字符（ESC 等 C0）不进日志 —— urlsplit 只剥 \t\r\n，
+# 其余会原样带进 selfcheck.out/watch.log（第七轮审查 P3）。
+check(M.mask_proxy_url("http://ho\x1bst:8080") == "http://host:8080",
+      "C0 控制字符没被剥掉")
+
 print(f"ALL PASS ({_ok} 断言)")

@@ -6,7 +6,7 @@
 避免重复代码与阈值漂移。
 """
 import fcntl
-import json, os, re, shutil, subprocess, tempfile, time, datetime, unicodedata
+import json, os, re, shutil, subprocess, sys, tempfile, time, datetime, unicodedata
 from typing import Any, TypedDict
 # ⚠️ `TypeIs` 是 **Python 3.12+** 才有的（PEP 742）。它在本文件里只用于
 # **一处返回类型标注**（`isnum` 的 `-> TypeIs[int | float]`），运行时零依赖
@@ -772,6 +772,47 @@ AI_FIRST_BYTE_LIMIT = 150
 # 后缀再查 modelOverrides 表，实际落点由本地配置决定 —— 不要拿环境文档
 # 里的 id 列表来"纠正"任何取值。
 AI_MODEL = None
+
+# AI 思考强度（claude CLI 的 `--effort`）。
+#
+# 2026-12-04 实测：同一条 "回复 OK" 冒烟，CLI 默认 effort 125s，
+# `--effort medium` 17s、`low` 10s。当天 8 轮盘中推送有 4 轮因 AI
+# 空转超过 180~236s 预算、退模板；收盘前汇总用 medium 仍在 229s 被
+# 预算掐停，而同口径沙箱 `low` 111s 就产出完整结构（关键位/板块/
+# 风险机会齐全）。默认 low，优先保证在 240s 内完成；
+# `MW_AI_EFFORT=medium/high/xhigh/max` 可按需提高质量，`default/none`
+# 则不传该 flag。
+AI_EFFORT_RAW = (os.environ.get("MW_AI_EFFORT", "low") or "").strip().lower()
+# 非法值（如拼错的 `hgih`）回落 low，但**必须让它响**：写一行 stderr，
+# 并记 AI_EFFORT_INVALID 供自检 [AI 通道] 置红。静默吸收会让操作者
+# 以为高 effort 已生效（全局约定：出错要能定位，别静默回退）。
+# 空值/纯空白等同未设置（= 默认 low），不算非法。
+AI_EFFORT_INVALID = bool(AI_EFFORT_RAW) and AI_EFFORT_RAW not in (
+    "low", "medium", "high", "xhigh", "max", "default", "none")
+AI_EFFORT = AI_EFFORT_RAW
+if AI_EFFORT in ("default", "none"):
+    AI_EFFORT = ""
+elif AI_EFFORT not in ("low", "medium", "high", "xhigh", "max"):
+    AI_EFFORT = "low"
+if AI_EFFORT_INVALID:
+    # ⚠️ **不回显原始值**（2026-12-05 收官审查 P1）：这个环境变量可能被
+    # 误填成 token/AK/连接串，而 stderr 会进日志、自检首条 ❌ 还会进
+    # 企微告警正文 —— 全局约定 §7：日志不记录密钥、不回显原始参数。
+    # 给「长度 + sha1 指纹」足够定位是哪个值，又不泄漏内容。
+    import hashlib as _hl_e
+    AI_EFFORT_FP = _hl_e.sha1(
+        AI_EFFORT_RAW.encode("utf-8", "replace")).hexdigest()[:8]
+    sys.stderr.write(
+        f"[WARN] MW_AI_EFFORT 非法值（长度 {len(AI_EFFORT_RAW)}，"
+        f"指纹 {AI_EFFORT_FP}）已回落 low"
+        f"（可选 low/medium/high/xhigh/max；default/none 表示不传 --effort）\n")
+else:
+    AI_EFFORT_FP = ""
+
+
+def ai_effort_args():
+    """拼进 CLI 的思考强度参数；空串表示不传（用 CLI 默认）。"""
+    return ["--effort", AI_EFFORT] if AI_EFFORT else []
 
 # 备用模型。主模型**拿不到可用产出**（空输出 / 卡死且零产出 / 异常）时，
 # ai_analyze 用它再试一次。2026-10-13 用户配置 glm-5.3-flash —— 起因是
@@ -2446,6 +2487,32 @@ else:
     PROXY = _env_proxy.strip() if isinstance(_env_proxy, str) else ""
 
 
+def mask_proxy_url(u):
+    """代理 URL 的脱敏形式：只保留 scheme://host[:port]。
+
+    代理 URL 可能含账号密码；它会出现在 curl argv、异常文本（
+    `TimeoutExpired` 会把整条 cmd 拼进 str(e)）与日志里 —— watch.log
+    可被 webui 读取，按 §7「日志不记录密钥」不得原样落盘。
+    """
+    try:
+        import urllib.parse as _upm
+        _p = _upm.urlparse(str(u))
+        if _p.hostname:
+            _h = _p.hostname
+            if ":" in _h:      # IPv6 字面量：urlparse 的 hostname 去掉了方括号
+                _h = f"[{_h}]"
+            # 控制字符（C0/DEL）不进日志：urlsplit 只剥 \t\r\n，其余
+            # （如 ESC）会原样带进 selfcheck.out/watch.log（2026-12-05
+            # 第七轮审查 P3；MW_PROXY 是运维配置，威胁弱，做显示卫生）。
+            _h = "".join(_c for _c in _h if 32 <= ord(_c) != 127)
+            if _h:
+                return (f"{_p.scheme}://{_h}"
+                        + (f":{_p.port}" if _p.port else ""))
+    except Exception:
+        pass
+    return "(已配置，原值不回显)"
+
+
 def proxy_get(url, ref=None, timeout=12, enc=None, probe=False):
     """经代理抓 URL，返回文本；未配置代理/失败返回 None。
 
@@ -2474,8 +2541,30 @@ def proxy_get(url, ref=None, timeout=12, enc=None, probe=False):
     args.append(url)
     try:
         r = subprocess.run(args, capture_output=True, timeout=timeout + 5)
+    except subprocess.TimeoutExpired:
+        # ⚠️ **绝不能记 str(e)**（2026-12-05 复核 P1 实测）：它带完整
+        # argv 的 repr，凭据里若有换行/反斜杠，repr 会转义成 `\n`，
+        # `replace(PROXY, …)` 匹配不上，截断后仍漏出凭据前缀。
+        # 超时日志只记目标主机、超时与**脱敏**代理即可定位。
+        _th_t = ""
+        try:
+            import urllib.parse as _up_t
+            _th_t = _up_t.urlparse(str(url)).hostname or ""
+        except Exception:
+            pass
+        log(f"代理请求超时 {timeout + 5}s（目标 {_th_t or '(未知)'}，"
+            f"代理 {mask_proxy_url(PROXY)}）", "FEED")
+        # 探针失败不写生产熔断（与 cj(probe=True) 的承诺一致）；成功仍
+        # 走下面的 reset，让恢复能被 health 立刻发现。
+        if not probe:
+            _proxy_fail_bump(_hk)
+        return None
     except Exception as e:
-        log(f"代理请求异常: {type(e).__name__}: {e}", "FEED")
+        # 其它异常（curl 缺失等）不会带 argv；仍做 best-effort 替换后截断。
+        _emsg = str(e)
+        if PROXY:
+            _emsg = _emsg.replace(PROXY, mask_proxy_url(PROXY))
+        log(f"代理请求异常: {type(e).__name__}: {_emsg[:200]}", "FEED")
         # 探针失败不写生产熔断（与 cj(probe=True) 的承诺一致）；成功仍
         # 走下面的 reset，让恢复能被 health 立刻发现。
         if not probe:
@@ -3923,7 +4012,7 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
         return None
     if probe and os.environ.get("MW_PROBE_NO_CLOUD"):
         # 变异回归/诊断语境：探针只验证本机直连与代理，不真的打云端。
-        # 否则 411 个变异体各跑一次 selfcheck，会把 keenable/firecrawl 的
+        # 否则 413 个变异体各跑一次 selfcheck，会把 keenable/firecrawl 的
         # 账号级额度当成回归燃料（w2 P1-2 的同型放大）。
         return None
     # ⚠⚠ 2026-11-11（审查，P2）：**firecrawl 不能硬编码自己的 90s**。

@@ -7,17 +7,26 @@
 | `MW_DIR` | `~/.market-watch` | 数据根目录（容器里设 `/app`） |
 | `MW_PROXY` | 空（禁用） | 代理地址，如 `http://127.0.0.1:7890` |
 | `MW_LAUNCHD_PREFIX` | `com.mison.market` | launchd 标签前缀 |
+| `MW_LAUNCHAGENTS` | `~/Library/LaunchAgents` | launchd plist 目录覆盖（沙箱/异机部署用；自检按此目录对账定时任务与 watch plist 的环境变量） |
 | `MW_FULL` | — | 变异测试强制全量 |
 | `MW_ONLY` | — | 只跑指定变异体（`a\|b\|c`） |
 | `MW_JOBS` | 3 | 变异测试并行度（**CPU 密集型**，刻意取小） |
 | `MW_TEST_JOBS` | 动态 | 单元测试并行度（**IO 密集型**；不设则按实测吞吐自适应 4~12 路） |
 | `MW_SKIP_AI_PROBE` | — | 跳过 AI 探活（离线自检用） |
+| `MW_AI_EFFORT` | `low` | Claude CLI 思考强度（`low`/`medium`/`high`/`xhigh`/`max`）；`default`/`none` 不传 `--effort`，用 CLI 默认值；空值等同默认 `low`；**非法值回落 `low` 并在自检 `[AI 通道]` 置红** |
 | `MW_PROBE_NO_CLOUD` | — | `probe=True` 时跳过 firecrawl/keenable 云端兜底（变异回归默认开） |
 | `MW_FC_PACE_FILE` | `~/.market-watch-firecrawl-pace.json` | firecrawl 配额窗口文件覆盖（测试隔离用） |
 | `MW_NO_LOCK` | — | 跳过 run 锁（仅调试） |
 | `MW_HOST` | `127.0.0.1` | webui 监听地址（容器里需 `0.0.0.0`） |
 | `MW_HOST_ALLOW_REMOTE` | — | 允许 webui 绑非回环地址（它无认证，慎用） |
 | `MW_PORT` | `8787` | webui 端口 |
+
+`MW_AI_EFFORT` 控制主链 `claude -p` 的思考强度（含生产轮次与自检
+`[AI 通道]` 冒烟）；收盘后的调研 Agent（`agent/`，走 claude-agent-sdk）
+不读这个变量。需要 claude CLI 支持
+`--effort`（2.1.x 实测支持）；CLI 不识别该参数时冒烟会空输出、
+自检 `[AI 通道]` 置红。launchd 部署时，环境变量要写进 plist 的
+`EnvironmentVariables`（shell 里 `export` 不会进定时任务）。
 
 ---
 

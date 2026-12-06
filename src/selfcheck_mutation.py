@@ -975,8 +975,10 @@ MUTANTS = [
     ("ai-tools-not-disabled",
      "analyze.py",
      '            [binp, "-p", *M.ai_model_args(model),\n'
+     '             *M.ai_effort_args(),\n'
      '             *M.ai_output_args(), *M.ai_tools_args()],',
      '            [binp, "-p", *M.ai_model_args(model),\n'
+     '             *M.ai_effort_args(),\n'
      '             *M.ai_output_args()],',
      "[AI 通道] 生产 AI 调用必须拼 ai_tools_args()（禁用内置工具）"
      "—— 否则模型会为数字数去调 Bash/Write，非交互下被拒白等一轮",
@@ -993,6 +995,35 @@ MUTANTS = [
      "[AI 通道] ai_tools_args() 必须产出 ['--tools', '']"
      "（少了空串会让 CLI 把下一个 argv 当 tools 值吃掉）",
      "ai_tools_args() 应为"),
+
+    # --- 最终地板收缩被拆（2026-12-05 复评 P1 的永久护栏）---
+    # 快取数 + 15:00 宽限尾部时给满 240s，推送越过 15:35 失效复检被
+    # 整条丢弃。[AI 通道] 的 ai_final_floor 已知答案锚应抓
+    # （15:31 → 220s、15:32 → 160s；尾部可低于普通地板，保住投递余量）。
+    ("ai-final-floor-no-clamp",
+     "analyze.py",
+     '            _net = _left - AI_FINAL_MARGIN\n'
+     '            _fin = AI_MIN_CALL if _net <= 0 else min(AI_MIN_CALL_FINAL, _net)',
+     '            _fin = AI_MIN_CALL_FINAL',
+     "[AI 通道] ai_final_floor 必须按距失效时刻的剩余时间收缩"
+     "（15:31 → 220s、15:32 → 160s）",
+     "最终地板收缩失守"),
+
+    # --- 权限扫描对目录软链失明（2026-12-05）---
+    # os.walk 不跟随目录软链；判据一旦恒 False，软链里的 .md/.json
+    # 全部逃过 600 检查。[状态文件权限] 的软链两向锚应抓。
+    ("perm-devlink-blind",
+     "selfcheck.py",
+     '        def _dir_link_bad22(_f):\n'
+     '            """目录软链是否必须报红（os.walk 不跟随、内容逃过扫描）。"""\n'
+     '            if not os.path.islink(_f):\n'
+     '                return False',
+     '        def _dir_link_bad22(_f):\n'
+     '            """目录软链是否必须报红（os.walk 不跟随、内容逃过扫描）。"""\n'
+     '            if True:\n'
+     '                return False',
+     "[状态文件权限] 目录软链必须报红（os.walk 不跟随，内容会逃过扫描）",
+     "软链判据对目录软链放行"),
 
     # --- 字数上限退回"硬上限，超了就是不合格"（2026-10-26 实测后补）---
     # `[实测]` 同一份 18428 字符的真实生产 prompt：
@@ -5783,7 +5814,7 @@ def make_sandbox(fresh_pending=False):
     _prod_la = os.path.expanduser("~/Library/LaunchAgents")
     for _lbl in ("com.mison.marketwatch", "com.mison.marketcollect",
                  "com.mison.marketwebui", "com.mison.marketselfcheck",
-                 "com.mison.marketagent"):
+                 "com.mison.marketagent", "com.mison.marketproxy"):
         _src_pl = os.path.join(_prod_la, _lbl + ".plist")
         if os.path.exists(_src_pl):
             shutil.copy2(_src_pl, _la)
@@ -5882,6 +5913,9 @@ def make_sandbox(fresh_pending=False):
             # 113「Could not find service」→ 正则找不到 last exit code → continue）。
             # rc=0 = 生产常态（每小时唤醒，窗口外直接 return 0）。
             {"label": "com.mison.marketagent",    "pid": "-", "rc": 0, "runs": 5},
+            # 代理隧道是常驻 ssh；沙箱基线必须 loaded + running，否则
+            # [代理隧道] 会因夹具缺项报红，整轮回归被基线闸门拦住。
+            {"label": "com.mison.marketproxy",    "pid": "1", "rc": 0, "runs": 1},
         ], _fh)
     # ⚠️ 0600：`[状态文件权限]` 会把组/其他可读的**状态类文件**报红
     # （夹具文件也在此列，0644 会被误报成真缺陷）。

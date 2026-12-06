@@ -31,6 +31,7 @@ import datetime
 import os
 import sys
 import tempfile
+import time
 
 os.environ.setdefault("MW_DIR", tempfile.mkdtemp(prefix="mw_t_floorbeh_"))
 
@@ -56,9 +57,10 @@ _SAVED = (A._ROUND_AI_MS, A._ROUND_DATA_MS, M.run_with_idle_watchdog,
           A.ai_analyze.__dict__.get("_x"), A.CLI_BACKOFF_FILE
           if hasattr(A, "CLI_BACKOFF_FILE") else None)
 _AIMS = A._ROUND_AI_MS
+_args_seen = []
 
 
-def _run_round(data_ms, ai_ms_list):
+def _run_round(data_ms, ai_ms_list, slot="14:30"):
     """跑一次 ai_analyze，返回**每次**调用传给看门狗的 total_limit 列表。
 
     ⚠️⚠️ 必须返回**列表**，不能只返回最后一个。
@@ -72,9 +74,11 @@ def _run_round(data_ms, ai_ms_list):
         _AIMS.append(_v)
     A._ROUND_DATA_MS = data_ms
     _caps = []
+    _args_seen.clear()
 
     def _fake_wd(args, **kw):
         _caps.append(kw.get("total_limit"))
+        _args_seen.append(list(args))
         return (0, "", "", False)        # rc=0 但无正文 -> 走兜底/重写
 
     # ⚠️⚠️ 三个桩必须**在这个函数里**装拆，不能靠外层。
@@ -91,7 +95,7 @@ def _run_round(data_ms, ai_ms_list):
     M.ai_fail_set = lambda *_a, **_k: None
     M.claude_bin = lambda: (sys.executable, "")
     try:
-        A.ai_analyze("【指数】x", [], "", slot="14:30")
+        A.ai_analyze("【指数】x", [], "", slot=slot)
     finally:
         (M.run_with_idle_watchdog, M.ai_fail_get, M.ai_fail_set,
          M.claude_bin) = _sv
@@ -143,6 +147,22 @@ try:
           f"取数 133s 时**首次**调用上限是 {_t}s —— 应为地板 "
           f"{A.AI_MIN_CALL}s。107s（=240-133）就是 11-24 那轮被掐停的值")
 
+    # ---------- ①b effort 参数必须真的进了 argv（不是只存在于源码） ----------
+    # ⚠️ 2026-12-04 评审：observability 的 AST 检查只证明"调用了一次
+    # ai_effort_args"，若漏写 `*`（拼成嵌套 list），Popen 会直接 TypeError、
+    # 所有 AI 调用失败，而 AST 仍绿。这里用行为断言钉住扁平展开。
+    if M.AI_EFFORT:
+        check("--effort" in _args_seen[0],
+              f"传给看门狗的 argv 里没有扁平的 --effort（漏写 * 展开？）："
+              f"{_args_seen[0]!r}")
+        _ei = _args_seen[0].index("--effort")
+        check(_args_seen[0][_ei + 1] == M.AI_EFFORT,
+              f"argv 里 --effort 的值是 {_args_seen[0][_ei + 1]!r} —— "
+              f"应为 {M.AI_EFFORT!r}")
+    else:
+        check("--effort" not in _args_seen[0],
+              "AI_EFFORT 为空（default/none）时不得传 --effort")
+
     # ---------- ② 超预算部分不计入扣减 ----------
     # 取数 133s 但按 120s 计 -> 240-120=120s，仍低于地板 -> 180s。
     # 若超预算部分照样全额扣，会算出 107s（低于地板，也是 180s）——
@@ -169,6 +189,129 @@ try:
     check(_t4 is not None and abs(_t4 - float(A.AI_ROUND_BUDGET)) < 0.5,
           f"没取数时 AI 上限是 {_t4}s —— 应为整轮预算 "
           f"{A.AI_ROUND_BUDGET}s，地板不该干扰正常轮")
+
+    # ---------- ④b 收盘槽位用更高的最终地板 ----------
+    # 与 ai_final_floor 取齐而不是断言常量：该函数按「距失效时刻的
+    # 剩余时间」收缩，测试若恰好跑在收缩带内（summary 15:08:40 后、
+    # 15:00 15:30:40 后），取值每秒步进 1.0s。
+    # ⚠️ 不能"两边各取实时钟 + 容差 0.5"：同源≠同刻，跨秒秒界即
+    # 假红（2026-12-05 复评）。用调用**前后**两次采样夹住实际值，
+    # 允许 ±1s 采样抖动；错接线的最小偏差是 240-180=60s，判别力不丢。
+    _fin4b_before = A.ai_final_floor("summary")
+    _caps4b = _run_round(133000, [], slot="summary")
+    _fin4b_after = A.ai_final_floor("summary")
+    _t4b = _caps4b[0] if _caps4b else None
+    check(_t4b is not None
+          and min(_fin4b_before, _fin4b_after) - 1.0 <= _t4b
+          <= max(_fin4b_before, _fin4b_after) + 1.0,
+          f"summary 取数越界时 AI 上限是 {_t4b}s —— 应在调用前后两次 "
+          f"ai_final_floor 采样 {_fin4b_before}/{_fin4b_after}s 的邻域"
+          f"（14:52 的 227s 掐停实测）；收缩规则本身由 ④e 钉死")
+
+    # ---------- ④c 15:00 同样吃最终地板（12-04 实测正是它被 204s 掐停） ----------
+    # 与 ④b 同理用前后两次采样夹住，避免宽限收缩带跨秒假红。
+    _fin4c_before = A.ai_final_floor("15:00")
+    _caps4c = _run_round(133000, [], slot="15:00")
+    _fin4c_after = A.ai_final_floor("15:00")
+    _t4c = _caps4c[0] if _caps4c else None
+    check(_t4c is not None
+          and min(_fin4c_before, _fin4c_after) - 1.0 <= _t4c
+          <= max(_fin4c_before, _fin4c_after) + 1.0,
+          f"15:00 取数越界时 AI 上限是 {_t4c}s —— 应在调用前后两次 "
+          f"ai_final_floor 采样 {_fin4c_before}/{_fin4c_after}s 的邻域")
+
+    # ---------- ④d 最终地板同样只给**第一次**调用 ----------
+    # 删掉 `not _ROUND_AI_MS` 时本用例会红：已调过 60s AI 后 summary 轮
+    # 会再拿一份 240s，一轮最坏 120+240+240≈600s，越过 15:13 失效时刻。
+    _caps4d = _run_round(100000, [60000], slot="summary")
+    _t4d = _caps4d[0] if _caps4d else None
+    check(_t4d is not None and abs(_t4d - 80.0) < 0.5,
+          f"summary 轮已调过 AI（60s）时上限是 {_t4d}s —— 应为 "
+          f"240-(60+100)=80s，**不能**再给最终地板")
+
+    # ---------- ④e 最终地板取值：正常窗口满额，15:00 宽限尾部收缩 ----------
+    check(A.AI_MIN_CALL_FINAL > A.AI_MIN_CALL,
+          f"最终地板 {A.AI_MIN_CALL_FINAL}s 不大于普通地板 "
+          f"{A.AI_MIN_CALL}s —— 相等时 15:00 分支退化成 no-op")
+
+    def _at(h, m, s=0):
+        return time.struct_time((2026, 12, 4, h, m, s, 4, 338, 0))
+
+    check(abs(A.ai_final_floor("summary", _at(14, 52))
+              - A.AI_MIN_CALL_FINAL) < 0.5,
+          "summary 正常窗口必须给满最终地板（14:52 起跑距 15:13 余量充足）")
+    check(abs(A.ai_final_floor("summary", _at(15, 10))
+              - (A.AI_MIN_CALL - A.AI_FINAL_MARGIN)) < 0.5,
+          "数据阶段超支把 summary 推到 15:10 才起跑时只剩 180s：必须"
+          "压到 160s（剩余 - 20s 余量）—— 给满会越过 15:13 被复检"
+          "整条丢弃（发模板优于什么都不发）")
+    check(abs(A.ai_final_floor("15:00", _at(15, 0, 30))
+              - A.AI_MIN_CALL_FINAL) < 0.5,
+          "15:00 正常窗口必须给满最终地板")
+    check(abs(A.ai_final_floor("15:00", _at(15, 31)) - 220.0) < 0.5,
+          "15:31 认领时距失效（15:35）只剩 240s，扣 20s 余量应为 220s")
+    check(abs(A.ai_final_floor("15:00", _at(15, 32))
+              - (A.AI_MIN_CALL - A.AI_FINAL_MARGIN)) < 0.5,
+          "15:32 认领时只剩 180s：必须压到 160s（剩余 - 20s 余量）—— "
+          "尾部带宽不足普通地板时，保住投递余量优先：AI 掐停还有模板，"
+          "给满 180s 会越过 15:35 被失效复检整条丢弃（第七轮审查 P1）")
+    check(abs(A.ai_final_floor("15:00", _at(15, 34)) - 40.0) < 0.5,
+          "15:34 认领时只剩 60s，扣 20s 余量应为 40s —— 收缩可以低于"
+          "普通地板（发模板优于什么都不发）")
+    check(abs(A.ai_final_floor("15:00", _at(15, 40))
+              - A.AI_MIN_CALL) < 0.5,
+          "已过失效时刻时保持普通地板（该轮推送本就会被复检丢弃）")
+
+    # ---------- ④f 应用层双向：晚认领 + 快取数必须被**压**回收缩值 ----------
+    # 2026-12-05 复评 P1：原实现只抬不压（`if _budget < _fin`），快取数轮
+    # `_budget≈238 > _fin(220/180)` 时收缩恒不生效，15:00 宽限尾部的
+    # 防护空转 —— AI 跑满照样越过 15:35 被推送前复检整条丢弃。
+    _sv_lt = A.time.localtime
+    try:
+        A.time.localtime = lambda *a: _at(15, 31)
+        _caps4f = _run_round(2000, [], slot="15:00")
+    finally:
+        A.time.localtime = _sv_lt
+    _t4f = _caps4f[0] if _caps4f else None
+    check(_t4f is not None and abs(_t4f - 220.0) < 0.5,
+          f"15:31 认领 + 取数 2s 时 AI 上限是 {_t4f}s —— 必须被压到 "
+          f"220s（只抬不压会保留 238s，越过 15:35 被整条丢弃）")
+    # 反方向不受影响：快取数 + 15:00 早段仍是满额 240s
+    try:
+        A.time.localtime = lambda *a: _at(15, 0, 30)
+        _caps4g = _run_round(2000, [], slot="15:00")
+    finally:
+        A.time.localtime = _sv_lt
+    _t4g = _caps4g[0] if _caps4g else None
+    check(_t4g is not None and abs(_t4g - 240.0) < 0.5,
+          f"15:00:30 认领 + 取数 2s 时 AI 上限是 {_t4g}s —— 应为满额 240s")
+
+    # 尾部（剩余 < 普通地板 + 余量）：应用层必须用 sub-180 的收缩值。
+    # 这是第七轮审查 P1 的场景 —— 15:33 认领只剩 120s，扣 20s 余量
+    # 给 100s；给满 180s 会越过 15:35 被整条丢弃，什么都发不出去。
+    try:
+        A.time.localtime = lambda *a: _at(15, 33)
+        _caps4h = _run_round(2000, [], slot="15:00")
+    finally:
+        A.time.localtime = _sv_lt
+    _t4h = _caps4h[0] if _caps4h else None
+    check(_t4h is not None and abs(_t4h - 100.0) < 0.5,
+          f"15:33 认领 + 取数 2s 时 AI 上限是 {_t4h}s —— 应为 100s"
+          f"（尾部必须保住 20s 投递余量，给满 180s 会越过 15:35）")
+
+    # ---------- ④i 尾部**重写**调用同样不能越过失效时刻 ----------
+    # 首调 40s 被掐停后，禁用词/结构重写会二次进 ai_analyze；第二次
+    # 若不受尾部上限约束（旧实现只在 not _ROUND_AI_MS 时接线），
+    # 15:34 起还能跑 ~198s，越过 15:35 被复检整条丢弃（第七轮复评 P1）。
+    try:
+        A.time.localtime = lambda *a: _at(15, 34)
+        _caps4i = _run_round(2000, [40000], slot="15:00")
+    finally:
+        A.time.localtime = _sv_lt
+    _t4i = _caps4i[0] if _caps4i else None
+    check(_t4i is not None and abs(_t4i - 40.0) < 0.5,
+          f"15:34 尾部的第二次 AI 调用上限是 {_t4i}s —— 应被压到 40s"
+          f"（整轮剩余 198s，但不允许越过 15:35 失效时刻）")
 
     # ---------- ⑤ 地板不越过整轮预算 ----------
     _caps5 = _run_round(500000, [])
@@ -209,6 +352,13 @@ try:
     check(_capsn and _capsn[0] is None,
           f"不限制模式下 total_limit 应为 None（不给上限），实得 "
           f"{_capsn[0] if _capsn else '?'}")
+    # 收盘槽位也要在 None 守卫内：若最终地板被挪出
+    # `AI_ROUND_BUDGET is not None`，`None < AI_MIN_CALL_FINAL` 会
+    # TypeError、整轮崩，而默认 slot 的 ⑥ 抓不到（2026-12-05 复评）。
+    _capsnf = _run_round(133000, [], slot="summary")
+    check(bool(_capsnf) and _capsnf[0] is None,
+          f"不限制模式下 summary 槽位也要不给上限，实得 "
+          f"{_capsnf[0] if _capsnf else '?'}")
 finally:
     A.AI_ROUND_BUDGET = _orig_b
 

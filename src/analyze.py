@@ -954,6 +954,56 @@ AI_ROUND_BUDGET: float | None = 240
 # 抬高地板换不回正文，只会让慢轮更容易吞掉下一个调度槽位。
 AI_MIN_CALL = 180.0
 
+# 收盘前汇总/收盘定局（`summary` / `15:00`）的地板。2026-12-04 实测：
+# 14:52 summary 用 medium 在 229s 被 227s 预算掐停；15:00 用 low 在 206s
+# 被 204s 预算掐停，二者都不是"差一点写完"的通道故障，而是最后一条
+# 时间窗内没有下一个槽位可让。给这两个槽位 240s 地板；普通盘中槽位
+# 继续用 180s 地板，避免慢轮吞掉下一轮。
+#
+# ⚠️ 正常窗口内最坏整轮 `DATA_BUDGET(120s) + 240s = 360s`：summary 最晚
+# 14:58:59 认领 + 360s = 15:04:59 < 失效 15:13；15:00 正常窗口最晚
+# 15:19:59 认领 + 360s = 15:25:59 < 失效 15:35。但两个前提都可能被打破：
+#   · 15:00 有**宽限补推**尾部（`hourly_slot()` 的 `_in_grace` 可认领到
+#     15:34:59）；
+#   · `DATA_BUDGET` 只是**计费**上限（`_used` 按 min(实测, 120) 扣），
+#     数据阶段的实际耗时可以远超 120s（历史上有 171.8s，宿主机被压时
+#     685s）—— summary 在窗口末尾认领 + 数据超支，AI 可能到 15:10 才开跑。
+# 这两种情况下给满 240s 都会把推送推过失效时刻、被推送前失效复检
+# **整条丢弃** —— 而 180s 地板下同轮还赶得上发模板（"发模板比什么都
+# 不发好"，见 test_data_overrun_no_double_bill ⑥）。故两个收盘槽位
+# 统一用 `ai_final_floor()` 按「距失效时刻的剩余时间」收缩，见下。
+AI_MIN_CALL_FINAL = 240.0
+AI_FINAL_SLOTS = ("summary", "15:00")
+# 最终地板与槽位失效时刻之间至少留的余量（秒）：AI 结束后还有闸门、
+# 脱敏与推送本身，失效复检按分钟粒度，越过即整条不发。
+AI_FINAL_MARGIN = 20.0
+
+
+def ai_final_floor(slot, now=None):
+    """该槽位本次允许的 AI 上限地板（秒）。
+
+    正常起跑时给满 AI_MIN_CALL_FINAL；若距槽位失效时刻
+    （SLOT_VALID_UNTIL，定义见下方槽位表）的剩余时间不足以跑满
+    240s + 余量，就按「剩余秒数 - AI_FINAL_MARGIN」收缩。收缩可以
+    **低于普通地板 AI_MIN_CALL**（2026-12-05 第七轮审查 P1）：尾部
+    带宽不足 180s 时，压到「剩余 - 余量」才能保住投递窗口 —— AI
+    被掐停还有模板可发（"发模板比什么都不发好"），而给满 180s 则
+    可能越过失效时刻、被推送前复检整条丢弃，什么都发不出去。
+    已过失效时刻（剩余 ≤ 余量）仍保持普通地板：该轮推送本来就会被
+    复检丢弃，不该为此取消 AI（既有语义，测试钉住）。
+    `now` 仅供测试注入（time.struct_time）；缺省用当前墙钟。
+    """
+    _fin = AI_MIN_CALL_FINAL
+    if slot in AI_FINAL_SLOTS:
+        _vu = SLOT_VALID_UNTIL.get(slot)
+        if _vu is not None:
+            _n = now or time.localtime()
+            _left = (_vu * 60
+                     - (_n.tm_hour * 3600 + _n.tm_min * 60 + _n.tm_sec))
+            _net = _left - AI_FINAL_MARGIN
+            _fin = AI_MIN_CALL if _net <= 0 else min(AI_MIN_CALL_FINAL, _net)
+    return _fin
+
 # **慢调用判据阈值**（秒）。纯**观测**阈值：只决定要不要记一条 ERR 日志，
 # 不参与任何终止决策（终止判据见 marketlib.run_with_idle_watchdog 的三条
 # 闸门与 `AI_ROUND_BUDGET`）。
@@ -5237,6 +5287,29 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                      f"按地板给到 {AI_MIN_CALL:.0f}s（取数越界不该让 AI "
                      f"写不完；轮总时长可能超过调度间隔，由槽位认领兜住）")
                 _budget = AI_MIN_CALL
+            if slot in AI_FINAL_SLOTS:
+                # 收盘槽位：上限对齐 ai_final_floor。
+                # 首次调用**双向**对齐 —— 既抬（慢取数把预算压到地板下），
+                # 也压（快取数时 _budget 可高达 ~240；只抬不压会让宽限
+                # 尾部的收缩空转，2026-12-05 复评 P1）。_fin ≤
+                # AI_MIN_CALL_FINAL ≤ 整轮预算；尾部带宽不足 180s 时可
+                # 低于普通地板（保住投递余量，AI 掐停仍发模板）。
+                # 后续调用（禁用词/结构重写会二次进 ai_analyze）**只压
+                # 不抬**：重写若不受约束，尾部起跑 200s 照样越过失效
+                # 时刻被整条丢弃（2026-12-05 第七轮复评 P1）。
+                _fin = ai_final_floor(slot)
+                if not _ROUND_AI_MS:
+                    if abs(_budget - _fin) > 0.5:
+                        _log(f"收盘槽位 {slot}：AI 预算 {_budget:.0f}s → "
+                             f"最终地板 {_fin:.0f}s（当日最后一条；按距失效"
+                             f"时刻的剩余时间收缩，避免推送越过失效时刻"
+                             f"被整条丢弃）")
+                        _budget = _fin
+                elif _budget > _fin:
+                    _log(f"收盘槽位 {slot}：后续 AI 调用预算 "
+                         f"{_budget:.0f}s → 压到 {_fin:.0f}s"
+                         f"（重写也不允许越过失效时刻）")
+                    _budget = _fin
             if _budget <= 0:
                 _log(f"本轮 AI 预算已耗尽（已用 {_used:.0f}s / "
                      f"预算 {AI_ROUND_BUDGET}s）—— 跳过本次调用，直接用模板")
@@ -5253,6 +5326,7 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # 否则 CLI 会等输入卡死）由 watchdog 的 `_feed()` 等价承担：
             # 写完立即 close，子进程看到 EOF。
             [binp, "-p", *M.ai_model_args(model),
+             *M.ai_effort_args(),
              *M.ai_output_args(), *M.ai_tools_args()],
             first_byte_limit=_fb_limit,
             total_limit=_budget,
@@ -5417,8 +5491,11 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                 # return 在慢调用判定**之前**，恰是最需要「耗时已吞
                 # 轮次」日志的慢轮，漏记会让事后反推丢线索。
                 if _d > AI_SLOW_CALL_SEC:
+                    _why = ("（收盘槽位按设计允许跑满，无后续轮次可吞）"
+                            if slot in AI_FINAL_SLOTS else
+                            "会吞掉后续轮次")
                     _log(f"AI 慢调用 {_d:.0f}s（超 {AI_SLOW_CALL_SEC}s，"
-                         f"会吞掉后续轮次；本轮已终止，保留部分产出）", "ERR")
+                         f"{_why}；本轮已终止，保留部分产出）", "ERR")
                 # 有产出 = 通道活着，清熔断（见 ai_fail_clear 的注释）。
                 M.ai_fail_clear()
                 return out
@@ -5476,8 +5553,12 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # ⚠️ 措辞要跟上新语义：现在**不会**中断慢调用（看门狗只在
             # 连续无输出时终止），所以"慢"的后果是**吞掉后续轮次**，
             # 而不是"被超时杀掉"。原先写"超时"会让人以为这一轮白跑了。
+            # 收盘槽位是当日最后一条，跑满 240s 是设计内行为，不吞任何
+            # 轮次（2026-12-05 复评 P3）。
+            _why = ("（收盘槽位按设计允许跑满，无后续轮次可吞）"
+                    if slot in AI_FINAL_SLOTS else "会吞掉后续轮次")
             _log(f"AI 慢调用 {_d:.0f}s（超 {AI_SLOW_CALL_SEC}s，"
-                 f"会吞掉后续轮次；本轮未被打断，结果已采用）", "ERR")
+                 f"{_why}；本轮未被打断，结果已采用）", "ERR")
         if out:
             # 主链一次成功 = 通道可用，清熔断（正常路径，不是异常）。
             M.ai_fail_clear()

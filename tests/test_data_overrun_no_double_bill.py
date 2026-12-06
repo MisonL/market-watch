@@ -127,17 +127,34 @@ check(_i > 0,
       "一轮跑出 360s")
 
 # ---------- ⑥ 地板不得把整轮推过槽位失效时刻 ----------
-# 地板让轮总时长变成 `DATA_BUDGET + AI_MIN_CALL`。若这就超过了槽位的
+# 地板让轮总时长变成 `DATA_BUDGET + AI 地板`。若这就超过了槽位的
 # 可用窗口，结果是**更糟**的：内容过期复查会把整条推送丢掉 ——
 # 「发模板」至少还有盘面事实，「什么都不发」是零。
 # 最紧的是 summary / deadline：窗口右端 14:58 / 14:45，失效 15:13 / 15:00
-# —— 只有 15 分钟。取数吃满 + 地板 = 300s = 5 分钟，余量 3 倍。
-_worst = M.DATA_BUDGET + _floor
-for _sl, _end, _valid in (("summary", 14 * 60 + 58, 15 * 60 + 13),
-                          ("deadline", 14 * 60 + 45, 15 * 60 + 0)):
+# —— 只有 15 分钟。取数吃满 + 普通地板 = 300s = 5 分钟，余量 3 倍。
+#
+# ⚠️ 2026-12-04：收盘槽位（summary/15:00）用更高的最终地板
+# `AI_MIN_CALL_FINAL`，这里必须按槽位分别算 —— 否则常量被调到 >330s
+# 时窗口余量不变量已破而测试仍绿。两个槽位的**实际** AI 上限还会被
+# `ai_final_floor()` 按「距失效时刻的剩余时间」收缩（宽限尾部、数据
+# 阶段软预算超支都可能触发，见 test_ai_budget_floor ④e）—— 那只会
+# 让实际值更小，所以这里按满额算最坏情况仍然成立。
+_final = getattr(_a, "AI_MIN_CALL_FINAL", None)
+check(_final is not None and _final > _floor,
+      f"AI_MIN_CALL_FINAL（{_final!r}）缺失或不大于普通地板 "
+      f"{_floor:.0f}s —— 收盘槽位没有更高上限，204s 掐停会复发")
+if _a.AI_ROUND_BUDGET is not None:
+    check(_final <= float(_a.AI_ROUND_BUDGET),
+          f"AI_MIN_CALL_FINAL {_final}s 大于整轮预算 "
+          f"{_a.AI_ROUND_BUDGET}s —— 地板会把单次调用抬过整轮预算"
+          f"（当前设计取两者相等，须显式守住）")
+for _sl, _end, _valid, _ai in (
+        ("summary", 14 * 60 + 58, 15 * 60 + 13, _final),
+        ("deadline", 14 * 60 + 45, 15 * 60 + 0, _floor)):
+    _worst = M.DATA_BUDGET + _ai
     _room_s = (_valid - _end) * 60
     check(_worst < _room_s,
-          f"最坏轮（取数 {M.DATA_BUDGET}s + AI 地板 {_floor:.0f}s = "
+          f"最坏轮（取数 {M.DATA_BUDGET}s + AI 地板 {_ai:.0f}s = "
           f"{_worst:.0f}s）超过 {_sl} 槽位的可用窗口 {_room_s}s —— "
           f"内容过期复查会把整条推送**丢掉**，比发模板更糟")
     # 至少留 2 倍余量（还有行情/分时/推送等开销）

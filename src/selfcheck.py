@@ -2565,9 +2565,13 @@ def _main(ok_all):
     print("\n[网络降级链]")
     try:
         import marketlib as _Mfb
+
+        # 代理 URL 可能含 user:pass —— 只回显 scheme://host[:port]；
+        # 脱敏入口统一在 marketlib.mask_proxy_url（2026-12-05 P3：
+        # 原先自检本地重复了一份实现，两处漂移时会一边漏脱敏）。
         # (1) 代理是否配置
         if _Mfb.PROXY:
-            print(f"  ✅ 代理已配置: {_Mfb.PROXY}")
+            print(f"  ✅ 代理已配置: {_Mfb.mask_proxy_url(_Mfb.PROXY)}")
             # (2) 代理**真的可用**（不是只配了个地址）
             #     用 example.com 探活：稳定、不消耗行情额度、与目标站点无关。
             _pt = _Mfb.proxy_get("https://example.com/", timeout=8)
@@ -2576,7 +2580,7 @@ def _main(ok_all):
             else:
                 # ⚠️ 代理不通**不算故障** —— 它本就是"直连失败时才用"的备用路径，
                 # 但要让排查者知道"这层现在是空的"，所以报 ⚠️ 不报 ❌。
-                print(f"  ⚠️  代理配置了但当前不通（{_Mfb.PROXY}）"
+                print(f"  ⚠️  代理配置了但当前不通（{_Mfb.mask_proxy_url(_Mfb.PROXY)}）"
                       f" —— 该层兜底此刻无效，仍可回退到 firecrawl")
         else:
             print("  ℹ️  未配置代理（MW_PROXY 为空）—— 跳过该层")
@@ -5476,6 +5480,130 @@ def _main(ok_all):
             print(f"  ❌ ai_model_args() 与 AI_MODEL 不一致："
                   f"AI_MODEL={_mv!r} 应产出 {_mexp!r}，实际 {_ma!r}")
             ok_all = False
+        _ea = M2.ai_effort_args()
+        _eexp = ["--effort", M2.AI_EFFORT] if M2.AI_EFFORT else []
+        if _ea == _eexp:
+            print(f"  ✅ ai_effort_args(): AI_EFFORT={M2.AI_EFFORT!r}"
+                  f" → {_ea!r}")
+        else:
+            print(f"  ❌ ai_effort_args() 与 AI_EFFORT 不一致："
+                  f"AI_EFFORT={M2.AI_EFFORT!r} 应产出 {_eexp!r}，"
+                  f"实际 {_ea!r}")
+            ok_all = False
+        # 上面的自洽校验证明不了"环境变量本身合法"（期望值与实际值同源）。
+        # 非法 MW_AI_EFFORT 会被 marketlib 回落 low —— 必须在这里置红，
+        # 否则拼错的值会被静默忽略，操作者以为高 effort 已生效。
+        if getattr(M2, "AI_EFFORT_INVALID", False):
+            # ⚠️ 不回显原始值：本行是**首条 ❌ 时会被截取进企微告警正文**
+            # 的（_alert_msg）；误填成 token/AK 的值不该外发（§7）。
+            # 长度取**归一后**的值（strip+lower），与 marketlib 的
+            # AI_EFFORT_RAW 及指纹口径一致（2026-12-05 审查 P3）。
+            _raw_e = os.environ.get("MW_AI_EFFORT") or ""
+            _norm_e = _raw_e.strip().lower()
+            print(f"  ❌ MW_AI_EFFORT 非法值（长度 {len(_norm_e)}，"
+                  f"指纹 {getattr(M2, 'AI_EFFORT_FP', '?')}）已回落 "
+                  f"{M2.AI_EFFORT!r} —— 配置被静默忽略；可选 "
+                  f"low/medium/high/xhigh/max，default/none 不传 flag。"
+                  f"原始值不回显（可能含密钥，见日志脱敏约定）")
+            ok_all = False
+        # ⚠️ 生产环境错位（2026-12-05 复评 P2）：自检只看得见**自己的**
+        # 环境。MW_AI_EFFORT 若只写进 marketwatch.plist、且写错，生产轮次
+        # 回落 low（仅 stderr 一行 WARN），自检却全绿。这里直接对账
+        # watch plist 的 EnvironmentVariables（launchd 部署下的真实档位）。
+        try:
+            from paths import LAUNCHD_PREFIX as _ldp_w
+        except Exception:
+            _ldp_w = os.environ.get("MW_LAUNCHD_PREFIX",
+                                    "com.mison.market")
+        # ⚠️ 与 [定时任务] 段同一个目录覆盖（MW_LAUNCHAGENTS）：变异沙箱
+        # 指定的是沙箱里的 plist，硬编码生产路径会让沙箱读到宿主配置
+        # （2026-12-05 复评 P2）。
+        _la_e = (os.environ.get("MW_LAUNCHAGENTS")
+                 or os.path.expanduser("~/Library/LaunchAgents"))
+        _wpl_e = os.path.join(_la_e, f"{_ldp_w}watch.plist")
+        if not os.path.exists(_wpl_e):
+            _unverified[0] += 1
+            print(f"  ⚠️  {os.path.basename(_wpl_e)} 不存在 —— "
+                  f"MW_AI_EFFORT 对账本轮未验证（全新安装/异机属正常）")
+        else:
+            try:
+                import plistlib as _pl_e
+                with open(_wpl_e, "rb") as _f_e:
+                    _we_e = (((_pl_e.load(_f_e) or {})
+                              .get("EnvironmentVariables")) or {})
+                _wraw_e = str(_we_e.get("MW_AI_EFFORT")
+                              or "").strip().lower()
+                _selfraw_e = (os.environ.get("MW_AI_EFFORT")
+                              or "").strip().lower()
+
+                def _eff_w(_v):
+                    """把原始值归一成**生效档位**（与 marketlib 同口径）。"""
+                    if _v in ("default", "none"):
+                        return ""
+                    if _v in ("low", "medium", "high", "xhigh", "max"):
+                        return _v
+                    return "low"          # 空值/非法值都生效为 low
+
+                if _wraw_e and _wraw_e not in (
+                        "low", "medium", "high", "xhigh", "max",
+                        "default", "none"):
+                    # 不回显 plist 里的原始值（同 §7：可能误填成密钥）。
+                    import hashlib as _hl_we
+                    _fpe = _hl_we.sha1(
+                        _wraw_e.encode("utf-8", "replace")
+                    ).hexdigest()[:8]
+                    print(f"  ❌ {os.path.basename(_wpl_e)} 的 "
+                          f"MW_AI_EFFORT 非法值（长度 {len(_wraw_e)}，"
+                          f"指纹 {_fpe}）—— 生产轮次会回落 low，只留 "
+                          f"stderr WARN；原始值不回显")
+                    ok_all = False
+                elif _eff_w(_wraw_e) != _eff_w(_selfraw_e):
+                    # 比**生效档位**而不是原始串：watch 显式 "low" 与
+                    # 自检未设（默认 low）等价，不该报未验证。
+                    _unverified[0] += 1
+                    print(f"  ⚠️  MW_AI_EFFORT 生效档位不一致（watch "
+                          f"plist={_eff_w(_wraw_e) or 'CLI 默认'}，"
+                          f"自检进程={_eff_w(_selfraw_e) or 'CLI 默认'}）"
+                          f"—— 自检冒烟不代表生产档位，本轮未验证")
+            except Exception as _e_we:
+                _unverified[0] += 1
+                print(f"  ⚠️  watch plist 的 MW_AI_EFFORT 对账未验证："
+                      f"{type(_e_we).__name__}")
+        # ---- 最终地板收缩的已知答案锚（2026-12-05）----
+        # `ai_final_floor` 的收缩是 15:00 宽限尾部/summary 数据超支的
+        # 防线；这里用**构造时间**钉死关键取值（不依赖真实时钟）：
+        # 自检直接覆盖这条行为，变异回归的 `ai-final-floor-no-clamp`
+        # 也就有处可抓 —— 否则该函数被改坏时自检没有任何判据会红。
+        try:
+            import analyze as _A_fe
+            _at_fe = time.struct_time((2026, 12, 4, 15, 31, 0, 4, 338, 0))
+            _fe_bad = []
+            for _fs_fe, _fn_fe, _fw_fe, _fd_fe in (
+                    ("summary",
+                     time.struct_time((2026, 12, 4, 14, 52, 0, 4, 338, 0)),
+                     _A_fe.AI_MIN_CALL_FINAL, "summary 正常窗口满额"),
+                    ("15:00", _at_fe,
+                     _A_fe.AI_MIN_CALL_FINAL - _A_fe.AI_FINAL_MARGIN,
+                     "15:31 认领收缩"),
+                    ("15:00",
+                     time.struct_time((2026, 12, 4, 15, 32, 0, 4, 338, 0)),
+                     _A_fe.AI_MIN_CALL - _A_fe.AI_FINAL_MARGIN,
+                     "15:32 认领收进尾部（保住投递余量）")):
+                _fg_fe = _A_fe.ai_final_floor(_fs_fe, _fn_fe)
+                if abs(_fg_fe - _fw_fe) > 0.5:
+                    _fe_bad.append(f"ai_final_floor({_fs_fe}, {_fd_fe}) "
+                                   f"= {_fg_fe}s —— 应为 {_fw_fe}s")
+            if _fe_bad:
+                for _fb_fe in _fe_bad:
+                    print(f"  ❌ {_fb_fe}（最终地板收缩失守）")
+                ok_all = False
+            else:
+                print("  ✅ ai_final_floor 收缩已知答案通过"
+                      "（summary 240 / 15:31 220 / 15:32 160）")
+        except Exception as _e_fe:
+            _unverified[0] += 1
+            print(f"  ⚠️  ai_final_floor 已知答案本轮未验证："
+                  f"{type(_e_fe).__name__}: {_e_fe}")
         # ⚠️ 备用模型机制已取消（2026-10-22 用户要求）。
         #
         # 原先这里校验「备用 id 必须在本机 modelOverrides 里、且落点与主链
@@ -6208,6 +6336,7 @@ def _main(ok_all):
                         _t.sleep(15)
                     _rc, _so, _se, _to = M3.run_with_idle_watchdog(
                         [_b, "-p", "回复 OK", *M3.ai_model_args(),
+                         *M3.ai_effort_args(),
                          *M3.ai_output_args(), *M3.ai_tools_args()],
                         stdin=sp.DEVNULL, cwd=os.path.expanduser("~"), env=env)
                     if not _to:
@@ -6872,36 +7001,60 @@ def _main(ok_all):
             _u2 = _up.urlparse(hook)
             _q2 = _up.parse_qs(_u2.query)
             _k2 = (_q2.get("key") or [""])[0]
+            # ⚠️ 不输出 URL 原值：`netloc` 可能带 userinfo、`path` 在误粘
+            # 的 URL 里可能带 token —— 本行的 ❌ 会进企微告警正文，规则
+            # 是「任何情况不得输出 key/敏感原值」（2026-12-05 追加）。
+            # 只报主机名（不取 userinfo）与 path 长度。
+            _host2 = _u2.hostname
+            # `_u2.port` 对非数字/越界端口抛 ValueError，异常文本带原值
+            # （可能误粘 token）—— 提前接住，只报「端口非法」不回显
+            # （2026-12-05 第七轮审查 P3）。
+            _port2 = None
+            _port_ok = True
+            try:
+                _port2 = _u2.port
+            except ValueError:
+                _port_ok = False
             _shape_bad = []
             if _u2.scheme != "https":
                 _shape_bad.append(f"scheme 是 {_u2.scheme!r}，应为 https")
             if _u2.path != "/cgi-bin/webhook/send":
-                _shape_bad.append(f"路径是 {_u2.path!r}，"
-                                  f"应为 '/cgi-bin/webhook/send'")
+                _shape_bad.append(f"path 长度={len(_u2.path)}，"
+                                  f"应为 '/cgi-bin/webhook/send'（原值不回显）")
             if not _k2:
                 _shape_bad.append("缺 key 查询参数（或为空）")
+            if not _port_ok:
+                _shape_bad.append("端口非法（原值不回显）")
             # ④ 主机必须是企微域名。判据来自**推送体的格式**：
             #    `push()` 发的是 `{"msgtype":"markdown","markdown":{...}}`，
             #    这是企微**专用**协议，任何别的主机都必然返回非 JSON /
             #    errcode≠0 → 推送全失败。
             #    `[实测]` 把 host 换成 example.com 后，旧判据（只 curl
             #    根路径）报「✅ 可达 HTTP 200」—— 而每条推送都会失败。
-            #    接受 `*.weixin.qq.com`（覆盖 qyapi 及可能的兄弟端点）。
-            if not _u2.netloc.endswith("weixin.qq.com"):
+            #    接受 `weixin.qq.com` 与其**子域**（覆盖 qyapi 及可能的
+            #    兄弟端点）；⚠️ 必须是域名边界，裸后缀会把
+            #    `evilweixin.qq.com` 也放行（2026-12-05 P3）。
+            if not _webhook_host_ok(_host2):
                 _shape_bad.append(
-                    f"host 是 {_u2.netloc!r}，不是企微域名 "
+                    f"host 是 {_host2 or '(空)'!r}，不是企微域名 "
                     f"（推送体是企微专用格式，换主机必失败）")
             if _shape_bad:
                 for _b2 in _shape_bad:
                     print(f"  ❌ webhook URL 结构不对: {_b2} —— 推送会全失败"
                           f"（只测「主机可达」是看不出来的）")
-                print(f"      （host={_u2.netloc}，key 长度={len(_k2)}）")
+                print(f"      （host={_host2}，key 长度={len(_k2)}）")
                 ok_all = False
             else:
-                print(f"  ✅ webhook URL 结构正确（host={_u2.netloc}，"
+                print(f"  ✅ webhook URL 结构正确（host={_host2}，"
                       f"key 长度={len(_k2)}）")
             import subprocess as sp2
-            _host = _u2.netloc
+            # ⚠️ 探针 URL 用**主机名 + 端口**，不带 userinfo：带 userinfo
+            # 的 webhook 会把账号密码带进 curl 进程 argv（ps 可见）；
+            # 但端口必须保留 —— 配置 `:8443` 时只测 443 会假绿
+            # （2026-12-05 复核 P2）。
+            _host = _host2 or ""
+            if _port2 is not None:
+                _host = f"{_host}:{_port2}"
             # ⚠️ 2026-11-05（P1 测试环境）：`MW_PUSH_REACH_FIXTURE` 夹具 ——
             # 与 `MW_HEALTH_FIXTURE` / `MW_LAUNCHCTL` 同一解法。本项用真实
             # curl 探 qyapi.weixin.qq.com；外网抖动（实测 R46 首轮 HTTP 000）
@@ -11167,7 +11320,7 @@ def _main(ok_all):
     try:
         import stat as _st22
         _SENS_EXT = {".lock", ".log", ".out", ".err", ".jsonl", ".json",
-                     ".tmp", ".truncfail", ".lockfail", ".md"}
+                     ".tmp", ".truncfail", ".lockfail"}
 
         def _sens22(_f):
             """这个文件该不该是 600。"""
@@ -11178,18 +11331,134 @@ def _main(ok_all):
                 return False                       # 源码/字节码：644 正常
             if ".bak-" in _b:
                 return False                       # 备份按副本保留，不参与收紧
-            if "__pycache__" in _f:
+            # ⚠️ 按**路径分量**判：子串匹配会让
+            # `agent/runtime__pycache__private.json` 这类名字误判为公开
+            # （2026-12-05 复评 P2）。
+            if "/__pycache__/" in _f or _f.endswith("/__pycache__"):
+                return False
+            # 第三方 venv 里的 LICENSE.md / *.json 不是我们的状态，也不受
+            # 我们的 umask 控制 —— 按敏感文件要求 600 会在 `uv sync` / pip
+            # 正常重建后造成假红（2026-12-04 评审）。
+            if "/.venv/" in _f or "/site-packages/" in _f:
+                return False
+            # `*.example.*`（config.example.json、plan.example.md）是
+            # git 跟踪的公开模板：clean checkout 下是 644，不是泄漏。
+            if ".example." in _b:
                 return False
             # ⚠️ 2026-11-05（P1）：curl 配置临时文件 `.pushcfg.<随机>` 里
             # 写的是 webhook（含密钥），后缀是随机串、落不进下面的扩展名
             # 白名单，崩溃残留时会漏检。按**前缀**判。
             if _b.startswith(".pushcfg."):
                 return True
-            return os.path.splitext(_b)[1] in _SENS_EXT
+            _ext_md = os.path.splitext(_b)[1]
+            if _ext_md == ".md":
+                # 公开文档（README/AGENTS/CHANGELOG/docs/*）不是敏感状态；
+                # 私有的计划/记忆（conf/plan.md、conf/private-notes.md、
+                # agent/memory.md）才需要 600。私有 .md 只允许放 conf/
+                # 或 agent/ —— 这条边界写进了 AGENTS.md「文档」一节。
+                _rel_md = os.path.relpath(_f, DIR).replace(os.sep, "/")
+                # `agent/CLAUDE.md` 是 agent 独立 git 仓按 100644 跟踪的
+                # 公开文件 —— 重新 clone/checkout 会变 644，按敏感文件
+                # 要求 600 会在下次自检假红（2026-12-05 复评 P2）。
+                # 已提交进版本库的内容不是秘密。只豁免**精确路径**：
+                # `agent/private/CLAUDE.md` 之类嵌套文件仍按敏感处理。
+                if _rel_md == "agent/CLAUDE.md":
+                    return False
+                return (_rel_md.startswith(("conf/", "agent/"))
+                        or _b in ("plan.md", "private-notes.md",
+                                  "claude-plan.md"))
+            return _ext_md in _SENS_EXT
+
+        for _rel_md, _want_md in (("README.md", False),
+                                  ("conf/plan.md", True),
+                                  ("agent/memory.md", True)):
+            _fp_md = os.path.join(DIR, _rel_md)
+            if os.path.exists(_fp_md) and _sens22(_fp_md) != _want_md:
+                _bad22.append(f"敏感 .md 分类错误: {_rel_md} "
+                              f"应 {'敏感' if _want_md else '公开'}")
+        # 合成路径锚：上面的真实文件锚依赖文件存在（变异沙箱只拷了
+        # conf/plan.md；全新安装的 MW_DIR 沙箱里三个文件都没有），故真实
+        # 锚必须容忍缺失 —— 「fresh install 不误红」是既有不变量。分类
+        # 只看路径，合成路径可以无条件锚住每一条分支（含 .venv/example
+        # 排除），把「文件被改名后分类逻辑失守」的风险压到最小。
+        for _syn_md, _want_md in (
+                (os.path.join(DIR, "conf", "_sc_probe.md"), True),
+                (os.path.join(DIR, "agent", "_sc_probe.md"), True),
+                (os.path.join(DIR, "docs", "_sc_probe.md"), False),
+                (os.path.join(DIR, "state", "_sc_probe.md"), False),
+                (os.path.join(DIR, "agent", ".venv", "lib",
+                              "x", "LICENSE.md"), False),
+                (os.path.join(DIR, "conf", "plan.example.md"), False),
+                (os.path.join(DIR, "agent", "CLAUDE.md"), False),
+                (os.path.join(DIR, "agent", "private", "CLAUDE.md"), True),
+                (os.path.join(DIR, "plan.md"), True)):
+            if _sens22(_syn_md) != _want_md:
+                _bad22.append(f"敏感 .md 分类错误: {_syn_md} "
+                              f"应 {'敏感' if _want_md else '公开'}（合成路径）")
+
+        def _dir_link_bad22(_f):
+            """目录软链是否必须报红（os.walk 不跟随、内容逃过扫描）。"""
+            if not os.path.islink(_f):
+                return False
+            _rel = os.path.relpath(_f, DIR).replace(os.sep, "/")
+            if _dir_link_exempt(_rel):
+                return False      # venv 内部（如 lib64）是第三方布局
+            return True
 
         def _is_private22(_f):
             _m = _st22.S_IMODE(os.stat(_f).st_mode)
             return (_m & 0o077) == 0
+
+        # 软链判据的已知答案两向锚（2026-12-05 复评 P3）：变异沙箱与全新
+        # 安装都不会自然产生目录软链，若不在这里主动造样本，`islink`
+        # 分支在回归里恒不被执行（删掉它，413 条变异体无一变红）。
+        # ⚠️ 两个探针**不进** `_probe22`（2026-12-05 第七轮审查 P2）：
+        # `_probe22` 的末尾清理是无条件 `os.remove`，固定保留名若被
+        # 普通文件占据，会被静默删掉（与「非空目录/普通文件原样保留」
+        # 矛盾）。正常路径由各自 finally 清理：软链残骸由 finally 的
+        # `_unlink_probe_link` 回收（只认指向 DIR 的探针形态），真实目录
+        # 残骸由下一轮 `_clean_stale_probe` rmdir（不 unlink）。
+        _ld22 = os.path.join(DIR, "_sc_link_probe")
+        _rld22 = os.path.join(DIR, "_sc_realdir_probe")
+        # SIGKILL 会跳过 finally 留下残骸：软链残骸让本次构造报
+        # FileExistsError（记「未验证」）；指向 DIR 的残骸由本块 finally
+        # 经 _unlink_probe_link 回收（归属标记 = 链接目标），预存其它
+        # 软链原样保留；真实目录残骸没有声音，开跑前由
+        # _clean_stale_probe 回收（只 rmdir 空目录，不 unlink）。
+        _clean_stale_probe(_rld22)
+        try:
+            os.symlink(DIR, _ld22)
+            if not _dir_link_bad22(_ld22):
+                _bad22.append("软链判据对目录软链放行 —— 判据本身失效"
+                              "（os.walk 不跟随，内容会逃过扫描）")
+        except OSError as _e_lk:
+            _unverified[0] += 1
+            print(f"  ⚠️  软链判据锚未能构造（{type(_e_lk).__name__}）"
+                  f"—— 本轮未验证")
+        finally:
+            try:
+                # 只回收指向 DIR 的探针形态链接（含上一轮残骸）；预存
+                # 软链若指向别处，构造失败已记「未验证」⚠️，不静默删。
+                _unlink_probe_link(_ld22, DIR)
+            except OSError:
+                pass
+        try:
+            os.makedirs(_rld22, exist_ok=True)
+            if _dir_link_bad22(_rld22):
+                _bad22.append("软链判据把真实目录也报红了 —— 判据过宽")
+        except OSError as _e_rd:
+            _unverified[0] += 1
+            print(f"  ⚠️  实目录判据锚未能构造（{type(_e_rd).__name__}）"
+                  f"—— 本轮未验证")
+        finally:
+            try:
+                os.rmdir(_rld22)
+            except OSError:
+                pass
+        # 运行时不变量（第七轮复评 P1）：无论后面怎么改，这两条路径都
+        # 不得留在末尾的无条件清理列表里 —— `_rm_probe` 只做 os.remove，
+        # 会误删同名普通文件；它们的正常清理由各自 finally 承担。
+        _probe22 = [x for x in _probe22 if x not in (_ld22, _rld22)]
 
         # ③ 已知答案锚：判据必须抓得到"明确是 644"的样本，也必须放行 600。
         # 用 chmod 显式定死模式，不依赖 umask（umask 若是 077，0o666 造出来
@@ -11211,8 +11480,23 @@ def _main(ok_all):
         # ① 扫现存文件
         _badf22 = []
         for _root22, _dirs22, _files22 in os.walk(DIR):
-            if "__pycache__" in _root22:
+            # ⚠️ 按路径分量判 __pycache__（子串匹配会误伤
+            # `runtime__pycache__private` 这类名字，2026-12-05 复评 P2）。
+            if ("/__pycache__/" in _root22
+                    or _root22.endswith("/__pycache__")):
                 continue
+            # ⚠️ os.walk 默认**不进入目录软链**：conf/、agent/ 下若出现
+            # 指向外部目录的 symlink，里面的 .md/.json/.log 一个都扫不到，
+            # 权限错误会被静默绕过（2026-12-04 评审）。判据抽成
+            # `_dir_link_bad22` 并有两向锚；`.venv` 内部（如 lib64）允许，
+            # 但 `.venv` **本身**是软链时照报（2026-12-05 复评）。
+            for _dn22 in _dirs22:
+                _dp22 = os.path.join(_root22, _dn22)
+                if _dir_link_bad22(_dp22):
+                    _bad22.append(
+                        f"目录软链不会被权限扫描覆盖: "
+                        f"{os.path.relpath(_dp22, DIR)} —— 请改回实目录"
+                        f"（或把内容放进 conf/ 并保持 600）")
             for _fn22 in _files22:
                 _fp22 = os.path.join(_root22, _fn22)
                 if not _sens22(_fp22):
@@ -17241,7 +17525,9 @@ def _main(ok_all):
                       f"{type(_e_agw).__name__}: {_e_agw}")
             # ---- 结论：每个非 ✅ 分支都必须**打印且影响结论** ----
             _ag_desc = {
-                "ok": f"当日已跑（rc={_ag_rc}）并已推送",
+                "ok": (f"记录日 {str(_ag_when)[:10]} 已跑（rc={_ag_rc}）"
+                       + ("并已推送" if _ag_push == "ok"
+                          else f"，未推送（push={_ag_push}，人工暂停）")),
                 # ⚠️ 文案必须跟着判据走（2026-10-29 修）：`pending` 原先
                 # 表示"还没到该跑的时候"，但判定顺序改正后（见
                 # `_agent_run_verdict` 头部的 ⚠️⚠️），交易日窗口结束前
@@ -21681,6 +21967,22 @@ def _main(ok_all):
     return 0
 
 
+def _redact_hook_text(t, hook):
+    """把文本里的完整 webhook URL 替换为脱敏标记，**先替换、后截断**。
+
+    ⚠️ 顺序不能反（2026-12-05 审查 P2 实测）：长 URL（300 字符 key）
+    先截断会只剩 key 前缀，`replace(完整 URL)` 匹配不到，残段漏出。
+    调用方统一写成 `_redact_hook_text(文本, _hook)[:N]`。
+    """
+    _s = str(t)
+    if hook:
+        try:
+            _s = _s.replace(str(hook), "webhook(已脱敏)")
+        except Exception:
+            pass
+    return _s
+
+
 def _current_run_fail_lines(out_path=None):
     """返回**本轮**自检输出里所有含 ❌ 的行（已 strip）。
 
@@ -21721,7 +22023,8 @@ def _alert_msg(rc, fail_lines=None):
 
 
 def _alert_sig(rc, out_path=None):
-    """自检告警的 24h 去重键：`rc` + 首条 ❌ 行的指纹。
+    """自检告警的去重键：`rc` + 首条 ❌ 行的指纹（窗口判据见
+    `_alert_dedup_verdict`）。
 
     ⚠️ 为什么不能只用 rc（2026-10-21 改）：rc 只有 1/2，同一天先推过
     rc=1 之后，**另一种** rc=1 缺陷会被当成"同一事件"吞掉 —— 昨天
@@ -21756,6 +22059,44 @@ def _alert_sig(rc, out_path=None):
     return _sig
 
 
+# 同指纹告警的重新提醒窗口（天）。同一未修缺陷不每天推一条，但也不能
+# 永久静默 —— 到窗口重新提醒一次。
+ALERT_REALERT_DAYS = 3
+
+
+def _alert_dedup_verdict(last, sig, today=None):
+    """告警去重判据：返回 (是否跳过, 距上次同指纹告警的天数)。
+
+    ⚠️ 2026-12-06 扩窗（用户反馈 12-05/12-06 连续两天同一条播报）：
+    原先只做「同自然日」去重，同一个未修缺陷每天 09:0x 各推一条。现改为
+    **同指纹在 ALERT_REALERT_DAYS 天内只提醒一次**：
+    · 指纹为空或与上次不同（换了缺陷）→ 立即提醒，不算重复；
+    · 同指纹且 0 ≤ 天数 < 窗口 → 跳过；
+    · 同指纹且满窗口（天数 ≥ ALERT_REALERT_DAYS）→ 立即重新提醒
+      （长期未修不能彻底静默）；
+    · 日期缺失/解析失败/未来日期（时钟回拨）→ fail-open 照推 ——
+      宁可多推一条，不能把告警吞掉（同 `_alert_sig` 的兜底原则）。
+    抽成纯函数：测试能直接构造 (last, sig, today) 锚住每条分支，
+    不依赖真实时钟与去重文件。
+    """
+    if not isinstance(last, dict):
+        return False, None
+    _prev_sig = str(last.get("sig") or "")
+    _prev_date = str(last.get("date") or "")
+    if not _prev_sig or _prev_sig != sig:
+        return False, None
+    try:
+        _d0 = datetime.date(*time.strptime(_prev_date, "%Y-%m-%d")[:3])
+        _d1 = datetime.date(*time.strptime(
+            today or time.strftime("%Y-%m-%d"), "%Y-%m-%d")[:3])
+        _days = (_d1 - _d0).days
+    except Exception:
+        return False, None
+    if _days < 0:
+        return False, _days
+    return (_days < ALERT_REALERT_DAYS), _days
+
+
 def _push_context(environ=None):
     """rc≠0 时是否允许推真实 webhook。返回 (是否生产语境, 判定依据)。
 
@@ -21775,6 +22116,80 @@ def _push_context(environ=None):
     if env.get("MW_SKIP_AI_PROBE") == "1":
         return False, "探活被跳过的测试语境"
     return True, "launchd com.mison.marketselfcheck"
+
+
+def _webhook_host_ok(host):
+    """webhook 主机是否是企微域名：`weixin.qq.com` 本身或其子域。
+
+    ⚠️ 判据必须是**域名边界**（2026-12-05 P3）：`endswith("weixin.qq.com")`
+    会把 `evilweixin.qq.com` 这类拼接域名当企微域名放行 —— 该 URL 的
+    每条推送都会失败，而自检全绿，与「目标可达 ≠ 目标是对的」同族。
+    绝对 FQDN 的单个尾点（`qyapi.weixin.qq.com.`）是合法写法，先剥掉
+    再做边界校验 —— 形状检查不该把有效配置误红，可达性交给探针。
+    空标签（`a..weixin.qq.com`、前导点）、控制字符/反斜杠/空白等畸形
+    主机一律拒（2026-12-05 第七轮审查 P2）。
+    """
+    _h = (host or "").strip().lower()
+    if _h.endswith("."):
+        _h = _h[:-1]
+    _labels = _h.split(".")
+    if (not _h or len(_h) > 253
+            or any(_c not in "abcdefghijklmnopqrstuvwxyz0123456789.-"
+                   for _c in _h)
+            or any(not _l or len(_l) > 63
+                   or _l.startswith("-") or _l.endswith("-")
+                   for _l in _labels)):
+        return False
+    return _h == "weixin.qq.com" or _h.endswith(".weixin.qq.com")
+
+
+def _dir_link_exempt(rel):
+    """目录软链的权限扫描豁免：仅 venv 内部的第三方布局（如 lib64）。
+
+    ⚠️ 按**路径分量**判（2026-12-05 P3）：子串 `/.venv/` 匹配不到位于
+    DIR 顶层的 `.venv`（`.venv/lib64` 没有前导斜杠），Linux 上
+    `lib64 -> lib` 会被误报成泄漏入口；反过来 `.venv` **本身**是软链
+    时仍必须报红 —— `os.walk` 不跟随目录软链，内容会整体逃过扫描。
+    """
+    _parts = str(rel).replace(os.sep, "/").split("/")
+    if ".." in _parts:
+        return False
+    return ".venv" in _parts[:-1] or "site-packages" in _parts[:-1]
+
+
+def _unlink_probe_link(path, target):
+    """删除「指向 target 的探针软链」——自己的或同构的 SIGKILL 残骸。
+
+    归属标记就是链接目标：自检的软链探针永远指向 DIR，因此指向 DIR
+    的同名软链可以安全回收（含上一轮被 SIGKILL 留下的残骸）。预存软链
+    若指向别处（保留名冲突），原样保留 —— 构造会失败并记「未验证」
+    ⚠️，不静默删别人的链接（2026-12-05 第八轮复评 P2）。
+    """
+    try:
+        if os.path.islink(path) and os.readlink(path) == target:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _clean_stale_probe(path):
+    """回收 SIGKILL 残留的实目录探针（只 rmdir 空目录，不 unlink 任何东西）。
+
+    探针正常在 finally 删除；SIGKILL 会跳过 finally，真实目录探针
+    （`_sc_realdir_probe`）会留下一个完全安静的空目录 —— 这里开跑前
+    回收。rmdir 只可能删空目录：即便检查与删除之间路径被外部进程
+    替换，也不可能删到普通文件（最坏 ENOTEMPTY/ENOTDIR 失败），
+    从根上消除「删文件」的 TOCTOU（2026-12-05 第八轮复评 P2）。
+    软链残骸不在这里处理：探针构造会记一条「未验证」⚠️（可见绊线），
+    随后由探针自己的 finally 清掉 —— 回收面越小越好。
+    """
+    if not os.path.basename(path).startswith("_sc_"):
+        return
+    try:
+        if not os.path.islink(path) and os.path.isdir(path):
+            os.rmdir(path)
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":
@@ -21845,10 +22260,13 @@ if __name__ == "__main__":
                     capture_output=True, timeout=10)
             except Exception:
                 pass
-            # ⚠️ 24h 去重（2026-10-15 三连推教训）：自检 rc≠0 可能连续多日
-            # 是同一个未修缺陷（如 Agent 崩溃循环），每天 08:36 一条本可接受，
-            # 但手动 kickstart/修复验证期会一天多条 → 刷屏。cache 记上次
-            # 推送日期，同日不重发。
+            # ⚠️ 去重窗口（2026-10-15 三连推教训；2026-12-06 扩窗）：
+            # 自检 rc≠0 可能连续多日是**同一个未修缺陷**（如 Agent 崩溃
+            # 循环、历史数据红项）。最早只做「同自然日」去重 —— 手动
+            # kickstart/修复验证期一天多条会刷屏；但同一缺陷每天 09:0x
+            # 仍各推一条（2026-12-06 用户反馈连续两天同一条播报）。
+            # 现改为**同指纹在 ALERT_REALERT_DAYS 天内只提醒一次**，
+            # 判据与 fail-open 边界在 `_alert_dedup_verdict`（纯函数）。
             #
             # ⚠️ 去重键 = **rc + 首条 ❌ 的指纹**（2026-10-21 改，原先是裸 rc）：
             # 裸 rc 只有 1/2 两个值，同一天先推过 rc=1 后，**另一种** rc=1
@@ -21882,8 +22300,11 @@ if __name__ == "__main__":
                 # 发送失败（断网/企微 5xx）就把同一缺陷 24h 内吞掉，正好是
                 # 最需要重试的场景；也不解析 errcode，HTTP 200 + errcode≠0
                 # 被当成功。
-                _deduped = (_last.get("date") == _today_sc
-                            and _last.get("sig") == _sig_sc)
+                # ⚠️ 2026-12-06：从「同日去重」扩为「同指纹 3 天内只提醒
+                # 一次」—— 同一未修缺陷不再每天推一条；换了缺陷立即推；
+                # 日期异常/未来日期 fail-open 照推（判据见纯函数）。
+                _deduped, _days_since = _alert_dedup_verdict(_last, _sig_sc,
+                                                             _today_sc)
                 if not _deduped:
                     _cfg = _json_sc.load(open(p_conf("config.json"),
                                               encoding="utf-8"))
@@ -21898,7 +22319,12 @@ if __name__ == "__main__":
                 except Exception:
                     _hook = None
             if _deduped:
-                print(f"（同一缺陷今日已推送过，跳过重复告警：{_sig_sc}）")
+                # days=0 是同日重复（如手动 kickstart），「0 天前」读感别扭。
+                _when_sc = ("今日" if _days_since == 0
+                            else f"{_days_since} 天前")
+                print(f"（同一缺陷{_when_sc}已提醒过、未过 "
+                      f"{ALERT_REALERT_DAYS} 天窗口，跳过重复告警："
+                      f"{_sig_sc}）")
             elif _hook:
                 _sent_ok = False
                 try:
@@ -21927,15 +22353,24 @@ if __name__ == "__main__":
                     except Exception:
                         _sent_ok = False
                     if not _sent_ok:
+                        # ⚠️ 先脱敏**再**截断：长 URL 先截断会把 key 截成
+                        # 残段、replace 匹配不到（2026-12-05 审查 P2）。
+                        _resp_s = _redact_hook_text(_resp, _hook)[:120]
                         print(f"⚠️ 自检告警 webhook 返回非成功: "
-                              f"{_resp[:120]!r}（不写去重，下轮重试）",
+                              f"{_resp_s!r}（不写去重，下轮重试）",
                               file=sys.stderr)
                 except Exception as _es:
                     # ⚠️ 2026-10-15 复核：发送失败原先零留痕，无从知道
                     # 告警到底发没发出去。stderr 落一行（launchd 收
                     # selfcheck.err）。
+                    # ⚠️ 2026-12-05（审查 P2）：urllib 的异常文本常含
+                    # **完整 URL**（URLError/InvalidURL 会把 URL 拼进去），
+                    # 其中带 key —— 原样落盘等于把密钥写进 selfcheck.err。
+                    # 先脱敏再截断（同 `_redact_hook_text` 的顺序约定）。
+                    _es_txt = _redact_hook_text(_es, _hook)[:200]
                     print(f"⚠️ 自检告警 webhook 发送失败: "
-                          f"{type(_es).__name__}: {_es}", file=sys.stderr)
+                          f"{type(_es).__name__}: {_es_txt}",
+                          file=sys.stderr)
                 if _sent_ok:
                     try:
                         # os.open 一步建文件并定 0600（0600 见 2026-10-15 复核）。
