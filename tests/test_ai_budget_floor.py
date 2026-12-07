@@ -70,6 +70,8 @@ def _run_round(data_ms, ai_ms_list, slot="14:30"):
     **地板本来就是只给第一次的**，是断言取错了那次调用。
     """
     _AIMS.clear()
+    if hasattr(A, "_ROUND_AI_FIN"):
+        A._ROUND_AI_FIN.clear()
     for _v in ai_ms_list:
         _AIMS.append(_v)
     A._ROUND_DATA_MS = data_ms
@@ -223,7 +225,19 @@ try:
     # ---------- ④d 最终地板同样只给**第一次**调用 ----------
     # 删掉 `not _ROUND_AI_MS` 时本用例会红：已调过 60s AI 后 summary 轮
     # 会再拿一份 240s，一轮最坏 120+240+240≈600s，越过 15:13 失效时刻。
-    _caps4d = _run_round(100000, [60000], slot="summary")
+    # ⚠️ 必须桩时钟（2026-12-07 评审 P2）：`_run_round` 真调 ai_analyze，
+    # 应用层的 `elif _budget > _fin` 会按**真实墙钟**取 ai_final_floor(
+    # "summary")。每天 15:11:21–15:12:39 落在收缩带（剩余 100s→20s），
+    # _fin 低于 80 时会把 80s 压低 → 断言必红，CI（UTC）与本地（CST）
+    # 各自有一个约 80 秒的每日假红窗口（④f–④i 都已桩，唯独本段漏了）。
+    # 14:52 固定值：距 15:13 余量充足，_fin=240 不干扰 80s 断言。
+    _sv_4d = A.time.localtime
+    try:
+        A.time.localtime = lambda *a: time.struct_time(
+            (2026, 12, 4, 14, 52, 0, 4, 338, 0))
+        _caps4d = _run_round(100000, [60000], slot="summary")
+    finally:
+        A.time.localtime = _sv_4d
     _t4d = _caps4d[0] if _caps4d else None
     check(_t4d is not None and abs(_t4d - 80.0) < 0.5,
           f"summary 轮已调过 AI（60s）时上限是 {_t4d}s —— 应为 "
@@ -260,7 +274,17 @@ try:
           "普通地板（发模板优于什么都不发）")
     check(abs(A.ai_final_floor("15:00", _at(15, 40))
               - A.AI_MIN_CALL) < 0.5,
-          "已过失效时刻时保持普通地板（该轮推送本就会被复检丢弃）")
+          "起跑已临/已过失效时仍给普通地板（低 effort 快完成仍可能"
+          "送达；跑满则与模板同弃 —— 既有取舍，测试钉住）")
+    # deadline 与 summary/15:00 同一失效家族（失效 15:00、认领窗止于
+    # 14:45；2026-12-07 评审 P3）：正常窗口给满，数据超支到 14:56 起跑
+    # 时只剩 240s，必须压到 220s，否则越过 15:00 被复检整条丢弃。
+    check(abs(A.ai_final_floor("deadline", _at(14, 52))
+              - A.AI_MIN_CALL_FINAL) < 0.5,
+          "deadline 正常窗口必须给满最终地板（14:45 认领窗内余量充足）")
+    check(abs(A.ai_final_floor("deadline", _at(14, 56)) - 220.0) < 0.5,
+          "deadline 数据超支到 14:56 才起跑时只剩 240s，扣 20s 余量"
+          "应为 220s（给满 240s 会越过 15:00 被整条丢弃）")
 
     # ---------- ④f 应用层双向：晚认领 + 快取数必须被**压**回收缩值 ----------
     # 2026-12-05 复评 P1：原实现只抬不压（`if _budget < _fin`），快取数轮
@@ -312,6 +336,26 @@ try:
     check(_t4i is not None and abs(_t4i - 40.0) < 0.5,
           f"15:34 尾部的第二次 AI 调用上限是 {_t4i}s —— 应被压到 40s"
           f"（整轮剩余 198s，但不允许越过 15:35 失效时刻）")
+
+    # ---------- ④k 墙钟推进不许把重写上限抬回首调之上 ----------
+    # 2026-12-07 评审 P1（Codex）：15:34:00 首调 cap=40s；首调跑满 40s 后
+    # 重写已在 15:34:40，ai_final_floor 落入「剩余 ≤ 余量」回落到 180s ——
+    # 旧实现 `elif _budget > _fin` 于是放行 180s，重写越过 15:35 被
+    # 推送前复检整条丢弃。现在后续调用与首调上限取 min，第二次及以后
+    # 必须仍 ≤ 40s。
+    _seq4k = [_at(15, 34, 0)] + [_at(15, 34, 40)] * 50
+    _sv_4k = A.time.localtime
+    try:
+        A.time.localtime = lambda *a: (_seq4k.pop(0) if _seq4k
+                                       else _at(15, 34, 40))
+        _caps4k = _run_round(2000, [], slot="15:00")
+    finally:
+        A.time.localtime = _sv_4k
+    check(bool(_caps4k)
+          and all(c is not None and c <= 40.5 for c in _caps4k),
+          f"15:34 尾部重写被墙钟推进抬回首调之上：{_caps4k!r} —— 首调 "
+          f"cap=40s，第二次及以后不得再超过 40s（旧实现会放行 180s，"
+          f"越过 15:35 被整条丢弃）")
 
     # ---------- ⑤ 地板不越过整轮预算 ----------
     _caps5 = _run_round(500000, [])

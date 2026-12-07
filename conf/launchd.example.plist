@@ -10,11 +10,19 @@
     3. launchctl bootout gui/$(id -u)/<label> 2>/dev/null
        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist
 
-  需要 4 个任务（对应 src/ 下的入口）：
-    marketwatch      → src/analyze.py      StartInterval 300
-    marketcollect    → src/collect.py      StartInterval 300
-    marketwebui      → src/webui.py        KeepAlive true
-    marketselfcheck  → src/selfcheck.py    StartInterval 86400 + RunAtLoad
+  完整部署共 7 个任务（对应 src/ 下的入口；本文件只展示 marketwatch 的写法，
+  其余照抄改 Label / ProgramArguments / 调度键即可）：
+    marketwatch      → src/analyze.py      StartInterval 300      必需
+    marketcollect    → src/collect.py      StartInterval 300      必需
+    marketwebui      → src/webui.py        KeepAlive true         必需
+    marketselfcheck  → src/selfcheck.py    StartInterval 86400 + RunAtLoad  必需
+    marketagent      → agent/run.py        StartInterval 3600      [调研 Agent] 用
+    marketproxy      → SSH SOCKS5 隧道（ssh -N -D 127.0.0.1:1080 …）  [定时任务] 代理隧道判定
+    marketwarm       → tools/warm_members.py StartCalendarInterval 08:30  [预热任务]/[成分股缓存] 用
+  ⚠️ 缺项时自检会如实反映（红在哪因部署而异，不是误报）：没有
+  marketagent 时 [定时任务] 报红；没有 marketwarm 时 [成分股缓存]
+  空缓存报 ❌、[预热任务] 记 ⚠️ 未验证；marketproxy 只在配置了代理时
+  参与判定（未配置则跳过）。不用对应功能时按自检说明逐项确认即可。
 
   标签前缀要与你设的 MW_LAUNCHD_PREFIX 一致（默认 com.mison.market）。
   注意：plist 里的 EnvironmentVariables 不会自动带上你的 MW_LAUNCHD_PREFIX，

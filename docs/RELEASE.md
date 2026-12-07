@@ -13,6 +13,19 @@
 6. 在目标 commit 上跑 CI（push 或 `workflow_dispatch`）并等绿。
 7. 打 annotated tag、push tag、发 GitHub Release。
 
+> **TUN / fake-IP 宿主**：本机代理以 TUN 模式接管流量时，`github.com:22`
+> 会被解析到 fake-IP 并拒绝连接（`Connection closed by 198.18.x.x`），
+> `git fetch/pull` 会失败而 push/`gh`（HTTPS）正常。本仓库的 origin 已把
+> **fetch 与 push 统一走 443**（`ssh://git@ssh.github.com:443/...`）；
+> 其他机器遇到同现象时：
+>
+> ```bash
+> git remote set-url origin ssh://git@ssh.github.com:443/<owner>/<repo>.git
+> ```
+>
+> 已验证 `ssh -T -p 443 git@ssh.github.com` 可正常认证（退出码与 GitHub
+> 提示无关，看回显 `Hi <user>!`）。
+
 ## 2. 代码回滚
 
 launchd 每次启动新进程，`analyze`/`collect` 下一轮会自动使用工作树里的

@@ -11339,7 +11339,19 @@ def _main(ok_all):
             # 第三方 venv 里的 LICENSE.md / *.json 不是我们的状态，也不受
             # 我们的 umask 控制 —— 按敏感文件要求 600 会在 `uv sync` / pip
             # 正常重建后造成假红（2026-12-04 评审）。
-            if "/.venv/" in _f or "/site-packages/" in _f:
+            # ⚠️ 2026-12-07（第八轮 Codex 评审 P1）：原判据是**绝对路径
+            # 子串** `"/.venv/" in _f` —— DIR 本身位于 `…/.venv/…` 下时
+            # （如 DIR=/tmp/.venv/mw），conf/ 里所有状态文件全部逃检；
+            # `conf/.venv/secrets.json` 这类自家目录也被豁免。改为按
+            # **相对 DIR 的路径分量**判，且只豁免第三方树：顶层的
+            # `.venv`/`site-packages`，或 `agent/`（独立仓库）内的同名
+            # 目录；conf/、state/ 下的同名目录是我们自己的数据，照常敏感。
+            _rel_v22 = os.path.relpath(_f, DIR).replace(os.sep, "/")
+            _pv22 = _rel_v22.split("/")
+            if _pv22 and (_pv22[0] in (".venv", "site-packages")
+                          or (_pv22[0] == "agent"
+                              and any(_x22 in (".venv", "site-packages")
+                                      for _x22 in _pv22[1:-1]))):
                 return False
             # `*.example.*`（config.example.json、plan.example.md）是
             # git 跟踪的公开模板：clean checkout 下是 644，不是泄漏。
@@ -11388,6 +11400,10 @@ def _main(ok_all):
                 (os.path.join(DIR, "state", "_sc_probe.md"), False),
                 (os.path.join(DIR, "agent", ".venv", "lib",
                               "x", "LICENSE.md"), False),
+                (os.path.join(DIR, ".venv", "lib", "x", "y.json"), False),
+                (os.path.join(DIR, "conf", "config.json"), True),
+                (os.path.join(DIR, "conf", ".venv", "x.json"), True),
+                (os.path.join(DIR, "conf", "site-packages", "x.json"), True),
                 (os.path.join(DIR, "conf", "plan.example.md"), False),
                 (os.path.join(DIR, "agent", "CLAUDE.md"), False),
                 (os.path.join(DIR, "agent", "private", "CLAUDE.md"), True),
@@ -11418,13 +11434,24 @@ def _main(ok_all):
         # 矛盾）。正常路径由各自 finally 清理：软链残骸由 finally 的
         # `_unlink_probe_link` 回收（只认指向 DIR 的探针形态），真实目录
         # 残骸由下一轮 `_clean_stale_probe` rmdir（不 unlink）。
-        _ld22 = os.path.join(DIR, "_sc_link_probe")
         _rld22 = os.path.join(DIR, "_sc_realdir_probe")
-        # SIGKILL 会跳过 finally 留下残骸：软链残骸让本次构造报
-        # FileExistsError（记「未验证」）；指向 DIR 的残骸由本块 finally
-        # 经 _unlink_probe_link 回收（归属标记 = 链接目标），预存其它
-        # 软链原样保留；真实目录残骸没有声音，开跑前由
-        # _clean_stale_probe 回收（只 rmdir 空目录，不 unlink）。
+        # SIGKILL 会跳过 finally 留下残骸：软链残骸（旧版固定名或本版
+        # 随机名）由下面的前缀回收在构造前静默清掉 —— 仍只认「链接目标
+        # == DIR」，异向软链与普通文件原样保留；真实目录残骸没有声音，
+        # 由 _clean_stale_probe 回收（只 rmdir 空目录，不 unlink）。
+        # 随机名（pid+urandom）碰撞概率天文数字级，构造处的
+        # FileExistsError 分支实际只兜这种极端情况。
+        # ⚠️ 2026-12-07（第八轮 Codex 评审 P1）：固定保留名 + islink/
+        # readlink 检查与 unlink 之间是 TOCTOU —— 检查后被同名普通文件
+        # 顶替，unlink 会删掉非本进程创建的文件。软链探针改用一次性
+        # 随机名（pid + urandom），外部进程无法预占；历史残骸（含旧版
+        # 固定名）按前缀回收，_unlink_probe_link 仍只认「链接目标 == DIR」
+        # 的归属标记，普通文件/异向软链一律不动。
+        for _nm22x in os.listdir(DIR):
+            if _nm22x.startswith("_sc_link_probe"):
+                _unlink_probe_link(os.path.join(DIR, _nm22x), DIR)
+        _ld22 = os.path.join(DIR, "_sc_link_probe.%d.%s"
+                             % (os.getpid(), os.urandom(4).hex()))
         _clean_stale_probe(_rld22)
         try:
             os.symlink(DIR, _ld22)
@@ -11437,24 +11464,33 @@ def _main(ok_all):
                   f"—— 本轮未验证")
         finally:
             try:
-                # 只回收指向 DIR 的探针形态链接（含上一轮残骸）；预存
-                # 软链若指向别处，构造失败已记「未验证」⚠️，不静默删。
+                # 只回收指向 DIR 的**本轮随机名**链接；历史残骸已由构造
+                # 前的前缀回收处理。预存异向软链/普通文件不静默删。
                 _unlink_probe_link(_ld22, DIR)
             except OSError:
                 pass
-        try:
-            os.makedirs(_rld22, exist_ok=True)
-            if _dir_link_bad22(_rld22):
-                _bad22.append("软链判据把真实目录也报红了 —— 判据过宽")
-        except OSError as _e_rd:
+        # ⚠️ 保留名被预占（2026-12-07 评审 P3）：`_clean_stale_probe` 只
+        # 回收空目录；还能 lexists 说明是软链或非空目录 —— 不构造、不
+        # 误红（旧实现会让 makedirs 穿透软链后把真实目录报红，或对非空
+        # 目录静默空转且不留「未验证」），如实记未验证后跳过。
+        if os.path.lexists(_rld22):
             _unverified[0] += 1
-            print(f"  ⚠️  实目录判据锚未能构造（{type(_e_rd).__name__}）"
-                  f"—— 本轮未验证")
-        finally:
+            print("  ⚠️  实目录判据锚未能构造（保留名被软链/非空目录预占）"
+                  "—— 本轮未验证")
+        else:
             try:
-                os.rmdir(_rld22)
-            except OSError:
-                pass
+                os.makedirs(_rld22, exist_ok=True)
+                if _dir_link_bad22(_rld22):
+                    _bad22.append("软链判据把真实目录也报红了 —— 判据过宽")
+            except OSError as _e_rd:
+                _unverified[0] += 1
+                print(f"  ⚠️  实目录判据锚未能构造（{type(_e_rd).__name__}）"
+                      f"—— 本轮未验证")
+            finally:
+                try:
+                    os.rmdir(_rld22)
+                except OSError:
+                    pass
         # 运行时不变量（第七轮复评 P1）：无论后面怎么改，这两条路径都
         # 不得留在末尾的无条件清理列表里 —— `_rm_probe` 只做 os.remove，
         # 会误删同名普通文件；它们的正常清理由各自 finally 承担。
@@ -21968,18 +22004,49 @@ def _main(ok_all):
 
 
 def _redact_hook_text(t, hook):
-    """把文本里的完整 webhook URL 替换为脱敏标记，**先替换、后截断**。
+    """把文本里的 webhook URL 与常见转义形态替换为脱敏标记，**先替换、后截断**。
 
     ⚠️ 顺序不能反（2026-12-05 审查 P2 实测）：长 URL（300 字符 key）
     先截断会只剩 key 前缀，`replace(完整 URL)` 匹配不到，残段漏出。
+    ⚠️ 2026-12-07（第八轮 Codex 评审 P1 实测）：`urllib`/`http.client` 的
+    `InvalidURL` 文本用 `%r` 拼 URL —— 换行等控制字符变成 `\\n`/`\\x01`
+    这类**转义文本**，直接 replace 原文匹配不到，key 原样落进
+    selfcheck.err。除原文外同时替换 unicode_escape / JSON / repr 三种
+    转义形态；最后再用 `key=<值>` 正则兜底（覆盖截断与未知转义）。
     调用方统一写成 `_redact_hook_text(文本, _hook)[:N]`。
     """
     _s = str(t)
-    if hook:
-        try:
-            _s = _s.replace(str(hook), "webhook(已脱敏)")
-        except Exception:
-            pass
+    if not hook:
+        return _s
+    _h = str(hook)
+    _cands = [_h]
+    try:
+        _cands.append(_h.encode("unicode_escape").decode("ascii", "replace"))
+    except Exception:
+        pass
+    try:
+        import json as _json_rh
+        _cands.append(_json_rh.dumps(_h)[1:-1])
+    except Exception:
+        pass
+    try:
+        _cands.append(repr(_h)[1:-1])
+    except Exception:
+        pass
+    for _c in _cands:
+        if _c:
+            try:
+                _s = _s.replace(_c, "webhook(已脱敏)")
+            except Exception:
+                pass
+    # 兜底：URL 被截断/被未知方式转义时，`key=` 后的值仍可能残留。
+    # 只作用于日志文本，误伤面（如 errmsg 里带 key= 字样）无副作用。
+    try:
+        import re as _re_rh
+        _s = _re_rh.sub(r"(?i)(?<![A-Za-z0-9])((?:api[_-]?)?key|token|secret|password)=([^&\s'\"]+)",
+                        r"\1=已脱敏", _s)
+    except Exception:
+        pass
     return _s
 
 
@@ -22109,13 +22176,27 @@ def _push_context(environ=None):
     而不是去 grep 源码字面量（那样改个写法就假红/假绿）。
     """
     env = os.environ if environ is None else environ
-    if env.get("XPC_SERVICE_NAME") != "com.mison.marketselfcheck":
+    # ⚠️ 2026-12-07 评审 P3：README/CONFIGURATION 允许改 `MW_LAUNCHD_PREFIX`，
+    # 但这里原先只认写死的默认 label —— 自定义前缀部署下本函数恒判
+    # 「非生产语境」，rc≠0 时**永不推送**（只在 selfcheck.out 留一行）。
+    # 现按生效前缀匹配；默认前缀仍等价 `com.mison.marketselfcheck`，
+    # 行为不变。字面量保留的原因见 paths.py 顶部注释（变异锚点）。
+    _svc_pg = env.get("XPC_SERVICE_NAME") or ""
+    _want_pg = "com.mison.marketselfcheck"
+    try:
+        from paths import LAUNCHD_PREFIX as _ldp_pg
+        _want_pg = _ldp_pg + "selfcheck"
+    except Exception:
+        pass
+    if _svc_pg not in ("com.mison.marketselfcheck", _want_pg):
         return False, "非 launchd 的 selfcheck 语境"
     if env.get("MW_MUT_SANDBOX") == "1":
         return False, "变异回归沙箱"
     if env.get("MW_SKIP_AI_PROBE") == "1":
         return False, "探活被跳过的测试语境"
-    return True, "launchd com.mison.marketselfcheck"
+    # 依据串回显**实际命中**的 label（2026-12-07 复评 P3）：自定义前缀
+    # 部署时写死默认 label 会让日志指向一个不存在的任务。
+    return True, f"launchd {_svc_pg}"
 
 
 def _webhook_host_ok(host):
@@ -22128,8 +22209,15 @@ def _webhook_host_ok(host):
     再做边界校验 —— 形状检查不该把有效配置误红，可达性交给探针。
     空标签（`a..weixin.qq.com`、前导点）、控制字符/反斜杠/空白等畸形
     主机一律拒（2026-12-05 第七轮审查 P2）。
+    ⚠️ 2026-12-07（第八轮 Codex 评审 P2）：不再先 strip —— 旧实现把
+    `host` 首尾空白剥掉后校验通过，而探针 URL 用的是**未 strip 的原值**
+    （校验与使用不一致；`urlparse` 的 hostname 会保留尾部空格等）。
+    带首尾空白的主机直接判非法：合法主机就是裸主机名或单个尾点。
     """
-    _h = (host or "").strip().lower()
+    _raw = "" if host is None else str(host)
+    if _raw != _raw.strip():
+        return False
+    _h = _raw.lower()
     if _h.endswith("."):
         _h = _h[:-1]
     _labels = _h.split(".")
@@ -22237,6 +22325,14 @@ if __name__ == "__main__":
             #   ② 尽力发一条桌面通知（osascript `display notification`，
             #      **不带** administrator privileges —— 不会弹授权框）。
             #      失败只吞不抛：通知发不出去不该让自检 rc 漂移。
+            # ⚠️ 先 flush 再写哨兵（2026-12-07 评审 P3）：launchd 下 stdout
+            # 是块缓冲，哨兵的 sig 若在 flush 前计算，可能把**上一轮**的
+            # 首条 ❌ 指纹写进 selfcheck_ALERT.json（去重块自己会 flush，
+            # 但哨兵在它之前，必须单独保证顺序）。
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
             try:
                 import json as _json_l2
                 _sent_p = p_state("selfcheck_ALERT.json")
@@ -22267,6 +22363,10 @@ if __name__ == "__main__":
             # 仍各推一条（2026-12-06 用户反馈连续两天同一条播报）。
             # 现改为**同指纹在 ALERT_REALERT_DAYS 天内只提醒一次**，
             # 判据与 fail-open 边界在 `_alert_dedup_verdict`（纯函数）。
+            # ⚠️ 取舍（2026-12-07 评审留档）：窗口内**修复后又复发**的
+            # 同一指纹也会被跳过 —— 机制无法区分「未修」与「修好又
+            # 复发」，把窗口理解为「同一缺陷 3 天内最多打扰一次」。本地
+            # 哨兵与桌面通知每轮仍动作，远程静默仅限这一个窗口。
             #
             # ⚠️ 去重键 = **rc + 首条 ❌ 的指纹**（2026-10-21 改，原先是裸 rc）：
             # 裸 rc 只有 1/2 两个值，同一天先推过 rc=1 后，**另一种** rc=1

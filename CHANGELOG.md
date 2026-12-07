@@ -4,6 +4,121 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 第八轮全量审查（2 Codex + 3 只读）修复：`tests/test_ai_budget_floor.py`
+  ④d 桩掉墙钟（此前每天 15:11:21–15:12:39 有约 80 秒必红窗口，CI 与
+  本地各一个）；自检告警哨兵在写 `sig` 前先 flush stdout（launchd 块缓冲
+  下可能记录**上一轮**的首条 ❌ 指纹）；`[状态文件权限]` 实目录锚遇
+  保留名被软链/非空目录预占时记「未验证」，不再假红或静默空转；
+  `_push_context` 按生效 `MW_LAUNCHD_PREFIX` 匹配 launchd label（自定义
+  前缀部署不再永不推送告警）；变异框架补齐
+  `threshold-default-drift-cfg-kwarg` 的 `_MUST_EXTRA` 登记；变异锚
+  `hkclosed-wording-lost-earlyreturn` 加唯一上下文（其 old 在 analyze.py
+  出现两次，自 12-03 起被运行时静默跳过、从未真正注入）。
+- 守卫加强（`tests/test_selfcheck_guards.py` 75→77 断言）：去重调用实参
+  顺序（`(last, sig, today)` 互换即红）、去重变量的动态写（`globals()`
+  下标赋值 / `setattr` / `exec`/`eval` 常量串）、`_hook` 取用必须在
+  `if not _deduped:` 分支且发送分支必须 `elif _hook:` 内含 `urlopen`、
+  webhook 域名判据的 Not 极性 + `_shape_bad.append` 后果 + `_main` 调用点、
+  `_dir_link_exempt` 极性、`_clean_stale_probe` 调用点、
+  `_unlink_probe_link` 必须位于 finally 且实参 `(_ld22, DIR)`；
+  `_in_dead_branch` 补 `while False` 与布尔运算尾部常量（`… and False`）。
+  以上每种形态都用注入实测先红后绿。`test_anchor_integrity.py` 新增
+  「锚点必须唯一」判据（非唯一锚点会被注入器拒绝、运行时静默跳过）。
+- 收盘 AI 最终地板纳入 `deadline` 槽位（失效同为 15:00；数据阶段超支把
+  起跑推过 14:55:40 时按「剩余 − 20s 余量」收缩，与 summary/15:00 同一
+  失效家族）；`ai_final_floor` docstring 修正「剩余 ≤ 余量」段措辞 ——
+  既有取舍是赌低 effort 快完成仍可送达，不是「反正会被复检丢弃」。
+- 慢调用 ERR 日志的后果措辞按槽位区分（`_slow_call_note`）：`summary`/
+  `15:00` 写明「按设计允许跑满，无后续轮次可吞」，`deadline` 写明「当日
+  最后机会，但慢轮仍会吞掉后续整点触发」；原先三个槽位共用一句「会吞掉
+  后续轮次」，与收盘槽位的实际语义不符（S1 复评 P3，仅日志文案，
+  按仓库口径纯文案不设测试锚）。
+  同处注释「两个收盘槽位」修为「收盘三个槽位」。
+- 收盘槽位**重写上限**不再被墙钟推进抬回（2026-12-07 Codex 评审 P1）：
+  `ai_final_floor` 在「剩余 ≤ 余量」会回落 180s（首调保留「赌快完成」
+  语义），但重写发生在首调之后 —— 15:34:00 首调 cap=40s、跑满 40s 后
+  重写入参时钟已到 15:34:40，旧实现于是放行 180s，越过 15:35 被推送前
+  复检整条丢弃，`后续只压不抬` 被墙钟推进打穿。新增 `_ROUND_AI_FIN`
+  记录首调生效上限，后续调用取 `min(当前 floor, 首调上限)`；④k 锚住
+  该时序（无修复时实得 `[40.0, 180.0]`，红）。
+- 第八轮 Codex 安全评审 3 条 P1：①告警发送失败日志的脱敏只替换 webhook
+  原文，`urllib` 的 `InvalidURL` 文本用 `%r` 拼 URL（key 里的换行变成
+  `\n` 字面转义），替换匹配不到、key 原样落进 `selfcheck.err` ——
+  `_redact_hook_text` 现同时替换 unicode_escape/JSON/repr 三种转义形态，
+  并以 `key=<值>` 正则兜底；②软链探针用固定保留名，`islink`/`readlink`
+  检查与 `unlink` 之间是 TOCTOU（检查后被同名普通文件顶替即误删）——
+  改用 pid+urandom 一次性随机名，历史残骸按前缀回收且仍只认「链接目标
+  == DIR」；③`_sens22` 的 venv 豁免原按**绝对路径子串**判，DIR 位于
+  `…/.venv/…` 下时 conf/ 全部逃检、`conf/.venv/…` 也被豁免 —— 改按
+  相对 DIR 的路径分量判，只豁免顶层/agent 内的第三方树，并补 3 条
+  合成路径锚。
+- 第八轮 Codex 评审 2 条 P2：`_webhook_host_ok` 不再先 strip（旧实现
+  剥掉首尾空白后校验通过、探针却用未 strip 的原值，校验与使用不一致；
+  `urlparse` 的 hostname 会保留尾部空格），带首尾空白的主机直接判非法；
+  发布口径统一 —— CONTRIBUTING/CHANGELOG/Release 说明把 `run_all`
+  写成「本机满配 122/0/0；CI 无 agent/.venv 为 114 通过/8 跳过/0 失败、
+  rc=2」，不再只写 122/0。
+- 守卫再加强（`tests/test_selfcheck_guards.py` 77→94 断言，逐条注入
+  先红后绿）：webhook 判据实参钉死 `_host2`（换成常量 = 双层静默）；
+  `_hook` 的 Store 面收敛（try 之后插 `_hook = None` 即红）；`not not`
+  双否定不再算 not 极性；发送分支里塞进 `if False:` 的 urlopen 不算；
+  动态写扫描补 `globals().update` 常量键与全常量 f-string 折叠；
+  告警脱敏的转义/截断形态各加锚；patch `paths.LAUNCHD_PREFIX` 的自定义
+  前缀行为锚 3 条（此前改回硬编码默认值全绿）。
+- 守卫收尾（2026-12-07，把上一轮交接的 3 条 P3 与 1 条保守误红全部
+  消化，断言数不变 94、判别力更强）：dedup 实参改为**按函数签名绑定**
+  后钉变量 —— 位置与关键字两种等价写法都放行（`today=_today_sc`、
+  全关键字），错绑/缺参/重复实参/`*args` 展开仍红；`_hook` 的异常兜底
+  None 不再只看「在处理器内」，还要求同一或更外层处理器的子树里真有
+  一次 `.get("webhook")` 取用尝试（整段兜底被替换成 `_hook = None` 即
+  红）；动态写扫描补 **Attribute 目标**（`sys.modules[__name__]._hook
+  = None`）与 **`globals()` 别名容器**（`_g = globals()` 后
+  `_g.update({...})` / `_g["_deduped"] = True`）。同处理器「先 `.get` 后
+  `_hook = None` 覆盖」不放行（None 只被**更外层**的记功处理器放行）；
+  `.update({...})` 的常量键检测对任意接收者生效（含
+  `__dict__.update`）；别名收集含带注解的 AnnAssign。17 条注入（7 新
+  形态 + 4 回归抽样 + 6 关键字正负例）全部按预期判红/判绿，且在 /tmp
+  副本上执行、生产树零改动。已知边界（留档、不设判据）：诱饵 print、
+  Lambda/Comprehension 作用域、调用顺序挪动、运行时拼接的动态写，以及
+  「先 `.get` 后经恒抛错嵌套分支 `_hook = None`」的对抗形态（静态判据
+  无法证明路径互斥）。
+- `_push_context` 成功分支的依据串回显实际命中的 label（自定义前缀部署
+  不再指向不存在的默认任务名）；`conf/launchd.example.plist` 的任务
+  清单注释按实际检查项名与红/未验证来源改写（`[调研 Agent]`、
+  `[定时任务]` 代理隧道判定、`[预热任务]`/`[成分股缓存]`）。
+
+### Changed
+
+- `docs/ARCHITECTURE.md` 目录树补齐 `tools/`、`agent/`（独立仓库）、
+  `docs/`、`state/`、`logs/`；`conf/launchd.example.plist` 任务清单从
+  「4 个任务」改为完整 7 个并标注各自对应的自检项（缺 agent/proxy/warm
+  时自检会显式报 ❌，属设计内）；`docs/RELEASE.md` 记录 TUN/fake-IP 宿主
+  的 fetch 差异（origin 的 fetch/push 已统一走 `ssh.github.com:443`）。
+
+### 验证
+
+- 第八轮：`run_all` 本机 122/0/0（rc=0；CI/无 agent/.venv 为 114 通过/
+  8 跳过/0 失败、rc=2）、锚点 413 条/29 跳过/384 逐字/0 失配且
+  「0 条不唯一」、doc contract 31/31、guards 94 断言、预算地板 32 断言；
+  19 条故障注入先红后绿（含此前全绿的 9 种等价破坏形态：实参互换、
+  `globals()` 覆盖、`_hook` 反转/写死、webhook 极性/布尔尾部/丢后果、
+  venv 豁免反转、探针回收移入死分支、软链回收实参互换；以及 ④k 的
+  「重写被墙钟抬回」），另有 11 条新守卫注入全部先红后绿（webhook 实参
+  换 `_u2.path`/写死常量、`not not` 双否定、`_hook` try 后覆盖与 try
+  体内再置 None、urlopen 塞 `if False:`、`globals().update` 与 f-string
+  下标动态写、host strip 回退、自定义前缀回退、脱敏整函数回退），
+  `_sens22` 以 AST 提取真实函数体做红绿对照（旧子串实现对 DIR 含
+  `.venv`、`conf/.venv`、`conf/site-packages` 三条敏感路径全部漏检）；
+  cp 还原后各文件哈希一致；12-07 守卫收尾 17 条注入（7 新形态 + 4 回归
+  抽样 + 6 关键字正负例）在 /tmp 副本上按预期判红 15 / 判绿 2，生产树
+  零改动。生产自检手工跑 rc=1 仅因既有
+  「12-04 模板兜底 8/14」历史项（下一交易日报告日重算），
+  `[状态文件权限]`（含新增合成路径锚与一次性软链探针）/
+  `[推送守卫]`/webhook 结构各项通过。CHANGELOG 旧
+  「121/0（终态多轮）」笔误改为 122/0。
+
 ## [2026-12-06]
 
 ### Added
@@ -139,8 +254,10 @@
   （退回同日去重、返回值丢弃只留调用、去掉未来日期 fail-open、忽略
   指纹差异、调用移入死分支、跳过条件反转、赋值后覆盖写死），各命中
   预期断言，cp 还原后哈希一致。
-- `bash tests/run_all.sh` 121/0（终态多轮）；锚点 413 条/0 失配
-  （384 逐字匹配、29 特殊注入器跳过）；doc contract 31/31。
+- `bash tests/run_all.sh` 本机满配 122/0/0（rc=0；无 agent/.venv 的检出
+  与 CI 为 114 通过/8 跳过/0 失败，rc=2 —— 跳过不算验证，口径与 README
+  一致）；锚点 413 条/0 失配（384 逐字匹配、29 特殊注入器跳过）；
+  doc contract 31/31。
 - 12-05 P3 批次：`run_all` 122/0（新增 `tests/test_selfcheck_guards.py`
   59 断言，`test_proxy_config` 43 断言，`test_ai_budget_floor` 29 断言）；
   锚点 413 条/0 失配、doc contract 31/31；故障注入全部先红后绿（IPv6

@@ -3237,7 +3237,9 @@ MUTANTS = [
     # 把「改完的文本」重新退回原始 `t`。
     ("hkclosed-wording-lost-earlyreturn",
      "analyze.py",
+     '        # 覆盖不到"全都写了但措辞错"这一支。\n'
      '        return "\\n".join(_lines) if _rewrote else t',
+     '        # 覆盖不到"全都写了但措辞错"这一支。\n'
      '        return t',
      "[兜底模板与结构闸门] 港股休市日盘面行的「数据缺失」必须改成「港股休市」",
      "未被修正（early-return 丢改动）"),
@@ -4432,7 +4434,7 @@ MUTANTS = [
     # 判据改白名单后抽成 `_push_context(environ)`，下面三条分别打它的三面。
     ("push-guard-launchd-gate-dropped",
      "selfcheck.py",
-     '    if env.get("XPC_SERVICE_NAME") != "com.mison.marketselfcheck":\n'
+     '    if _svc_pg not in ("com.mison.marketselfcheck", _want_pg):\n'
      '        return False, "非 launchd 的 selfcheck 语境"\n',
      "",
      "[推送守卫] 去掉 launchd 语境判据 → 默认放行，"
@@ -5422,6 +5424,10 @@ _MUST_EXTRA: dict[str, str] = {
     "stub-list-drop": "个被桩符号不在 _snap_stubs 名单里（还原漏了也",
     "stub-list-hot-missing": "个被桩符号不在 _snap_stubs 名单里（还原漏了也",
     "threshold-default-drift": "处（不影响运行，属一致性维护项）：",
+    # ⚠️ 2026-12-07 评审 P3：本条原先未登记 —— 判据退化为「任何 ❌ 都算
+    # 抓住」，跑全量时只打一行 stderr 告警。文案与上一条同源（自检按
+    # 汇总行报「字面默认值不统一」），故锚同一个稳定片段。
+    "threshold-default-drift-cfg-kwarg": "处（不影响运行，属一致性维护项）：",
     "trading-day-always-true": "（国庆首日）被判成**交易日** —— HOLIDAYS 漏填了它，该日会空跑一",
     "ts-drop": "这些取数函数构造的行情行没有 _ts，新鲜度闸门对其失效：_hk_quotes_via_tencent",
     "unbound-call": "处 —— 运行期必抛 NameError，且多半被 except 吞掉（功能静",

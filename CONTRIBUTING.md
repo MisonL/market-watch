@@ -119,7 +119,9 @@ MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 发布前检查清单：
 
 1. `git status` 干净；没有密钥/生成物/无关改动。
-2. `bash tests/run_all.sh` 122/0。
+2. `bash tests/run_all.sh`：本机满配（含 agent/.venv）122 通过/0 跳过/
+   0 失败（rc=0）；无 agent/.venv 的检出与 CI 是 114 通过/8 跳过/0 失败
+   （rc=2 —— 跳过不算验证过，见 run_all.sh 文件尾的返回码说明）。
 3. `python3 src/selfcheck.py` rc=0。
 4. `python3 tests/test_anchor_integrity.py`：413 条变异体、0 条失配
    （29 条特殊注入器跳过、384 条逐字匹配）。
