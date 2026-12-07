@@ -5585,9 +5585,14 @@ def _main(ok_all):
                     ("15:00", _at_fe,
                      _A_fe.AI_MIN_CALL_FINAL - _A_fe.AI_FINAL_MARGIN,
                      "15:31 认领收缩"),
+                    # ⚠️ 字面量 160.0：15:32→15:35 剩余 180s - 20s 余量。
+                    # 旧写法 `AI_MIN_CALL - AI_FINAL_MARGIN` 与地板=180
+                    # 巧合相等；2026-12-07 地板调到 220 后它会算成 200，
+                    # 这条锚就会对着正确实现假红（锚本身必须与地板取值
+                    # 解耦，才能继续抓 ai_final_floor 的变异）。
                     ("15:00",
                      time.struct_time((2026, 12, 4, 15, 32, 0, 4, 338, 0)),
-                     _A_fe.AI_MIN_CALL - _A_fe.AI_FINAL_MARGIN,
+                     160.0,
                      "15:32 认领收进尾部（保住投递余量）")):
                 _fg_fe = _A_fe.ai_final_floor(_fs_fe, _fn_fe)
                 if abs(_fg_fe - _fw_fe) > 0.5:

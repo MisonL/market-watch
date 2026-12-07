@@ -141,6 +141,11 @@ try:
           f"这正是「日志查不到用的是哪个模型」的缺口")
     check("耗时" in lines[0] and "字符" in lines[0],
           f"日志缺耗时/输出量，实得 {lines[0][:120]!r}")
+    _eff_disp = M.AI_EFFORT or "CLI 默认"
+    check(f"effort {_eff_disp}" in lines[0],
+          f"日志缺 effort 字段或取值不对（应为 effort {_eff_disp}），"
+          f"实得 {lines[0][:160]!r} —— 「变慢」是模型换了还是思考强度"
+          f"变了，日志里没有直接证据")
 
     # 取不到模型名时不得因此不打日志（降级成 CLI 默认）
     lines2 = _run(ASSIST, "text 模式")

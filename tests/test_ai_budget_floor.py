@@ -22,7 +22,7 @@
 
 ## 本文件锁住什么
 
-① 取数 133s 时，传给看门狗的上限是**地板 180s**，不是 107s
+① 取数 133s 时，传给看门狗的上限是**地板（AI_MIN_CALL）**，不是 107s
 ② 取数超自己预算（133 > 120）的部分不计入扣减
 ③ 本轮**已调过** AI 时不给地板（否则重写各拿一份，一轮 360s）
 ④ 本轮没取数（data_ms=0）时走正常算式，地板不干扰
@@ -58,6 +58,7 @@ _SAVED = (A._ROUND_AI_MS, A._ROUND_DATA_MS, M.run_with_idle_watchdog,
           if hasattr(A, "CLI_BACKOFF_FILE") else None)
 _AIMS = A._ROUND_AI_MS
 _args_seen = []
+_fail_calls = []          # ai_fail_set 的调用记录（断言"跳过不写熔断"）
 
 
 def _run_round(data_ms, ai_ms_list, slot="14:30"):
@@ -94,7 +95,7 @@ def _run_round(data_ms, ai_ms_list, slot="14:30"):
            M.claude_bin)
     M.run_with_idle_watchdog = _fake_wd
     M.ai_fail_get = lambda: 0
-    M.ai_fail_set = lambda *_a, **_k: None
+    M.ai_fail_set = lambda *_a, **_k: _fail_calls.append(_a)
     M.claude_bin = lambda: (sys.executable, "")
     try:
         A.ai_analyze("【指数】x", [], "", slot=slot)
@@ -166,10 +167,10 @@ try:
               "AI_EFFORT 为空（default/none）时不得传 --effort")
 
     # ---------- ② 超预算部分不计入扣减 ----------
-    # 取数 133s 但按 120s 计 -> 240-120=120s，仍低于地板 -> 180s。
-    # 若超预算部分照样全额扣，会算出 107s（低于地板，也是 180s）——
+    # 取数 133s 但按 120s 计 -> 240-120=120s，仍低于地板 -> 按地板给。
+    # 若超预算部分照样全额扣，会算出 107s（低于地板，也落到地板值）——
     # 两者在地板生效时**看不出来**。所以这条单独用「取数刚好到预算」验：
-    # 取数 120s -> 240-120=120s -> 地板 180s。
+    # 取数 120s -> 240-120=120s -> 按地板给。
     _caps2 = _run_round(120000, [])
     _t2 = _caps2[0] if _caps2 else None
     check(abs(_t2 - A.AI_MIN_CALL) < 0.5,
@@ -177,13 +178,51 @@ try:
 
     # ---------- ③ 已调过 AI 时不给地板 ----------
     # 场景：首调跑了 60s，重写时取数 100s -> 240-(60+100)=80s。
-    # 必须拿到 80s（不再补到 180s），否则一轮最多 180+180+180=540s。
+    # 必须拿到 80s（不再补到地板），否则一轮连吃三份地板（660s+）。
     _caps3 = _run_round(100000, [60000])
     _t3 = _caps3[0] if _caps3 else None
     check(_t3 is not None and abs(_t3 - 80.0) < 0.5,
           f"本轮已调过 AI（60s）时，重写的上限是 {_t3}s —— "
           f"应为 240-(60+100)=80s，**不能**再给地板"
-          f"（否则一轮 540s，必然吞掉后续调度）")
+          f"（否则一轮连吃三份地板，必然吞掉后续调度）")
+
+    # ---------- ③b 同轮后续调用剩余 <5s：直接跳过（2026-12-07 实测） ----------
+    # 10:00 那轮首调 224s 成功后，结构重写只剩 ~0.4s 预算，仍然拉起了一次
+    # CLI、立刻被掐：必然零产出，日志里还留下误导性的「AI 终止」。守卫阈值
+    # 是严格 <5s；1s / 5s / 6s 三个探针把边界钉死，且 40s 级收盘尾部重写
+    # 的既定语义（④i）不受影响。
+    A._ROUND_AI_STALL.clear()
+    _fail_calls.clear()
+    _caps3b = _run_round(0, [239000])          # 剩 1s -> 必须跳过
+    check(not _caps3b,
+          f"同轮重写只剩 1s 预算时仍启动了 CLI 调用：{_caps3b!r} —— "
+          f"连启动开销都不够，必然零产出，必须跳过")
+    # 返回标记是 load-bearing 的（2026-12-07 评审 P2）：`_invoke` 靠
+    # "[budget-exhausted " 前缀把它归因为 budget 且**不写熔断**。标记若被
+    # 改掉，上面那条仍绿，而生产会落到通用空输出分支 -> 熔断 10 分钟 +
+    # 归因 exit（2026-10-27 同型缺陷）。用归因与熔断调用两路钉死。
+    check(A._ROUND_AI_STALL == ["budget"],
+          f"跳过调用的归因是 {A._ROUND_AI_STALL!r} —— 带 AI 已用时间的"
+          f"重写被挤掉必须记成 ['budget']（记 budget-skip 会被自检误归因"
+          f"到取数；空列表 = 标记没被消费方识别）")
+    check(not _fail_calls,
+          f"跳过调用写了 AI 熔断（ai_fail_set 被调 {len(_fail_calls)} 次）—— "
+          f"预算主动跳过不是通道故障，写熔断会让后续 10 分钟全退模板")
+    _caps3b2 = _run_round(0, [235100])         # 剩 4.9s -> 仍必须跳过
+    check(not _caps3b2,
+          f"同轮重写剩 4.9s 预算时仍启动了 CLI 调用：{_caps3b2!r} —— "
+          f"阈值是 5s，4.9s 属于跳过侧（与 ③d 的 5.0s 构成边界对）")
+    A._ROUND_AI_STALL.clear()
+    _caps3c = _run_round(0, [234000])          # 剩 6s -> 允许
+    _t3c = _caps3c[0] if _caps3c else None
+    check(_t3c is not None and abs(_t3c - 6.0) < 0.5,
+          f"同轮重写剩 6s 预算时没放行（cap={_t3c}）—— 守卫是 <5s，"
+          f"6s 应照常尝试")
+    _caps3d = _run_round(0, [235000])          # 剩 5.0s -> 边界，允许
+    _t3d = _caps3d[0] if _caps3d else None
+    check(_t3d is not None and abs(_t3d - 5.0) < 0.5,
+          f"同轮重写剩 5.0s 预算时被跳过（cap={_t3d}）—— 阈值是严格 "
+          f"<5s，5.0s 属于允许侧（与 ③b 的 1s 构成判别间隙）")
 
     # ---------- ④ 无取数时正常算式 ----------
     _caps4 = _run_round(0, [])
@@ -198,7 +237,7 @@ try:
     # 15:00 15:30:40 后），取值每秒步进 1.0s。
     # ⚠️ 不能"两边各取实时钟 + 容差 0.5"：同源≠同刻，跨秒秒界即
     # 假红（2026-12-05 复评）。用调用**前后**两次采样夹住实际值，
-    # 允许 ±1s 采样抖动；错接线的最小偏差是 240-180=60s，判别力不丢。
+    # 允许 ±1s 采样抖动；错接线的最小偏差是 240-220=20s，判别力不丢。
     _fin4b_before = A.ai_final_floor("summary")
     _caps4b = _run_round(133000, [], slot="summary")
     _fin4b_after = A.ai_final_floor("summary")
@@ -248,14 +287,27 @@ try:
           f"最终地板 {A.AI_MIN_CALL_FINAL}s 不大于普通地板 "
           f"{A.AI_MIN_CALL}s —— 相等时 15:00 分支退化成 no-op")
 
+    # 2026-12-07 按实际使用把普通地板从 180 上调到 220（依据见
+    # analyze.py `AI_MIN_CALL` 的注释：当日 4 轮退模板里 3 轮首调在
+    # 180/193s 被掐，同日 224s/226s 预算的调用成功产出）。这条钉死取值：
+    # 以后再调必须连同本文件的 160.0 字面量与 selfcheck.py 的
+    # ai_final_floor 已知答案锚一起复核 —— 它们曾与 180 巧合耦合。
+    check(abs(A.AI_MIN_CALL - 220.0) < 0.5,
+          f"普通地板是 {A.AI_MIN_CALL}s —— 2026-12-07 已按实际使用定为 "
+          f"220s；改它须同步复核本文件 160.0 字面量与 selfcheck 的 "
+          f"ai_final_floor 已知答案锚")
+
     def _at(h, m, s=0):
         return time.struct_time((2026, 12, 4, h, m, s, 4, 338, 0))
 
     check(abs(A.ai_final_floor("summary", _at(14, 52))
               - A.AI_MIN_CALL_FINAL) < 0.5,
           "summary 正常窗口必须给满最终地板（14:52 起跑距 15:13 余量充足）")
-    check(abs(A.ai_final_floor("summary", _at(15, 10))
-              - (A.AI_MIN_CALL - A.AI_FINAL_MARGIN)) < 0.5,
+    # ⚠️ 断言用字面量 160.0 而不是 `AI_MIN_CALL - AI_FINAL_MARGIN`
+    # （2026-12-07）：15:10→15:13 的剩余恰好是 180s，旧写法与当时的
+    # AI_MIN_CALL=180 巧合相等；地板调到 220 后该表达式会算成 200，
+    # 而正确值始终是“剩余 180s - 余量 20s = 160”。
+    check(abs(A.ai_final_floor("summary", _at(15, 10)) - 160.0) < 0.5,
           "数据阶段超支把 summary 推到 15:10 才起跑时只剩 180s：必须"
           "压到 160s（剩余 - 20s 余量）—— 给满会越过 15:13 被复检"
           "整条丢弃（发模板优于什么都不发）")
@@ -264,11 +316,11 @@ try:
           "15:00 正常窗口必须给满最终地板")
     check(abs(A.ai_final_floor("15:00", _at(15, 31)) - 220.0) < 0.5,
           "15:31 认领时距失效（15:35）只剩 240s，扣 20s 余量应为 220s")
-    check(abs(A.ai_final_floor("15:00", _at(15, 32))
-              - (A.AI_MIN_CALL - A.AI_FINAL_MARGIN)) < 0.5,
+    # 同理（15:32→15:35 剩余 180s - 20s 余量 = 160），字面量见上。
+    check(abs(A.ai_final_floor("15:00", _at(15, 32)) - 160.0) < 0.5,
           "15:32 认领时只剩 180s：必须压到 160s（剩余 - 20s 余量）—— "
           "尾部带宽不足普通地板时，保住投递余量优先：AI 掐停还有模板，"
-          "给满 180s 会越过 15:35 被失效复检整条丢弃（第七轮审查 P1）")
+          "给满普通地板（220s）会越过 15:35 被失效复检整条丢弃（第七轮审查 P1）")
     check(abs(A.ai_final_floor("15:00", _at(15, 34)) - 40.0) < 0.5,
           "15:34 认领时只剩 60s，扣 20s 余量应为 40s —— 收缩可以低于"
           "普通地板（发模板优于什么都不发）")
@@ -288,7 +340,7 @@ try:
 
     # ---------- ④f 应用层双向：晚认领 + 快取数必须被**压**回收缩值 ----------
     # 2026-12-05 复评 P1：原实现只抬不压（`if _budget < _fin`），快取数轮
-    # `_budget≈238 > _fin(220/180)` 时收缩恒不生效，15:00 宽限尾部的
+    # `_budget≈238 > _fin(220/160)` 时收缩恒不生效，15:00 宽限尾部的
     # 防护空转 —— AI 跑满照样越过 15:35 被推送前复检整条丢弃。
     _sv_lt = A.time.localtime
     try:
@@ -310,9 +362,9 @@ try:
     check(_t4g is not None and abs(_t4g - 240.0) < 0.5,
           f"15:00:30 认领 + 取数 2s 时 AI 上限是 {_t4g}s —— 应为满额 240s")
 
-    # 尾部（剩余 < 普通地板 + 余量）：应用层必须用 sub-180 的收缩值。
+    # 尾部（剩余 < 普通地板 + 余量）：应用层必须用 sub-普通地板的收缩值。
     # 这是第七轮审查 P1 的场景 —— 15:33 认领只剩 120s，扣 20s 余量
-    # 给 100s；给满 180s 会越过 15:35 被整条丢弃，什么都发不出去。
+    # 给 100s；给满普通地板（220s）会越过 15:35 被整条丢弃，什么都发不出去。
     try:
         A.time.localtime = lambda *a: _at(15, 33)
         _caps4h = _run_round(2000, [], slot="15:00")
@@ -321,7 +373,7 @@ try:
     _t4h = _caps4h[0] if _caps4h else None
     check(_t4h is not None and abs(_t4h - 100.0) < 0.5,
           f"15:33 认领 + 取数 2s 时 AI 上限是 {_t4h}s —— 应为 100s"
-          f"（尾部必须保住 20s 投递余量，给满 180s 会越过 15:35）")
+          f"（尾部必须保住 20s 投递余量，给满普通地板（220s）会越过 15:35）")
 
     # ---------- ④i 尾部**重写**调用同样不能越过失效时刻 ----------
     # 首调 40s 被掐停后，禁用词/结构重写会二次进 ai_analyze；第二次
@@ -339,8 +391,8 @@ try:
 
     # ---------- ④k 墙钟推进不许把重写上限抬回首调之上 ----------
     # 2026-12-07 评审 P1（Codex）：15:34:00 首调 cap=40s；首调跑满 40s 后
-    # 重写已在 15:34:40，ai_final_floor 落入「剩余 ≤ 余量」回落到 180s ——
-    # 旧实现 `elif _budget > _fin` 于是放行 180s，重写越过 15:35 被
+    # 重写已在 15:34:40，ai_final_floor 落入「剩余 ≤ 余量」回落到普通
+    # 地板，旧实现 `elif _budget > _fin` 于是放行它，重写越过 15:35 被
     # 推送前复检整条丢弃。现在后续调用与首调上限取 min，第二次及以后
     # 必须仍 ≤ 40s。
     _seq4k = [_at(15, 34, 0)] + [_at(15, 34, 40)] * 50
@@ -354,7 +406,7 @@ try:
     check(bool(_caps4k)
           and all(c is not None and c <= 40.5 for c in _caps4k),
           f"15:34 尾部重写被墙钟推进抬回首调之上：{_caps4k!r} —— 首调 "
-          f"cap=40s，第二次及以后不得再超过 40s（旧实现会放行 180s，"
+          f"cap=40s，第二次及以后不得再超过 40s（旧实现会放行普通地板，"
           f"越过 15:35 被整条丢弃）")
 
     # ---------- ⑤ 地板不越过整轮预算 ----------
@@ -371,10 +423,10 @@ finally:
     A._ROUND_DATA_MS = 0
 
 # ---------- ⑥ 空白守卫：地板不能把「预算已耗尽」那条路彻底堵死 ----------
-# 地板生效后 `_budget > 0` 恒成立（180），于是「预算已耗尽 → 直接用模板」
+# 地板生效后 `_budget > 0` 恒成立（= AI_MIN_CALL），于是「预算已耗尽 → 直接用模板」
 # 那个分支**不可达**了。这不是缺陷（地板本意如此），但必须确认
 # `AI_ROUND_BUDGET=None`（不限制模式）时地板不去干扰 —— 那种模式
-# 下 `_budget` 是 None，`None < 180` 在 Python 3 会抛 TypeError。
+# 下 `_budget` 是 None，`None < AI_MIN_CALL` 在 Python 3 会抛 TypeError。
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "..", "src", "analyze.py"), encoding="utf-8").read()
 _i = _src.find("if _budget < AI_MIN_CALL and not _ROUND_AI_MS:")
@@ -384,7 +436,7 @@ _outer = _src.rfind("if AI_ROUND_BUDGET is not None:", 0, _i)
 _inner = _src.find("else:", _i)
 check(_outer > 0,
       "地板不在 `if AI_ROUND_BUDGET is not None:` 之内 —— 不限制模式下 "
-      "`_budget` 是 None，`None < 180` 会抛 TypeError（整轮直接崩）")
+      "`_budget` 是 None，`None < AI_MIN_CALL` 会抛 TypeError（整轮直接崩）")
 
 _orig_b = A.AI_ROUND_BUDGET
 try:
