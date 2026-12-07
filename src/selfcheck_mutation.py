@@ -3071,6 +3071,12 @@ MUTANTS = [
      "            if h.startswith(\"https://\")\n"
      "            and _host_of(h) not in PERMANENTLY_DEAD\n"
      "            and _host_of(h) != _host_of(EM_TEST)]",
+     # ⚠️ 2026-12-07（全量实测漏网）：[行情主机排序] 的判据要求注入主机
+     # ∈ PERMANENTLY_DEAD，而生产上该集合为空（东财主机都健康）→ 判据
+     # 前提不成立、变异体被别的检查抓住但目标段不报。让变异体**自设
+     # 触发条件**：先把 EM_TEST 的裸主机名塞进 PERMANENTLY_DEAD 再返回
+     # 硬编码列表 —— 任何环境下目标判据都必然报出。
+     "    PERMANENTLY_DEAD.add(_host_of(EM_TEST))   # 注入：让判据前提必然成立\n"
      "    return [EM, EM_TEST]   # 注入：退回硬编码，不过滤永久封锁",
      "[行情主机排序] HTTPS 端点候选不得包含 PERMANENTLY_DEAD 主机"
      "（否则每次 clist/trend 都白撞一次 + 打噪音日志）",
@@ -4783,7 +4789,11 @@ MUTANTS = [
      '                if False:   # 注入：不过滤日期',
      "[日K日期合理性] 不过滤 → 周六/未来日的合成 K 线入库，"
      "抬高板块 20 日高、让「距 20 日高」偏乐观（偏差不报警）",
-     "未来日（2027-12-26）的 K 线没被剔除"),
+     # ⚠️ 2026-12-07（全量实测漏网）：原锚写死「未来日（2027-12-26）」，
+     # 而检查按「今天 + 400 天」合成未来日、**日期每天在漂**（今天实报
+     # 2028-01-11）；该锚只在捕获那天能命中（检查 11-21 才加，从未经
+     # 全量验证）。改成不含日期的稳定片段。
+     "的 K 线没被剔除 —— 合成根会污染板块 20 日高/低"),
 
     # --- 实时行情禁用测试源（2026-11-21，P0 数据正确性）---
     # EM 被封只剩 push2test 通时，quotes() 返回伪造行情（3701.71 vs 真值 3533.79），
@@ -4795,7 +4805,10 @@ MUTANTS = [
      '    em_hosts = _ordered_em_hosts()   # 注入：恢复旧行为',
      "[行情源可信度] 实时行情候选池又含 push2test → EM 真主机被封时"
      "会把测试环境的模拟行情当成真行情推给用户",
-     "采用了 push2test 的伪造行情"),
+     # ⚠️ 2026-12-07（全量实测漏网）：原锚「采用了 push2test 的伪造行情」
+     # 是更深的后果分支（要沙箱里真的消费了假数据才触发，环境不满足）；
+     # 直接触发的是候选池告警分支，锚定它。
+     "quotes() 仍向 push2test 发起实时行情请求"),
 
     # --- 兜底链超时钳制（2026-11-21，P1）---
     # 11:42 直连超时后白烧 firecrawl 90s，整轮 300s、AI 一分钱没拿到。
@@ -5406,7 +5419,9 @@ _MUST_EXTRA: dict[str, str] = {
     "panel-ignores-run-dry": "（应 skipped：runs 落了 skip_dry 却没被认出来，面板会把演",
     "panel-trusts-fired": "而当日无该槽位的成功推送记录，面板却报 done —— 消息未发出却显示已完成",
     "plan-md-stale-position": "plan.md 的市场位置停在",
-    "plan-md-threshold-drift": "hstech_down: plan.md 内部**自相矛盾**，同时写了",
+    # ⚠️ 2026-12-07：plan.md 现只剩单处阈值提及，「内部自相矛盾」分支
+    # 不再触发；漂移确实被 sectors 对比分支报出，锚定实际触发的文案。
+    "plan-md-threshold-drift": "plan.md 自己写着「改动须两边同步」，但已漂移",
     "premarket-tag-always": "盘前/收盘标注：16:01",
     "premarket-tag-slot-only": "盘前/收盘标注：事件类",
     "prodmutation-guard-blind": "_HOST_FAIL_FILE 的探针没有重定向到临时文件（AST 里找不到 `_redirect",
@@ -5444,7 +5459,9 @@ _MUST_EXTRA: dict[str, str] = {
     "vr-base-toplevel-list": "处缓存文件形状异常",
     "watchlog-rotate-os-replace-broken": "marketlib._rotate_log: 没有生成 `.",
     "webhook-missing": "config.json 缺少 webhook → 推送必失败",
-    "webhook-url-malformed": "webhook URL 结构不对: 路径是",
+    # ⚠️ 2026-12-07：告警文案已于 12-05 改为「path 长度=N，…（原值不回显）」
+    # （脱敏 P1），旧锚「路径是」不再出现；锚定无数字的稳定前缀。
+    "webhook-url-malformed": "webhook URL 结构不对: path 长度=",
     "win-end-no-grace": "个槽位的宽限是死代码（main 先 return out_of_window）",
     "workdoc-advice-clause-removed": "「群聊安全规则」段缺少「操作建议词是允许的」这句声明 —— prompt 第",
     "workdoc-guard-window-drift": "保护时段 guard_close 应为",
@@ -7142,6 +7159,33 @@ def _inj_workdoc_guard_window_drift(S, name, old, new):
     return True
 
 
+def _inj_planmd_pct_read_as_threshold(S, name, old, new, p, sc):
+    """源码降级 + 数据夹具（2026-12-07 全量实测漏网后改）。
+
+    原为纯源码变异体（去掉 [plan.md 新鲜度] 里「数字后不是百分比」的
+    负向断言），触发条件是 plan.md 在**恒科语境**下出现「下方 N%」句。
+    plan.md 是按市场周期人写的文件 —— 2026-11-20 修掉的那句「已在旧线
+    下方 3.4%」早已改掉，今天的 plan.md 没有这种句子 → 退化正则扫不到
+    假阳性、变异体空转（rc=0、零 ❌）。这里在降级源码的同时往沙箱
+    plan.md 追加一条恒科语境夹具句，让触发条件不依赖 plan.md 的现内容
+    （同 `_inj_plan_md_stale_position` 的教训：先问触发条件，再问检查项）。
+    """
+    if old not in sc:
+        return False
+    open(p, "w").write(sc.replace(old, new, 1))
+    _pp = os.path.join(S, "conf", "plan.md")
+    try:
+        _ps = open(_pp, encoding="utf-8").read()
+    except OSError:
+        return False
+    # 恒科语境（检查只在含「恒科/恒生科技/hstech」的句子里扫）；
+    # 「下方 3.4%」正是 2026-11-20 生产误报的原形态。
+    with open(_pp, "w", encoding="utf-8") as _fpm:
+        _fpm.write(_ps + "\n（夹具）若续跌，恒科收盘价将落在旧线"
+                        "下方 3.4% 处。\n")
+    return True
+
+
 def _inj_plan_md_stale_position(S, name, old, new):
     """数据注入型变异体注入器（由 apply_mutant 按名字分派）。"""
     # 数据注入型：改沙箱 plan.md（不改源码）。
@@ -7178,7 +7222,12 @@ def _inj_plan_md_stale_position(S, name, old, new):
         import datetime as _dt_pm
         _new_d = (_dt_pm.date.fromisoformat(_old_d)
                   - _dt_pm.timedelta(days=30)).isoformat()
-        _ps = _ps.replace(f"（{_old_d}）", f"（{_new_d}）", 1)
+        # ⚠️ 2026-12-07（全量实测漏网）：原实现 replace `（{_old_d}）`，
+        # 而 plan.md 标题已改成「（2026-12-07 收盘）」—— 闭括号前多了
+        # " 收盘"二字，替换**静默空转**（函数还返回 True，连"锚点未匹配"
+        # 都不报）→ 变异体成空操作、rc=0 零 ❌ 漏网。改用正则匹配位置
+        # 替换日期本身，不再依赖闭括号前的文本形态。
+        _ps = _ps[: _m.start(1)] + _new_d + _ps[_m.end(1):]
     else:
         # 真值从 sectors.json 读（判据侧也是这么读的），不抄 plan.md
         try:
@@ -7680,6 +7729,8 @@ _INJECTORS_SRC = {}
 _INJECTORS_SRC['holidays-empty'] = _inj_holidays_empty
 _INJECTORS_SRC['meta-guard-miss-section'] = _inj_meta_guard_miss_section
 _INJECTORS_SRC['meta-guard-unfailable-section'] = _inj_meta_guard_unfailable_section
+_INJECTORS_SRC['planmd-pct-read-as-threshold'] = \
+    _inj_planmd_pct_read_as_threshold
 
 _INJECTORS['hygiene-glob-wrong'] = _inj_hygiene_glob_wrong
 _INJECTORS['fallback-th-drift'] = _inj_fallback_th_drift
@@ -7732,12 +7783,16 @@ def apply_mutant(S, fname, old, new, name=None):
     p = (os.path.join(S, fname) if "/" in fname
          else os.path.join(S, "src", fname))
     sc = open(p).read()
-    # ⚠️ 2026-11-15（精练）：这 3 条注入器要读/写**沙箱里那份源码**
-    # （`sc` 与 `p`），所以必须在上面 p/sc 取到之后才能调用 ——
+    # ⚠️ 2026-11-15（精练）：`_INJECTORS_SRC` 里的注入器要读/写**沙箱里
+    # 那份源码**（`sc` 与 `p`），所以必须在上面 p/sc 取到之后才能调用 ——
     # 它们不放进 `_INJECTORS` 注册表（那张表是"改沙箱外文件"的注入器，
     # 与逐字替换互斥），这里单独分派。
-    if name in ("holidays-empty", "meta-guard-miss-section",
-                 "meta-guard-unfailable-section"):
+    # ⚠️ 2026-12-07：分派必须按**注册表成员**判断，不能硬编码名字元组 ——
+    # 原实现写死 3 个名字，第 4 条（planmd-pct-read-as-threshold，源码降级
+    # + plan.md 夹具）注册进 `_INJECTORS_SRC` 后**从未被调用**：apply 走
+    # 裸逐字替换返回 True，夹具句没写进沙箱，变异体空转 → 全量回归假漏网。
+    # 注册进表而不生效比没注册更坏，它看起来是配置好的。
+    if name in _INJECTORS_SRC:
         return _INJECTORS_SRC[name](S, name, old, new, p, sc)
     # ⚠️ 2026-11-15（精练）：此处原有一条
     #     `if name in ("sched-calendar-dead", "sched-processtype-background"):

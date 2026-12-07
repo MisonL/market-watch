@@ -92,4 +92,29 @@ assert r["status"] == "polluted", r
 assert r["line"] and "rc" in r["line"], r["line"]
 print("PASS 4 polluted-rc-only")
 
+# 5) `_INJECTORS_SRC` 注册必须真被 apply_mutant 分派（2026-12-07 实测回归）
+# 缺陷：apply_mutant 的分派原为**硬编码 3 个名字的元组**，新注入器注册进
+# `_INJECTORS_SRC` 后从未被调用 —— apply 落到裸逐字替换返回 True，注入器
+# 追加的夹具从未写进沙箱，变异体空转（planmd-pct-read-as-threshold 在
+# v5 全量里因此假漏网：单测直接调用注入器通过、框架管线 rc=0 零 ❌）。
+# 契约：分派按**注册表成员**判断，注册即生效。
+_S5 = tempfile.mkdtemp(prefix="mw_t5_")
+atexit.register(shutil.rmtree, _S5, ignore_errors=True)
+os.makedirs(os.path.join(_S5, "src"))
+open(os.path.join(_S5, "src", "x.py"), "w").write("old = 1\n")
+_calls5 = []
+def _sentinel5(S, name, old, new, p, sc):
+    _calls5.append((name, old, new, sc))
+    return "CALLED"
+SM._INJECTORS_SRC["__dispatch_probe__"] = _sentinel5
+try:
+    r = SM.apply_mutant(_S5, "x.py", "old", "new", name="__dispatch_probe__")
+finally:
+    del SM._INJECTORS_SRC["__dispatch_probe__"]
+assert r == "CALLED", (
+    f"_INJECTORS_SRC 注册的注入器未被分派（r={r!r}）—— "
+    f"分派硬编码名字元组时，注册进表的注入器不生效但 apply 返回 True")
+assert _calls5 and _calls5[0][3] == "old = 1\n", _calls5
+print("PASS 5 injectors-src-dispatch-registry")
+
 print("\n全部通过")
