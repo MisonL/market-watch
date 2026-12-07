@@ -5202,12 +5202,12 @@ def _edge_load() -> dict:
 
 
 def _edge_save(d: dict) -> None:
+    # ⚠️ 权限口径（2026-12-07 变异基线实测）：原实现裸 `open(tmp,"w")` +
+    # `os.replace`，继承 umask 落 0644 —— [状态文件权限] 判「group/other
+    # 位」红。改走 `_atomic_write_json`：mkstemp 0600 + fsync + replace，
+    # 与 state/cache 其余缓存同一口径（目录也由它按 0700 建）。
     try:
-        os.makedirs(os.path.dirname(EDGE_PIN_FILE), exist_ok=True)
-        tmp = EDGE_PIN_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False)
-        os.replace(tmp, EDGE_PIN_FILE)
+        _atomic_write_json(EDGE_PIN_FILE, d)
     except Exception:
         pass          # 落盘失败不影响本轮，只是下次重启要重新抽签
 

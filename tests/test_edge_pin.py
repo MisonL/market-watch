@@ -173,5 +173,11 @@ _reset()
 M._edge_pick(HOST)
 _disk = json.load(open(M.EDGE_PIN_FILE, encoding="utf-8"))
 check(_disk[HOST]["cands"] == FAKE, "没落盘")
+# 10b. 权限口径（2026-12-07 变异基线实测）：裸 `open(tmp,"w")` 继承 umask
+# 落 0644，[状态文件权限] 判「group/other 位」红 —— 与 state/cache 其余
+# 缓存（0600）不一致，属纵深防御缺口。必须走 `_atomic_write_json`。
+check(os.stat(M.EDGE_PIN_FILE).st_mode & 0o077 == 0,
+      f"edge_pins.json 权限 {oct(os.stat(M.EDGE_PIN_FILE).st_mode & 0o777)} —— "
+      "钉住缓存必须不带 group/other 位（0600）")
 
 print(f"ALL PASS ({_ok} 断言)")

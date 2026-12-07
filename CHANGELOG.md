@@ -63,6 +63,11 @@
   `_ROUND_AI_MS` 必然非空，`budget-skip` 臂不可达，去掉误导性三元；
   重试被 <5s 守卫跳过时归因 `budget`、不写熔断（S1 P3 的 marker 消费
   块此前无测试，现由 11:59:36 场景钉住）。
+- `edge_pins.json` 落盘权限 0644 → **0600**（2026-12-07 重跑变异时的
+  基线闸门抓到）：`marketlib._edge_save()` 用裸 `open(tmp,"w")` 继承
+  umask，与 `state/cache` 其余缓存（0600）不一致，被 [状态文件权限]
+  判「group/other 位」红。改走 `_atomic_write_json`（mkstemp 0600 +
+  fsync + replace），`test_edge_pin.py` 补权限断言（先红后绿）。
 
 ### Added
 
