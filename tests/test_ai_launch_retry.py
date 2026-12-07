@@ -73,7 +73,13 @@ def _wd(*a, **k):
     return (0, _OK + "\n", "", False)
 
 
+# ⚠️ 桩墙钟（2026-12-07 S2 P2）：普通槽位纳入失效收缩后，slot="11:30"
+# 在每天 11:59:35–11:59:40 的收缩带里会把重试压到 <5s 而跳过，本文件
+# 三处断言会出现约 4 秒的每日假红窗口。固定 11:30:00（余量充足）。
 with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
+     patch.object(A.time, "localtime",
+                  return_value=A.time.struct_time(
+                      (2026, 12, 4, 11, 30, 0, 4, 338, 0))), \
      patch.object(A.M, "run_with_idle_watchdog", side_effect=_wd), \
      patch.object(A.time, "sleep", side_effect=_fake_sleep), \
      patch.object(A.M, "_AI_FAIL_FILE", os.path.join(os.environ["MW_DIR"], "f.json")):
@@ -90,6 +96,9 @@ with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
 # 连续失败 → 放弃但不熔断
 calls["n"] = 0
 with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
+     patch.object(A.time, "localtime",
+                  return_value=A.time.struct_time(
+                      (2026, 12, 4, 11, 30, 0, 4, 338, 0))), \
      patch.object(A.M, "run_with_idle_watchdog",
                   return_value=(None, "", "Popen 失败: [Errno 8] Exec format error", False)), \
      patch.object(A.time, "sleep", side_effect=_fake_sleep), \
@@ -112,6 +121,9 @@ def _wd_err(*a, **k):
 
 
 with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
+     patch.object(A.time, "localtime",
+                  return_value=A.time.struct_time(
+                      (2026, 12, 4, 11, 30, 0, 4, 338, 0))), \
      patch.object(A.M, "run_with_idle_watchdog", side_effect=_wd_err), \
      patch.object(A.time, "sleep", side_effect=_fake_sleep), \
      patch.object(A.M, "_AI_FAIL_FILE", os.path.join(os.environ["MW_DIR"], "f3.json")):
@@ -122,5 +134,37 @@ with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
           "重试返回 API Error 没有写熔断 —— 持续配额错误会每轮照烧两次")
 
 
+# 槽位收缩带里的启动重试被 <5s 守卫跳过 → 归因必须记 budget、不写熔断
+# （2026-12-07 S2 P3-1）：11:59:36 起跑首调 cap 只有 4s，首调 Popen 失败
+# 后重试再被墙钟收缩到 2s，`_invoke` 直接跳过返回 budget-exhausted 标记。
+# 若不消费该标记，会落进通用分支记 budget-skip 并熔断 10 分钟。
+calls["n"] = 0
+
+
+def _wd_fail(*a, **k):
+    calls["n"] += 1
+    return (None, "", "Popen 失败: Exec format error", False)
+
+
+with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
+     patch.object(A.time, "localtime",
+                  return_value=A.time.struct_time(
+                      (2026, 12, 4, 11, 59, 36, 4, 338, 0))), \
+     patch.object(A.M, "run_with_idle_watchdog", side_effect=_wd_fail), \
+     patch.object(A.time, "sleep", side_effect=_fake_sleep), \
+     patch.object(A.M, "_AI_FAIL_FILE", os.path.join(os.environ["MW_DIR"], "f4.json")):
+    A._ROUND_AI_MS[:] = []
+    A._ROUND_AI_STALL.clear()
+    out4 = A.ai_analyze("事实", [], "", slot="11:30")
+    check(out4 == "", f"收缩带重试被跳过后应返回空串，实际 {out4!r}")
+    check(calls["n"] == 1,
+          f"收缩带里重试仍被发起（看门狗被调 {calls['n']} 次）—— <5s 守卫失效")
+    check(A._ROUND_AI_STALL == ["budget"],
+          f"收缩带重试跳过的归因应为 ['budget']，实际 {A._ROUND_AI_STALL!r}"
+          f"（budget-skip = 标记没被 launch-retry 分支消费）")
+    check(not os.path.exists(A.M._AI_FAIL_FILE),
+          "收缩带重试跳过被写成了通道熔断 —— 预算跳过不是故障")
+    A._ROUND_AI_STALL.clear()
+
 assert bad == 0, f"{bad} 处不符合预期"
-print("ALL PASS (启动失败会重试；成功取到正文；不误写熔断)")
+print("ALL PASS (启动失败会重试；成功取到正文；不误写熔断；收缩带跳过归因 budget)")

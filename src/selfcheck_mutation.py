@@ -2,7 +2,7 @@
 """变异测试：量化 selfcheck.py 54 个检查项的整体判别力。
 
 对每个变异（对应真实历史缺陷类），注入到被测模块 → 跑沙箱自检 →
-看是否被抓住（rc≠0 或输出含 ❌）。漏网的就是检查项盲区。
+看是否被抓住（rc≠0 或输出里新冒出行首 ❌ 的失败行）。漏网的就是检查项盲区。
 """
 import os, re, signal, sys, shutil, subprocess, tempfile, time
 
@@ -6763,7 +6763,8 @@ def bad_sections(out):
         if (line.startswith("[") and line.rstrip().endswith("]")
                 and "  " not in s and len(s) < 60):
             cur = s
-        elif "❌" in line and cur:
+        elif "❌" in line and cur and s.startswith("❌"):
+            # 行首判据同 `_fail_lines`（2026-12-07）：散文引用 ❌ 不算失败。
             hit.add(cur)
     return hit
 
@@ -6816,6 +6817,15 @@ def _fail_lines(out, marker):
             _last_i = -1
             continue
         if marker in line and cur:
+            # ⚠️ 2026-12-07（P1 实测，基线闸门误判）：❌ 是**行首机器标记**，
+            # 判定必须只认 `strip()` 后以 ❌ 开头的行。自检 [投递结果] 段的
+            # ℹ️ 说明行正文写了「（设计内取舍，不置❌）」，按"行内出现"判定
+            # 时它被计成失败行、紧随其后的 ✅ 槽位投递行又被当成它的缩进
+            # 续行 —— 干净基线（rc=0）被判「❌ 行数=2」，整轮回归当场中止。
+            # 自检所有真失败行的格式都是 `  ❌ …`，生产模块也从不向自检
+            # 输出打印 ❌（全是注释/自家日志），行首判据不损失任何判别力。
+            if marker == "❌" and not s.startswith("❌"):
+                continue
             _t = " ".join(s.split())
             _t = _DUR_RE.sub("<时长>", _t)
             hit.add((cur, _t))
@@ -6830,6 +6840,16 @@ def _fail_lines(out, marker):
             # 允许连续多行续行：把索引前移，下一行仍可并入同一失败项
             _last_i = _i
     return hit
+
+
+def _n_fail_lines(out):
+    """输出里**真正的 ❌ 失败行数**（行首标记判据，见 `_fail_lines`）。
+
+    ⚠️ 2026-12-07：原各处用 `out.count("❌")`/`"❌" in out` 判"有没有失败
+    行"——散文引用（ℹ️ 结构缺段行的「不置❌」）会同时污染计数与
+    `silent_fail`（rc≠0 但打不出可定位 ❌ 的哨兵形同虚设）。
+    """
+    return sum(1 for _l in out.splitlines() if _l.strip().startswith("❌"))
 
 
 # 墙钟时长（分钟/小时/秒）—— 见 `_fail_lines` 的归一化说明。
@@ -6927,6 +6947,10 @@ def _first_fail_detail(out):
         if "❌" not in _l:
             continue
         _t = _l.strip()
+        # 行首判据（2026-12-07，同 `_fail_lines`）：ℹ️/✅ 行正文引用的 ❌
+        # 不是失败行，不能当「首条失败明细」。
+        if not _t.startswith("❌"):
+            continue
         if _t.startswith("❌") and ("处：" in _t or "项：" in _t):
             for _nxt in _ls[_i + 1:]:
                 if _nxt.strip():
@@ -7938,10 +7962,10 @@ def _run_one_mutant(_mut, _emit):
         got, hits, _why, _nbad, _nunv, _brc = _judge(rc, out)
         # ⚠️ "置位了却打不出 ❌" —— 结论行会报「有异常，见上」，但全文 0 个 ❌，
         # 读者 grep 不到任何东西。判据：rc≠0（有 ok_all=False 生效）但 0 个 ❌。
-        silent_fail = (rc != 0) and ("❌" not in out)
+        silent_fail = (rc != 0) and (not _n_fail_lines(out))
         if _mut is None:
             _emit(f"  {'✅空操作对照干净' if not got else '❌空操作对照被误判'}"
-                  f"  (rc={rc}, ❌数={out.count('❌')})")
+                  f"  (rc={rc}, ❌行={_n_fail_lines(out)})")
             # ⚠️ 污染诊断：把"相对基线新冒出来的行"逐条列给上层（2026-11-03）。
             # 没污染时为空；污染时这就是唯一能定位「哪一段在翻转」的证据。
             _diag = []
@@ -7956,7 +7980,7 @@ def _run_one_mutant(_mut, _emit):
                     "line": "\n   ".join(_diag) or None}
         tag = "✅抓住" if got else "❌漏网"
         mark = "  🔇静默失败" if silent_fail else ""
-        _emit(f"  {tag}  {name}  (rc={rc}, ❌数={out.count('❌')}, "
+        _emit(f"  {tag}  {name}  (rc={rc}, ❌行={_n_fail_lines(out)}, "
               f"段={','.join(sorted(hits)) or '—'}){mark}{_why}  [{desc}]")
         return {"name": name, "status": "caught" if got else "missed",
                 "hits": hits, "silent_fail": silent_fail}

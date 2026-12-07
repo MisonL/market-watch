@@ -5610,7 +5610,8 @@ def _main(ok_all):
                 ok_all = False
             else:
                 print("  ✅ ai_final_floor 收缩已知答案通过"
-                      "（summary 240 / 15:31 220 / 15:32 160）")
+                      "（summary 240 / 15:31 220 / 15:32 160 / "
+                      "10:31 普通槽位 189）")
         except Exception as _e_fe:
             _unverified[0] += 1
             print(f"  ⚠️  ai_final_floor 已知答案本轮未验证："
@@ -6079,10 +6080,18 @@ def _main(ok_all):
                 _saved_rt = (_A_rt.M._AI_FAIL_FILE,
                              _A_rt.M.run_with_idle_watchdog,
                              _A_rt.M.claude_bin,
-                             list(_A_rt._ROUND_AI_MS))
+                             list(_A_rt._ROUND_AI_MS),
+                             _A_rt.time.localtime)
                 _rt_path = os.path.join(DIR, "_sc_retry_probe.json")
                 _rt_calls = []
                 try:
+                    # ⚠️ 桩墙钟（2026-12-07 S2 P2 实测）：普通槽位失效收缩
+                    # 上线后，本探针在每天 09:34:35–09:34:40（约 4 秒）跑时，
+                    # 首调后的立即重试会被 <5s 守卫跳过 → 只数到 1 次调用、
+                    # 打印 ❌「没有立即重试」并 ok_all=False —— 生产自检的
+                    # 每日假告警窗口。固定到 09:25:30（收缩带外）。
+                    _A_rt.time.localtime = lambda *a: _A_rt.time.struct_time(
+                        (2026, 12, 4, 9, 25, 30, 4, 338, 0))
                     _A_rt.M._AI_FAIL_FILE = _rt_path
                     _A_rt.M.claude_bin = lambda: ("/bin/true", None)
                     _A_rt.M.run_with_idle_watchdog = (
@@ -6102,7 +6111,8 @@ def _main(ok_all):
                               f"（本次发起 {_rt_n} 次调用）")
                 finally:
                     (_A_rt.M._AI_FAIL_FILE, _A_rt.M.run_with_idle_watchdog,
-                     _A_rt.M.claude_bin, _rt_old) = _saved_rt
+                     _A_rt.M.claude_bin, _rt_old,
+                     _A_rt.time.localtime) = _saved_rt
                     _A_rt._ROUND_AI_MS.clear()
                     _A_rt._ROUND_AI_MS.extend(_rt_old)
                     _rm_probe(_rt_path)
@@ -18556,7 +18566,7 @@ def _main(ok_all):
             _sp_pct = (100.0 * _n_sp_dl / _n_ai_dl) if _n_ai_dl else 0.0
             print(f"  ℹ️  结构缺段：{_ddl_label} {_n_sp_dl}/{_n_ai_dl} 轮"
                   f"（{_sp_pct:.0f}%）—— 重写空产出时回退了首版，"
-                  f"消息比完整稿少一个必带段（设计内取舍，不置❌）")
+                  f"消息比完整稿少一个必带段（设计内取舍，不算失败）")
         elif _n_ai_dl:
             print(f"  ✅ 结构缺段：{_ddl_label} {_n_ai_dl} 轮推送均含完整必带段")
 
@@ -22062,12 +22072,19 @@ def _redact_hook_text(t, hook):
 
 
 def _current_run_fail_lines(out_path=None):
-    """返回**本轮**自检输出里所有含 ❌ 的行（已 strip）。
+    """返回**本轮**自检输出里的失败行（行首 ❌，已 strip）。
 
     ⚠️ 只看本轮（2026-11-05 抽自 `_alert_sig`）：`selfcheck.out` 是 launchd
     追加写的**跨轮累积**文件，从文件头扫会命中上一轮的旧缺陷。定位
     **最后一个**轮次标记行（`=== 盯盘系统自检 · … ===`），只取其后；
     找不到标记时退回全文（宁可粗一点）。
+
+    ⚠️ 判据是**行首** ❌ 而不是"行内出现"（2026-12-07 实测 P1）：
+    [投递结果] 段的 ℹ️ 说明行曾在正文里打出 ❌ 字形（"不置" 紧跟该
+    字形），按行内包含判定时它会被当成"首个失败"写进企微告警正文、
+    并参与去重指纹 —— 而 [投递结果] 段之后还有 [检查项可失败性] 等段，
+    槽位漏投的 ❌ 也排在该 ℹ️ 行之后，正好是最需要告警讲清楚的日子。
+    自检所有真失败行的格式都是 `  ❌ …`。
     """
     import re as _re_fl
     _p = out_path or p_log("selfcheck.out")
@@ -22081,7 +22098,7 @@ def _current_run_fail_lines(out_path=None):
     for _i, _l in enumerate(_all):
         if _mark.match(_l.strip()):
             _start = _i + 1
-    return [_l.strip() for _l in _all[_start:] if "❌" in _l]
+    return [_l.strip() for _l in _all[_start:] if _l.strip().startswith("❌")]
 
 
 def _alert_msg(rc, fail_lines=None):

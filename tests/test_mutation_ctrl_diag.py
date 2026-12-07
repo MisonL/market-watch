@@ -58,8 +58,11 @@ def _restore():
 
 
 # 1) 干净：输出与新基线一致 → clean / line=None
-r = _with(({("[甲]", "x ❌")}, {("[乙]", "y 未验证")}, 0),
-          (0, "[甲]\n x ❌\n[乙]\n y 未验证\n"))
+# ⚠️ 夹具用**行首 ❌** 的真实格式（2026-12-07 起失败行判据只认行首标记；
+# 旧夹具写的 " x ❌" 是行内简写，真实自检不会那么打，见
+# tests/test_fail_line_marker.py）。
+r = _with(({("[甲]", "❌ x")}, {("[乙]", "y 未验证")}, 0),
+          (0, "[甲]\n ❌ x\n[乙]\n y 未验证\n"))
 _restore()
 assert r["status"] == "clean", r
 assert r["line"] is None, r["line"]
@@ -67,7 +70,7 @@ print("PASS 1 clean-has-no-line")
 
 # 2) 污染（新增 ❌ 行）→ polluted，line 点名该段
 r = _with((set(), set(), 0),
-          (0, "[新坏段]\n 这行坏 ❌ 具体\n"))
+          (0, "[新坏段]\n ❌ 这行坏的具体内容\n"))
 _restore()
 assert r["status"] == "polluted", r
 assert r["line"] and "新坏段" in r["line"] and "新增 ❌" in r["line"], r["line"]

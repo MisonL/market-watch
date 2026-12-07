@@ -855,7 +855,9 @@ def _elapsed_ms(t0):
 # 归因要的是"这轮在 AI 上总共花了多久"，不是单次调用耗时。
 _ROUND_AI_MS: list[int] = []
 
-# **本轮收盘槽位首调的生效上限**（秒；单元素列表，同 `_ROUND_AI_MS` 写法）。
+# **本轮首调的生效上限**（秒；单元素列表，同 `_ROUND_AI_MS` 写法）。
+# 收盘槽位（失效前只压不抬）与普通槽位（2026-12-07 W1 P2 起的
+# 只压不抬收缩）共用：记下首调实得 cap，重试/重写取 min。
 # ⚠️ 2026-12-07 评审 P1：`ai_final_floor()` 在「剩余 ≤ 余量」时会回落到
 # 普通地板（为已过失效时刻的首调保留"赌快完成"的语义）。但重写
 # 发生在首调之后：15:34:00 首调 cap=40s，跑满 40s 后重写入参时钟已到
@@ -5774,9 +5776,11 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                             # 评审 S1 P3）：与主路径的标记消费同一契约 ——
                             # 记 budget、不写熔断。此前会落进下面的通用
                             # 分支，记错归因并写 10 分钟熔断。
-                            _stall_record(_se1, _to1,
-                                          "budget" if _ROUND_AI_MS
-                                          else "budget-skip")
+                            # ⚠️ 只可能是 "budget"（2026-12-07 S2 P3）：
+                            # 走到重试前 `_ROUND_AI_MS` 必然已非空（首调
+                            # 耗时已记录），"budget-skip" 臂不可达 —— 别
+                            # 写成三元让人误以为还有第二种归因。
+                            _stall_record(_se1, _to1, "budget")
                             return ""
                         if (_se1 or "").startswith("Popen 失败"):
                             # 仍是本机启动问题（二进制/权限/参数长度）——

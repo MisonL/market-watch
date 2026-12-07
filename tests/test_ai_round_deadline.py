@@ -28,8 +28,14 @@ def invoke(*args, **kw):
         seen_local.append(kw["total_limit"])
     return 0, reply, "", False
 
+# ⚠️ 桩墙钟（2026-12-07 S2 P2）：普通槽位纳入失效收缩后，slot="10:00"
+# 在每天 10:32:00–10:34:40 的收缩带里会把 160s 上限压小（甚至触发 <5s
+# 跳过），断言会出现约 2 分 39 秒的每日假红窗口。固定 10:00:00。
 with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
      patch.object(A.M, "run_with_idle_watchdog", side_effect=invoke), \
+     patch.object(A.time, "localtime",
+                  return_value=A.time.struct_time(
+                      (2026, 12, 4, 10, 0, 0, 4, 338, 0))), \
      patch.object(A.M, "_AI_FAIL_FILE", os.path.join(root, "breaker.json")):
     A._ROUND_DATA_MS = 40_000
     A._ROUND_AI_MS[:] = [50_000]
