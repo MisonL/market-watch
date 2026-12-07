@@ -6831,8 +6831,21 @@ def _fail_lines(out, marker):
             # 时它被计成失败行、紧随其后的 ✅ 槽位投递行又被当成它的缩进
             # 续行 —— 干净基线（rc=0）被判「❌ 行数=2」，整轮回归当场中止。
             # 自检所有真失败行的格式都是 `  ❌ …`，生产模块也从不向自检
-            # 输出打印 ❌（全是注释/自家日志），行首判据不损失任何判别力。
+            # 输出打印 ❌（全是注释/自家日志）。
             if marker == "❌" and not s.startswith("❌"):
+                # 散文 ❌（ℹ️ 行、明细正文的「不计 ❌」…）：不算**独立**
+                # 失败行，但**紧跟失败行的缩进续行**必须并入该失败项
+                # （2026-12-07 v4 实测：排除出独立行后又因原续行条件
+                # `marker not in line` 被排除出续行 → 明细文本从命中集合
+                # 消失，must_contain 假漏网 —— feeds-risk-flag-forged /
+                # feeds-risk-signal-dropped）。非邻接的散文行（如
+                # [投递结果] 的 ℹ️ 行）依旧完全不计。
+                if (_last_i == _i - 1 and line[:1].isspace() and s
+                        and not s.startswith("总体:")):
+                    _t = " ".join(s.split())
+                    _t = _DUR_RE.sub("<时长>", _t)
+                    hit.add((cur, _t))
+                    _last_i = _i
                 continue
             _t = " ".join(s.split())
             _t = _DUR_RE.sub("<时长>", _t)
