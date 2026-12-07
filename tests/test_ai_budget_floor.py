@@ -130,6 +130,14 @@ _orig_cb = M.claude_bin
 M.claude_bin = lambda: (sys.executable, "")
 _orig_exec = getattr(A, "CLI_BACKOFF_FILE", None)
 try:
+    # ⚠️ 桩掉墙钟（2026-12-07 W1 P2 配套）：普通槽位纳入失效收缩后，
+    # 默认 slot="14:30"（失效 15:00）在每天 14:55:40–15:00 的收缩带里
+    # 上限会被压到地板以下 -> ① 等断言出现约 4 分 20 秒的每日假红窗口。
+    # 固定 10:00:00：所有普通槽位余量充足、收缩不生效；收盘槽位用例
+    # 各自另有桩（保存/恢复的就是这里这个 lambda）。
+    _sv_t0 = A.time.localtime
+    A.time.localtime = lambda *a: time.struct_time(
+        (2026, 12, 4, 10, 0, 0, 4, 338, 0))
     # ---------- ① 取数越界 -> 拿地板 ----------
     _caps = _run_round(133000, [])
     # ⚠️ 空 `_caps` 有**两种**原因，必须分开报：
@@ -203,8 +211,8 @@ try:
     # 归因 exit（2026-10-27 同型缺陷）。用归因与熔断调用两路钉死。
     check(A._ROUND_AI_STALL == ["budget"],
           f"跳过调用的归因是 {A._ROUND_AI_STALL!r} —— 带 AI 已用时间的"
-          f"重写被挤掉必须记成 ['budget']（记 budget-skip 会被自检误归因"
-          f"到取数；空列表 = 标记没被消费方识别）")
+          f"重写被挤掉必须记成 ['budget']（budget-skip 的语义是「压根没"
+          f"发起」，混用会误导归因展示；空列表 = 标记没被消费方识别）")
     check(not _fail_calls,
           f"跳过调用写了 AI 熔断（ai_fail_set 被调 {len(_fail_calls)} 次）—— "
           f"预算主动跳过不是通道故障，写熔断会让后续 10 分钟全退模板")
@@ -212,6 +220,26 @@ try:
     check(not _caps3b2,
           f"同轮重写剩 4.9s 预算时仍启动了 CLI 调用：{_caps3b2!r} —— "
           f"阈值是 5s，4.9s 属于跳过侧（与 ③d 的 5.0s 构成边界对）")
+    check(not _fail_calls,
+          f"4.9s 探针也写了熔断（ai_fail_set 被调 {len(_fail_calls)} 次）—— "
+          f"跳过路径任何时候都不许写熔断")
+    A._ROUND_AI_STALL.clear()
+
+    # ---------- ③e budget-skip 臂的归因钉值（2026-12-07 S2 P3） ----------
+    # `_stall_record(..., "budget" if _ROUND_AI_MS else "budget-skip")` 的
+    # 空列表臂在地板生效时不可达（首调必被地板抬到 >=AI_MIN_CALL）；把
+    # 地板与整轮预算同时压小，构造出「首调就耗尽」，专测归因 token。
+    _sv_fl, _sv_bg = A.AI_MIN_CALL, A.AI_ROUND_BUDGET
+    try:
+        A.AI_MIN_CALL = 0.0
+        A.AI_ROUND_BUDGET = 100
+        A._ROUND_AI_STALL.clear()
+        _caps3e = _run_round(120000, [])
+        check(not _caps3e and A._ROUND_AI_STALL == ["budget-skip"],
+              f"首调即耗尽时应记 ['budget-skip'] 且不发起调用，实得 "
+              f"caps={_caps3e!r} stall={A._ROUND_AI_STALL!r}")
+    finally:
+        A.AI_MIN_CALL, A.AI_ROUND_BUDGET = _sv_fl, _sv_bg
     A._ROUND_AI_STALL.clear()
     _caps3c = _run_round(0, [234000])          # 剩 6s -> 允许
     _t3c = _caps3c[0] if _caps3c else None
@@ -409,6 +437,49 @@ try:
           f"cap=40s，第二次及以后不得再超过 40s（旧实现会放行普通地板，"
           f"越过 15:35 被整条丢弃）")
 
+    # ---------- ④l 普通槽位也按失效时刻收缩（2026-12-07 W1 P2 修复） ----------
+    # 复现案例：10:00 槽宽限尾 10:30:30 认领 + 取数 61s -> AI 10:31:31
+    # 起跑；旧行为给 220s 会跑到 10:35 之后被推送前复检整条丢弃，收缩后
+    # 上限 = (10:35 - 10:31:31) - 20s 余量 = 189s，恰好赶在失效前收口。
+    check(abs(A.ai_final_floor("10:00", _at(10, 31, 31)) - 189.0) < 0.5,
+          f"普通槽位 10:31:31 的收缩值实得 "
+          f"{A.ai_final_floor('10:00', _at(10, 31, 31))}s —— 应为 189s")
+    _sv_4l = A.time.localtime
+    try:
+        A.time.localtime = lambda *a: _at(10, 31, 31)
+        _caps4l = _run_round(61000, [], slot="10:00")
+    finally:
+        A.time.localtime = _sv_4l
+    _t4l = _caps4l[0] if _caps4l else None
+    check(_t4l is not None and abs(_t4l - 189.0) < 0.5,
+          f"普通槽位尾段首调上限 {_t4l}s —— 应被收缩到 189s"
+          f"（240-61=179 抬到地板 220，再压到 189）")
+    # 只压不抬：窗口充足时地板/算式原值保留（不被抬到 240）
+    _sv_4l2 = A.time.localtime
+    try:
+        A.time.localtime = lambda *a: _at(9, 25, 30)
+        _caps4l2 = _run_round(5000, [], slot="09:25")
+    finally:
+        A.time.localtime = _sv_4l2
+    _t4l2 = _caps4l2[0] if _caps4l2 else None
+    check(_t4l2 is not None and abs(_t4l2 - 235.0) < 0.5,
+          f"普通槽位余量充足时首调上限 {_t4l2}s —— 应为算式值 235s，"
+          f"只压不抬不许抬到 240s")
+    # 重写（后续调用）同样受收缩与首调上限双重约束：10:31:31 起跑拿
+    # 189s，墙钟推进到 10:33:40 后重试只能拿 80s（100-20）。
+    _seq4l = [_at(10, 31, 31)] + [_at(10, 33, 40)] * 50
+    _sv_4l3 = A.time.localtime
+    try:
+        A.time.localtime = lambda *a: (_seq4l.pop(0) if _seq4l
+                                       else _at(10, 33, 40))
+        _caps4l3 = _run_round(2000, [40000], slot="10:00")
+    finally:
+        A.time.localtime = _sv_4l3
+    check(len(_caps4l3) >= 2 and abs(_caps4l3[0] - 189.0) < 0.5
+          and all(c is not None and c <= 80.5 for c in _caps4l3[1:]),
+          f"普通槽位调用上限序列 {_caps4l3!r} —— 第一次应为 189s"
+          f"（10:31:31 收缩），后续重试应按 10:33:40 的收缩值 80s 封顶")
+
     # ---------- ⑤ 地板不越过整轮预算 ----------
     _caps5 = _run_round(500000, [])
     _t5 = _caps5[0] if _caps5 else None
@@ -419,6 +490,7 @@ finally:
     M.run_with_idle_watchdog = _orig_wd
     M.ai_fail_get, M.ai_fail_set = _orig_fail_get, _orig_fail_set
     M.claude_bin = _orig_cb
+    A.time.localtime = _sv_t0
     A._ROUND_AI_MS.clear()
     A._ROUND_DATA_MS = 0
 

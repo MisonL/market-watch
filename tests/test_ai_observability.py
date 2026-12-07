@@ -146,6 +146,17 @@ try:
           f"日志缺 effort 字段或取值不对（应为 effort {_eff_disp}），"
           f"实得 {lines[0][:160]!r} —— 「变慢」是模型换了还是思考强度"
           f"变了，日志里没有直接证据")
+    # ⚠️ 值敏感性（2026-12-07 S1 P3）：默认档就是 low，若日志值被写死
+    # "low"，默认环境下上面的断言仍绿。临时改档再打一次日志。
+    _sv_eff = M.AI_EFFORT
+    try:
+        M.AI_EFFORT = "high"
+        _lines_hi = _run(INIT + "\n" + ASSIST, "effort 高值")
+    finally:
+        M.AI_EFFORT = _sv_eff
+    check(bool(_lines_hi) and "effort high" in _lines_hi[0],
+          f"改档后日志没跟上（应含 'effort high'），实得 "
+          f"{(_lines_hi[0] if _lines_hi else '')[:160]!r} —— 日志值疑似被写死")
 
     # 取不到模型名时不得因此不打日志（降级成 CLI 默认）
     lines2 = _run(ASSIST, "text 模式")

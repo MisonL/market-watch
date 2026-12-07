@@ -976,17 +976,16 @@ AI_ROUND_BUDGET: float | None = 240
 #     200s 级调用能出正文，直接反证"≥180s 必然零产出"；
 #   · 慢日成功轮耗时 65/111/115/124/224s，右尾整体右移，180 按旧
 #     P75 口径已不覆盖当日真实成功区间。
-# 220 的边界：距收盘最终地板 240s 留 20s；整轮最坏 120(计费)+220=340s，
+# 220 的边界：距收盘最终地板 240s 留 20s；整轮最坏 120(计费)+220=340s
+# （**计费口径**；墙钟另计看门狗掐停延迟与收尾开销，实测 +2~22s），
 # 仍在收盘槽位已接受的 360s 最坏之内（见 AI_MIN_CALL_FINAL 注释）。
 # 代价是慢轮更容易吞掉一个 300s 调度 tick（约 5 分钟刷新延迟），按
-# "发模板比什么都不发好"的既有取舍接受。
-# ⚠️ 已知窄带（2026-12-07 评审 P3 留档）：`ai_final_floor` 的失效收缩
-# 只覆盖收盘三槽位，普通槽位没有。当「取数结束到槽位失效」的可用时间
-# 落在 (180s, 220s] 且 AI 实际跑过 180s 时，旧地板会在 180s 掐停、赶在
-# 失效前发出模板/部分产出；新地板下会跑满到 219s，推送前失效复查
-# （分钟粒度，>= 即丢）可能把整条丢弃 —— "发模板优于什么都不发"在这一
-# 窄带里被反转。触发条件苛刻（尾段认领 + 慢取数 + 慢 AI 同时成立），
-# 接受并留档；若日后观测到真实案例，考虑把普通槽位也纳入 shrink 家族。
+# "发模板比什么都不发好"的既有取舍接受。尾部「已临/已过失效」带的
+# 回落值也随普通地板变为 220s；该带交付与否取决于完成时刻、由推送前
+# 分钟粒度复检兜底，语义未变。
+# ⚠️ 曾留档的「普通槽位无失效收缩 → 尾段窄带可能由发模板反转为整条
+# 丢弃」已在同日评审（W1 P2）后修复：普通槽位也按距失效时刻收缩
+# （只压不抬，见应用层 elif 分支），该窄带不再存在。
 AI_MIN_CALL = 220.0
 
 # 收盘前汇总/收盘定局（`summary` / `15:00`）的地板。2026-12-04 实测：
@@ -1034,10 +1033,16 @@ def ai_final_floor(slot, now=None):
     低 effort 常在数秒内完成，仍可能赶在失效前送达；跑满地板则与
     模板同弃（复检按分钟粒度整条丢弃）。不为这段取消 AI（测试钉住
     该语义；2026-12-07 评审 P3 修正了旧注释「反正会被丢弃」的误导）。
+    ⚠️ 2026-12-07（评审 W1 P2）：收缩对**所有**带失效时刻的槽位生效
+    （`SLOT_VALID_UNTIL` 的普通槽位也纳入），不再只限收盘三槽位。普通
+    槽位在应用层**只压不抬**（不改地板/算式给出的值，只向下封顶）；
+    复现案例：10:00 槽宽限尾 10:30:30 认领 + 取数 61s + AI 211s =
+    10:35:02 越过失效被整条丢弃，旧 180s 地板本可在 10:34:31 收口送达。
+    收盘槽位维持原有双向对齐语义，见应用层分支。
     `now` 仅供测试注入（time.struct_time）；缺省用当前墙钟。
     """
     _fin = AI_MIN_CALL_FINAL
-    if slot in AI_FINAL_SLOTS:
+    if slot in SLOT_VALID_UNTIL:
         _vu = SLOT_VALID_UNTIL.get(slot)
         if _vu is not None:
             _n = now or time.localtime()
@@ -5379,6 +5384,31 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                              f"{_budget:.0f}s → 压到 {_fin:.0f}s"
                              f"（重写也不允许越过失效时刻与首调上限）")
                         _budget = _fin
+            elif slot in SLOT_VALID_UNTIL:
+                # 普通槽位（2026-12-07 评审 W1 P2）：同样按距失效时刻
+                # 收缩，但**只压不抬** —— 地板与「240-取数」算式的值原样
+                # 保留，仅在临近失效时向下封顶。只压的动机：普通槽位没有
+                # 「当日最后一条」语义，抬到 240 会把整轮最坏从 340s 拉回
+                # 360s，白增吞 tick 概率。
+                _fin = ai_final_floor(slot)
+                if not _ROUND_AI_MS:
+                    if _budget > _fin:
+                        _log(f"槽位 {slot}：AI 预算 {_budget:.0f}s → 压到 "
+                             f"{_fin:.0f}s（距失效时刻的剩余时间不足，"
+                             f"避免推送越过失效被整条丢弃）")
+                        _budget = _fin
+                    # 记下首调生效上限：重写不得被墙钟推进抬回去
+                    # （与收盘槽位同一机制，见 `_ROUND_AI_FIN` 的注释）。
+                    _ROUND_AI_FIN.clear()
+                    _ROUND_AI_FIN.append(_budget)
+                else:
+                    if _ROUND_AI_FIN and _fin > _ROUND_AI_FIN[0]:
+                        _fin = _ROUND_AI_FIN[0]
+                    if _budget > _fin:
+                        _log(f"槽位 {slot}：后续 AI 调用预算 {_budget:.0f}s "
+                             f"→ 压到 {_fin:.0f}s（不允许越过失效时刻与"
+                             f"首调上限）")
+                        _budget = _fin
             if _budget <= 0:
                 _log(f"本轮 AI 预算已耗尽（已用 {_used:.0f}s / "
                      f"预算 {AI_ROUND_BUDGET}s）—— 跳过本次调用，直接用模板")
@@ -5392,8 +5422,9 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # 阈值取 5s 而非 60s：收盘尾部 40s 级的重写是既定设计
             # （见 ai_final_floor 与 test_ai_budget_floor ④i），照常尝试。
             if _ROUND_AI_MS and _budget < 5.0:
-                _log(f"本轮剩余预算仅 {_budget:.1f}s（< 5s）—— 跳过重写/"
-                     f"补写调用：连 CLI 启动开销都不够，必然零产出")
+                _log(f"本次调用上限仅 {_budget:.1f}s（< 5s）—— 跳过重写/"
+                     f"补写调用：连 CLI 启动开销都不够，必然零产出"
+                     f"（上限可能来自槽位收缩，轮预算余额未必见底）")
                 return "", False, None, "[budget-exhausted 预算已耗尽]", 0.0
         else:
             # 不限制模式：`_budget` 保持 None，看门狗不做总时长终止。
@@ -5738,6 +5769,15 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                         M.ai_fail_set(time.time() + M.AI_COOLDOWN)
                         return ""
                     if not _o1:
+                        if "[budget-exhausted " in (_se1 or ""):
+                            # 重试被同轮预算或槽位收缩挤掉（2026-12-07
+                            # 评审 S1 P3）：与主路径的标记消费同一契约 ——
+                            # 记 budget、不写熔断。此前会落进下面的通用
+                            # 分支，记错归因并写 10 分钟熔断。
+                            _stall_record(_se1, _to1,
+                                          "budget" if _ROUND_AI_MS
+                                          else "budget-skip")
+                            return ""
                         if (_se1 or "").startswith("Popen 失败"):
                             # 仍是本机启动问题（二进制/权限/参数长度）——
                             # 与首次失败同判：不写熔断，留给排查。
