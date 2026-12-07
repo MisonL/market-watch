@@ -172,13 +172,17 @@ check(_floor >= 150,
 # 所以不再拿「不许跑过 300s」当理由（那在 220 下必然不成立）。策略是：
 # 普通地板 ≤225 且整轮**计费**最坏 ≤360s（= 收盘槽位已接受的绝对最坏
 # 120+240）。精确取值由 test_ai_budget_floor 的 220.0 钉值单独守。
-check(_floor <= 225 and M.DATA_BUDGET + float(_floor) <= 360.0,
+# ⚠️ 两条边界**分开报**（2026-12-07 W2 复审 P2）：合并成一条时
+# 任一失败都复用 360s 文案，floor=226 实得 346<360 —— 文案与失败谓词
+# 不符，误导排查方向。
+check(_floor <= 225,
+      f"AI 地板 {_floor}s 超过策略上界 225 —— 2026-12-07 按实际使用"
+      f"把上界从 200 放宽到 225（当日慢通道实测 224s 成功产出、预算 "
+      f"226s），再高会把「偶尔吞一个调度 tick」变成「稳定吞」")
+check(M.DATA_BUDGET + float(_floor) <= 360.0,
       f"AI 地板 {_floor}s 太高：整轮计费最坏 "
       f"{M.DATA_BUDGET + float(_floor):.0f}s 超过策略上限 360s"
-      f"（120+240，收盘槽位已接受的绝对最坏）—— 再高会把「偶尔吞一个"
-      f"调度 tick」变成「稳定吞」。2026-12-07 按实际使用把上界从 200 "
-      f"放宽到 225：当日慢通道实测 224s 成功产出（预算 226s），"
-      f"200-225 是真实成功区间；精确值由 test_ai_budget_floor 钉住")
+      f"（120+240，收盘槽位已接受的绝对最坏）")
 if _a.AI_ROUND_BUDGET is not None:
     check(_floor < float(_a.AI_ROUND_BUDGET),
           f"AI 地板 {_floor}s 不小于整轮预算 {_a.AI_ROUND_BUDGET}s —— "
