@@ -90,6 +90,62 @@ check(_i3 > 0,
       "取数越界时没有留痕 —— 一笔超支被悄悄抹掉，事后无从解释"
       "「为什么这轮 AI 预算比算出来的宽」")
 
+# ---------- ①b 行为级：封顶真的进了看门狗、超支真的留痕（2026-12-07 W2 P1） ----------
+# ⚠️ ①~③ 只查源码字符串 —— W2 实测反例：保留 `_d_bill` 与
+# `_used += _d_bill` 再补一笔 `_used += max(0, _d_used - _d_bill)`，把超支
+# 重新计入 AI，本文件原 15 个断言仍全绿。这里桩掉看门狗真跑 ai_analyze，
+# 直接看它拿到的 total_limit 与超支留痕日志。
+import time
+import analyze as _a
+_orig_wd = M.run_with_idle_watchdog
+_orig_fg, _orig_fs = M.ai_fail_get, M.ai_fail_set
+_orig_cb = M.claude_bin
+_orig_log = M.log
+# ⚠️ analyze 的 `_log` 是 `from marketlib import log as _log`（导入时绑定的
+# 函数对象），桩 `M.log` 拦不到它 —— 必须同时桩 `_a._log`。
+_orig_alog = _a._log
+_orig_lt = _a.time.localtime
+_caps_ov, _logs_ov = [], []
+try:
+    # 墙钟钉死：避免普通槽位收缩带（每天 14:55:40–15:00）把 60s 压小
+    _a.time.localtime = lambda *x: time.struct_time(
+        (2026, 12, 4, 10, 0, 0, 4, 338, 0))
+
+    def _fake_wd_ov(args, **kw):
+        _caps_ov.append(kw.get("total_limit"))
+        return (0, "", "", False)          # rc=0 空正文 -> 走断流重试
+
+    M.run_with_idle_watchdog = _fake_wd_ov
+    M.ai_fail_get = lambda: 0
+    M.ai_fail_set = lambda *a, **k: None
+    M.claude_bin = lambda: (sys.executable, "")
+    M.log = lambda m, tag="": _logs_ov.append(str(m))
+    _a._log = lambda m, tag="": _logs_ov.append(str(m))
+    _a._ROUND_AI_MS.clear()
+    _a._ROUND_AI_MS.append(60000)          # 本轮已用 AI 60s
+    _a._ROUND_DATA_MS = 133000             # 取数 133s（超自身预算 13s）
+    try:
+        _a.ai_analyze("【指数】x", [], "", slot="14:30")
+    finally:
+        _a._ROUND_AI_MS.clear()
+        _a._ROUND_DATA_MS = 0
+finally:
+    M.run_with_idle_watchdog = _orig_wd
+    M.ai_fail_get, M.ai_fail_set = _orig_fg, _orig_fs
+    M.claude_bin = _orig_cb
+    M.log = _orig_log
+    _a._log = _orig_alog
+    _a.time.localtime = _orig_lt
+_cap_ov = _caps_ov[0] if _caps_ov else None
+check(_cap_ov is not None and abs(_cap_ov - 60.0) < 0.5,
+      f"行为级：取数 133s（封顶计 120s）+ 已用 AI 60s 时看门狗上限是 "
+      f"{_cap_ov}s —— 应为 240-120-60=60s；47s 说明超支部分又被全额"
+      f"计入（min(133,120) 没生效）—— 正是本文件要防的二次扣减")
+check(any("超出自身预算" in _m for _m in _logs_ov),
+      f"行为级：取数越界（133>120）时日志里没有超支留痕 —— "
+      f"一笔超支被悄悄抹掉，事后无从解释「为什么这轮 AI 预算比算出来的宽」。"
+      f"实得日志 {_logs_ov!r}")
+
 # ---------- ④ 地板必须存在且量级合理 ----------
 # ⚠️ 这条是本项真正的价值：把「两个预算各自合理、相加却不可行」这个
 # **结构问题**变成一条可执行断言。
@@ -111,13 +167,18 @@ check(_floor is not None,
 check(_floor >= 150,
       f"AI 地板 {_floor}s 太低：AI 耗时 P50=88s、P70=152s、P80=222s，"
       f"低于 150s 等于没给")
-check(_floor <= 225,
-      f"AI 地板 {_floor}s 太高：慢取数轮整轮将跑过 300s 调度间隔"
-      f"（120+220=340s 已是接受口径，这里只防继续抬高），"
-      f"每次都吞掉下一轮（下一轮是新的、完整的数据，更值）。"
-      f"2026-12-07 按实际使用把上界从 200 放宽到 225：当日慢通道实测 "
-      f"224s 成功产出（预算 226s），200-225 是真实成功区间；再高会逼近"
-      f"收盘最终地板 240，整轮最坏也将超过已接受的 360s 口径")
+# ⚠️ 2026-12-07（评审 W2 P2）：这里守的是**策略边界**而不是精确值 ——
+# 当日已明确接受「慢取数轮整轮 340s、吞一个 300s 调度 tick」的取舍，
+# 所以不再拿「不许跑过 300s」当理由（那在 220 下必然不成立）。策略是：
+# 普通地板 ≤225 且整轮**计费**最坏 ≤360s（= 收盘槽位已接受的绝对最坏
+# 120+240）。精确取值由 test_ai_budget_floor 的 220.0 钉值单独守。
+check(_floor <= 225 and M.DATA_BUDGET + float(_floor) <= 360.0,
+      f"AI 地板 {_floor}s 太高：整轮计费最坏 "
+      f"{M.DATA_BUDGET + float(_floor):.0f}s 超过策略上限 360s"
+      f"（120+240，收盘槽位已接受的绝对最坏）—— 再高会把「偶尔吞一个"
+      f"调度 tick」变成「稳定吞」。2026-12-07 按实际使用把上界从 200 "
+      f"放宽到 225：当日慢通道实测 224s 成功产出（预算 226s），"
+      f"200-225 是真实成功区间；精确值由 test_ai_budget_floor 钉住")
 if _a.AI_ROUND_BUDGET is not None:
     check(_floor < float(_a.AI_ROUND_BUDGET),
           f"AI 地板 {_floor}s 不小于整轮预算 {_a.AI_ROUND_BUDGET}s —— "
