@@ -3710,6 +3710,31 @@ def _main(ok_all):
             print(f"  ✅ 永久封锁主机 {_perm} 排在候选末位（仍保留可试，由 cj 拦下）")
         else:
             print("  ✅ 当前无永久封锁主机")
+        # ⚠️ 夹具子检查（2026-12-07 全量变异实测）：上面这条活体判据只在
+        # `PERMANENTLY_DEAD` 非空时有判别力 —— 今天生产上它为空，变异体
+        # em-hosts-perm-unsorted（把永久封锁主机顶到首位）因此漏网。
+        # 这里临时把一台真实候选主机标成永久封锁，断言排序把它压到**末位**，
+        # 再恢复；任何环境下这条不变量都可验证（排序层必须判 PERMANENTLY_DEAD）。
+        _pd_saved = set(M.PERMANENTLY_DEAD)
+        try:
+            if not M.EM_HOSTS:
+                _unverified[0] += 1
+                print("  ⚠️  排序夹具跳过（EM_HOSTS 为空，本项未验证）")
+            else:
+                _fx = M._host_of(M.EM_HOSTS[0])
+                M.PERMANENTLY_DEAD.add(_fx)
+                _fx_ord = M._ordered_em_hosts()
+                _fx_last = M._host_of(_fx_ord[-1]) if _fx_ord else None
+                if _fx_last != _fx:
+                    _fx_first = M._host_of(_fx_ord[0]) if _fx_ord else None
+                    print(f"  ❌ 夹具：{_fx} 标成永久封锁后未排到末位"
+                          f"（首位 {_fx_first}）—— 排序层未判 PERMANENTLY_DEAD")
+                    ok_all = False
+                else:
+                    print(f"  ✅ 夹具：永久封锁主机 {_fx} 被排到候选末位")
+        finally:
+            M.PERMANENTLY_DEAD.clear()
+            M.PERMANENTLY_DEAD.update(_pd_saved)
         # ⚠️ 追加：**HTTPS 端点候选**（clist / trend / clist_available）里
         # 必须**完全不含**永久封锁主机（2026-10-23 加）。
         # 与上面那条不同：`EM_HOSTS` 允许保留（排序末位、由 cj 拦下），

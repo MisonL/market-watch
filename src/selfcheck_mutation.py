@@ -666,11 +666,17 @@ MUTANTS = [
      "alert 引入未定义函数调用"),
 
     # --- 跨模块调用参数个数：多传一个位置参数（[跨模块调用参数个数] 应抓）---
+    # ⚠️ 2026-12-07（全量变异实测漏网后更新）：`threshold()` 于 11-27
+    # （30d74a3）加入第三参 `cfg`，原来"3 参 → 超编"的前提失效 ——
+    # [跨模块参数个数] 检查按签名判定，正确地不再报（11-18 全绿那次
+    # 它还是 2 参签名，能抓住）。改成 4 参（真超编）恢复判别力，
+    # must_contain 同步为「传 4 个位置参数」。
     ("arity-mismatch",
      "alert.py",
      'M.threshold("fund_abs", 50)',
-     'M.threshold("fund_abs", 50, 99)',
-     "alert 调用 M.threshold 多传一个位置参数 → 运行期 TypeError"),
+     'M.threshold("fund_abs", 50, 99, 1)',
+     "alert 调用 M.threshold 多传两个位置参数（cfg 加入后 3 参已合法）"
+     " → [跨模块参数个数] 应报"),
 
     # --- 节假日表为空（[节假日表] 应抓）---
     # ⚠️ 不能用 `HOLIDAYS = ` 字面替换成 `()` —— 那会在原 dict 内容前
@@ -5335,7 +5341,7 @@ _MUST_EXTRA: dict[str, str] = {
     "advice-word-banned": "误拦 减仓",
     "agent-verdict-always-pending": "判据自测「非交易日、从来没跑过」得 pending，期望 missing —— `_agent_run_verdict` 的分支被改坏了",
     "ai-meta-multi-sep": "元说明块处理错误[多段分隔线",
-    "arity-mismatch": "marketlib.threshold() 传 3 个位置参数",
+    "arity-mismatch": "marketlib.threshold() 传 4 个位置参数",
     "audit-trail-stops": "执行流水**停写**",
     "baidu-silent-fail": "种失败形态未留痕",
     "claude-bin-missing": "claude_bin 重试行为异常：桩被调",
@@ -5358,7 +5364,9 @@ _MUST_EXTRA: dict[str, str] = {
     "dry-urgent-writes-empty-inflight": "dry 轮仍写了 state（",
     "dry-writes-empty-inflight": "hourly dry 轮销毁了盘上原有的 inflight 去重凭据 —— 现为",
     "dry-yield-leaves-retry": "让位块的 dry 轮仍写了 state（",
-    "em-hosts-perm-unsorted": "排在候选**首位** —— 排序层未判 PERMANENT",
+    # ⚠️ 2026-12-07：自检新增夹具子检查后，失败行走夹具分支（活体分支
+    # 在 PERMANENTLY_DEAD 为空的环境不触发）；锚定夹具的失败文案。
+    "em-hosts-perm-unsorted": "标成永久封锁后未排到末位",
     "esc-drop-quote": "—— 属性值可被闭合注",
     "ev-alias-drop": "处不一致（会导致面板查不到已触发的",
     "fc-fail-not-persisted": "冷却期内仍发起了",

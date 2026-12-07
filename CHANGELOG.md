@@ -68,6 +68,15 @@
   umask，与 `state/cache` 其余缓存（0600）不一致，被 [状态文件权限]
   判「group/other 位」红。改走 `_atomic_write_json`（mkstemp 0600 +
   fsync + replace），`test_edge_pin.py` 补权限断言（先红后绿）。
+- 变异回归两条漏网的根因修复（2026-12-07 全量实测，105 抓住时的 2 条）：
+  ① 自检 [行情主机排序] 的活体判据只在 `PERMANENTLY_DEAD` 非空时有
+  判别力（生产当前为空 → `em-hosts-perm-unsorted` 漏网），新增**夹具
+  子检查**：临时把一台真实候选标成永久封锁、断言被排到末位再恢复，
+  任何环境都有判别力；② `arity-mismatch` 变异体的 3 参替换前提被
+  11-27（30d74a3）给 `threshold()` 增加的 `cfg` 第三参合法化，
+  [跨模块参数个数] 正确地不再报（11-18 全绿时还是 2 参签名）——
+  替换更新为 4 参、must_contain 同步。两条均单条复跑 caught，
+  锚点完整性 413/29/0。
 
 ### Added
 
