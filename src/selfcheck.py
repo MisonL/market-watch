@@ -443,6 +443,57 @@ def _error_streak_verdict(n_err):
     return "fail" if n_err >= _ERR_ROUND_ALERT else "warn"
 
 
+# 成分股缓存「维护失效」判据的宽限（秒）：TTL 到期后允许的一天缓冲 ——
+# 覆盖「到期日恰逢周末/长假，warm 当日跳过或次日补跑」的边界。
+# 与 `_members_freshness_verdict` 配套，语义见其 docstring。
+_MEMBERS_GRACE_S = 86400
+
+
+def _members_freshness_verdict(n_files, n_expired, newest_age, ttl,
+                               td_since_newest):
+    """成分股缓存新鲜度 → empty / dead / partial / ok。
+
+    纯函数（判据与取值分离），供 [成分股缓存] 用构造值直接验证 ——
+    「TTL 到期仍没重拉」在沙箱里造不出来（缓存快照总是新鲜的）。
+
+    ⚠️ 为什么「最新一份 >3 天」不是维护失效（2026-12-08 生产假红）：
+    `hot.members()` 对 TTL（`MEMBERS_TTL=7 天`）内的缓存**直接命中，
+    不重拉也不重写**；每日 08:30 的 warm 只在缺失/临近 TTL 时才真正
+    发请求（`tools/warm_members.py._nontrading_skip` 的文档写明
+    「5 天内不必为空打一轮」）。于是健康系统的 mtime 是 **7 天锯齿**：
+    批量重拉只发生在 TTL 到期那天，按 3 天设红 = 每个周期的第 4–7 天
+    必然红。`[实测]` 2026-12-08 09:06：1047/1063 个文件停在 12-03
+    （全部在 TTL 内），[预热任务] 当晨 rc=0 成功，而告警报
+    「缓存最新一份已是 3.0 天前 —— 预热任务可能失效」。
+
+    真失效的唯一可观测形态：**连 TTL 到期重拉都没发生** —— 最新一份
+    超过 TTL + 1 天宽限（宽限覆盖「到期日恰逢周末/长假，warm 跳过或
+    次日补跑」的边界），且期间至少经过一个交易日（长假里无从重拉）。
+
+    · empty  : 一个文件都没有（预热从未成功/目录被清）—— 可行动故障
+    · dead   : 最新一份 > TTL+1 天 且 期间过了 ≥1 个交易日 —— 预热实际失效
+    · partial: 过半文件已过期、但最新一份未过宽限 —— 退化状态（记未验证）
+    · ok     : 其余（含 TTL 锯齿内的正常 mtime、脏输入）
+    """
+    # 脏输入一律 ok：判不了就不报，宁可漏判也不误报
+    # （与 `_error_streak_verdict` 同一口径）。
+    if not isinstance(n_files, int) or not isinstance(ttl, (int, float)):
+        return "ok"
+    if n_files <= 0:
+        return "empty"
+    try:
+        _e = int(n_expired or 0)
+    except (TypeError, ValueError):
+        _e = 0
+    if (isinstance(newest_age, (int, float))
+            and newest_age > float(ttl) + _MEMBERS_GRACE_S
+            and (td_since_newest is None or td_since_newest >= 1)):
+        return "dead"
+    if _e > n_files // 2:
+        return "partial"
+    return "ok"
+
+
 def _delivery_day_pick(rows, today):
     """选 [投递结果] 统计的「报告日」：当日有真调 AI 轮次就用当日，否则
     用最近一个有 AI 轮次的更早日期（2026-12-03）。
@@ -7999,8 +8050,10 @@ def _main(ok_all):
     # 冷启动 / 7 天 TTL 到期后填不满，热点榜先以子集运行（推送会标
     # 「成分股未取全，N 个板块未参与排序」）。本机由 launchd
     # `com.mison.marketwarm` 每日 08:30 跑 tools/warm_members.py 维护。
-    # 这里只报告新鲜度、不置红：缓存空/过半过期是**维护提示**，
-    # 不是行情故障（行情仍在，只是名次是子集）。
+    # ⚠️ 判据口径（2026-12-08 修，见 `_members_freshness_verdict` 的
+    # docstring）：TTL 内的 mtime 是**正常锯齿**（warm 对未过期缓存
+    # 直接命中、不重写），只有「缓存为空」与「超过 TTL+1 天仍未重拉」
+    # 两种形态是可行动的维护故障、置红；过半过期是退化提示（记未验证）。
     try:
         _memdir = os.path.join(CACHE_DIR, "members")
         _mfs = []
@@ -8024,33 +8077,91 @@ def _main(ok_all):
                        if _newest_mtime is not None else None)
         _td_since_mem = (_trading_days_between(_newest_mtime, _nowm)
                          if _newest_mtime is not None else None)
-        if not _mfs:
+        _mfv = _members_freshness_verdict(
+            len(_mfs), len(_exp), _newest_age, _mem_ttl, _td_since_mem)
+        if _mfv == "empty":
             # 空缓存 = 预热从未成功或目录被清：热点榜只能按子集运行。
             # 这是**可行动**的维护故障，置红（rc=1 → webhook），不能只
             # 打 ⚠️ —— 否则 warm 任务某天失效永远没人知道（审查 P1）。
             print("  ❌ 成分股缓存为空 —— 热点榜会以子集运行；"
                   "跑 `python3 tools/warm_members.py` 预热")
             ok_all = False
-        elif (_newest_age is not None and _newest_age > 3 * 86400
-              and (_td_since_mem is None or _td_since_mem >= 1)):
-            # 每日 08:30 都会跑 warm；最新一份超过 3 天说明维护任务已失效。
-            print(f"  ❌ 成分股缓存最新一份已是 "
-                  f"{_newest_age / 86400:.1f} 天前 —— 预热任务可能失效；"
+        elif _mfv == "dead":
+            print(f"  ❌ 成分股缓存最新一份已是 {_newest_age / 86400:.1f} 天"
+                  f"（> TTL {_mem_ttl / 86400:.0f} 天 + 1 天宽限）—— "
+                  f"连 TTL 到期重拉都没发生，预热任务实际失效；"
                   f"跑 `python3 tools/warm_members.py`")
             ok_all = False
-        elif len(_exp) > len(_mfs) // 2:
+        elif _mfv == "partial":
             _unverified[0] += 1
             print(f"  ⚠️  成分股缓存 {len(_exp)}/{len(_mfs)} 已过期"
                   f"（>{_mem_ttl / 86400:.0f} 天，本项未验证）—— "
                   f"热点榜会以子集运行；跑 `python3 tools/warm_members.py`")
         else:
-            _ageh = (_nowm - max(os.path.getmtime(p) for p in _mfs)) / 3600
+            _ageh = (_nowm - _newest_mtime) / 3600
             print(f"  ✅ 成分股缓存 {len(_mfs)} 个，过期 {len(_exp)} 个"
-                  f"（最新 {_ageh:.0f}h 前）")
+                  f"（最新 {_ageh:.0f}h 前；TTL "
+                  f"{_mem_ttl / 86400:.0f} 天内不重拉属正常锯齿）")
     except Exception as _e_mem:
         _unverified[0] += 1
         print(f"  ⚠️  成分股缓存检查异常（本项未验证）: "
               f"{type(_e_mem).__name__}: {_e_mem}")
+
+    # 11.43b) 成分股缓存判据的**判别力自检** —— 纯函数喂构造值
+    #
+    # ⚠️ 为什么必须单独测：2026-12-08 的告警假红（「最新一份 3.0 天前
+    # ⇒ 预热失效」，而 warm 当晨 rc=0）出在判据口径、不在数据。沙箱里
+    # 缓存快照总是新鲜的，「TTL 到期仍没重拉」造不出来 —— 与
+    # [吞槽位归因] 同型：判据抽纯函数、构造值直接喂，才让它进射程。
+    print("\n[成分股缓存判据]")
+    try:
+        _mv_cases = [
+            # (说明, n_files, n_expired, newest_age, ttl, td_since, 期望)
+            ("12-08 生产实测：最新 3.0 天、TTL 7 天（正常锯齿）",
+             1063, 0, 3.03 * 86400, 7 * 86400, 1, "ok"),
+            ("锯齿高点：6.9 天（TTL 内）",
+             1000, 0, 6.9 * 86400, 7 * 86400, 1, "ok"),
+            ("TTL+1 天宽限内：7.5 天、过半过期",
+             1000, 900, 7.5 * 86400, 7 * 86400, 2, "partial"),
+            ("超过 TTL+1：8.2 天且过了交易日",
+             1000, 1000, 8.2 * 86400, 7 * 86400, 1, "dead"),
+            ("长假边界：超 TTL 但 0 个交易日（无从重拉）",
+             1000, 1000, 9 * 86400, 7 * 86400, 0, "partial"),
+            ("空缓存", 0, 0, None, 7 * 86400, 0, "empty"),
+            ("脏输入（None/字符串）", None, "x", "y", "z", None, "ok"),
+        ]
+        _mv_bad = []
+        for _mn, _mnf, _mne, _mna, _mnt, _mtd, _mexp in _mv_cases:
+            _mgot = _members_freshness_verdict(_mnf, _mne, _mna, _mnt, _mtd)
+            if _mgot != _mexp:
+                _mv_bad.append(f"{_mn}: 得 {_mgot!r}，期望 {_mexp!r}")
+        # 接线断言：判据必须真的接进 [成分股缓存]（判据在、调用没接上
+        # 的话上面用例全绿而生产仍按老规则报）。AST 找调用点。
+        try:
+            import ast as _ast_mv
+            _mv_src = open(os.path.abspath(__file__), encoding="utf-8").read()
+            _mv_calls = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
+                         if isinstance(n, _ast_mv.Call)
+                         and isinstance(n.func, _ast_mv.Name)
+                         and n.func.id == "_members_freshness_verdict"]
+            if len(_mv_calls) < 2:
+                _mv_bad.append(
+                    f"源码里 `_members_freshness_verdict` 的调用点只有 "
+                    f"{len(_mv_calls)} 处 —— 判据没接进 [成分股缓存]")
+        except Exception as _emv:
+            _mv_bad.append(f"接线断言无法解析自身源码: {_emv}")
+        if _mv_bad:
+            for _mb in _mv_bad:
+                print(f"  ❌ 成分股缓存判据错: {_mb}")
+            ok_all = False
+        else:
+            print(f"  ✅ {len(_mv_cases)} 种构造值判定正确"
+                  f"（锯齿/TTL 宽限/长假/空/脏数据）+ 接线在位")
+    except Exception as _e_mv:
+        _unverified[0] += 1
+        print(f"  ❌ 成分股缓存判据自检异常（本项未生效）: "
+              f"{type(_e_mv).__name__}: {_e_mv}")
+        ok_all = False
 
     # 11.44) 预热任务状态：每次完整运行的 rc + 时间。
     print("\n[预热任务]")
@@ -11371,6 +11482,15 @@ def _main(ok_all):
         def _sens22(_f):
             """这个文件该不该是 600。"""
             _b = os.path.basename(_f)
+            # ⚠️ 2026-12-08：`.git/` 是版本库自身的元数据（含 Orca 的
+            # checkpoint 索引，由 git/Orca 按 644 创建），不是本系统的
+            # 状态文件 —— 本判据守的是**我们自己代码的 umask 缺陷**。
+            # `[实测]` 12-08 告警：`.git/orca-checkpoint-indexes/<id>/
+            # meta.json 0644` 把 [状态文件权限] 打成红，而 `.market-watch/`
+            # 本身是 700、无实际暴露面。按顶层路径分量豁免整个 `.git/`。
+            if (os.path.relpath(_f, DIR).replace(os.sep, "/").split("/")[0]
+                    == ".git"):
+                return False
             if _b == ".DS_Store":
                 return False                       # macOS 目录杂项，含的是文件名
             if _b.endswith((".py", ".pyc")):
@@ -11453,6 +11573,9 @@ def _main(ok_all):
                 (os.path.join(DIR, "conf", "plan.example.md"), False),
                 (os.path.join(DIR, "agent", "CLAUDE.md"), False),
                 (os.path.join(DIR, "agent", "private", "CLAUDE.md"), True),
+                (os.path.join(DIR, ".git", "orca-checkpoint-indexes",
+                              "8d80fe12a512", "meta.json"), False),
+                (os.path.join(DIR, ".git", "config"), False),
                 (os.path.join(DIR, "plan.md"), True)):
             if _sens22(_syn_md) != _want_md:
                 _bad22.append(f"敏感 .md 分类错误: {_syn_md} "

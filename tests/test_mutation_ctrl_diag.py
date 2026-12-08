@@ -117,4 +117,20 @@ assert r == "CALLED", (
 assert _calls5 and _calls5[0][3] == "old = 1\n", _calls5
 print("PASS 5 injectors-src-dispatch-registry")
 
+# 6) 注入器两张表与变异体名单的一致性（2026-12-08 独立评审 P3）
+# 与本次根因同型：`_INJECTORS_SRC` 的注册曾因分派硬编码而静默失效。
+# 这里锁住三条不变量：名单无重名；同一名字不得同时出现在两张注入器表
+# （`_INJECTORS` 先查，会把 `_INJECTORS_SRC` 的注册吞掉）；注册不得有
+# 名单里不存在的孤儿（改名后忘删注册 = 一段永不执行的死代码）。
+_names6 = [m[0] for m in SM.MUTANTS]
+assert len(_names6) == len(set(_names6)), "变异体名单有重名"
+_overlap6 = set(SM._INJECTORS) & set(SM._INJECTORS_SRC)
+assert not _overlap6, (
+    f"同一名字同时注册 _INJECTORS 与 _INJECTORS_SRC: {sorted(_overlap6)}"
+    f" —— _INJECTORS 先查，后者会静默失效")
+_orphan6 = (set(SM._INJECTORS) | set(SM._INJECTORS_SRC)) - set(_names6)
+assert not _orphan6, (
+    f"注入器表里注册了 MUTANTS 名单中不存在的名字: {sorted(_orphan6)}")
+print("PASS 6 injector-tables-consistent")
+
 print("\n全部通过")

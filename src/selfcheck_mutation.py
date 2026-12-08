@@ -4917,6 +4917,25 @@ MUTANTS = [
      " hstech_down，连报两条假 ❌ 并把自检 rc 抬成 1（变异基线变红、回归被阻塞）",
      "plan.md 写 3.4"),
 
+    # --- 成分股缓存维护失效判据（2026-12-08 告警假红修复后补的覆盖）---
+    # 该段此前是**零覆盖段**：判据只在真实缓存过期时才有异常形态，沙箱
+    # 快照造不出来。修假红时把判据抽成 `_members_freshness_verdict` 纯
+    # 函数并加了构造值自检块（[成分股缓存判据]），本变异体就有射程了。
+    ("members-freshness-dead-branch-always-ok",
+     "selfcheck.py",
+     '    if (isinstance(newest_age, (int, float))\n'
+     '            and newest_age > float(ttl) + _MEMBERS_GRACE_S\n'
+     '            and (td_since_newest is None or td_since_newest >= 1)):\n'
+     '        return "dead"',
+     '    if (isinstance(newest_age, (int, float))\n'
+     '            and newest_age > float(ttl) + _MEMBERS_GRACE_S\n'
+     '            and (td_since_newest is None or td_since_newest >= 1)):\n'
+     '        return "ok"   # 注入：维护失效判据失效，预热真挂了也不置红',
+     "[成分股缓存] dead 分支改 ok → 「超过 TTL+1 天仍未重拉」不再置红，"
+     "预热任务真失效时自检只报 ✅/⚠️（与 2026-12-08 之前对维护失效"
+     "无感知的盲区同型）",
+     "成分股缓存判据错: 超过 TTL+1"),
+
     # --- 占位剔除余段头（2026-11-20，实推缺陷）---
     # 生产 5 条推送里出现过光秃秃的 `**热点**` 段头、下面空无一字。
     # 判据在 selfcheck 的 [占位剔除余段头]（删得掉 + 不误伤 两头都测）。
@@ -7172,7 +7191,19 @@ def _inj_planmd_pct_read_as_threshold(S, name, old, new, p, sc):
     """
     if old not in sc:
         return False
-    open(p, "w").write(sc.replace(old, new, 1))
+    # 与通用逐字替换路径同一守卫（2026-12-08 独立评审 P3）：非唯一锚只替
+    # 第一处会造出"半血"缺陷 —— 判据若恰好由未变异那半边驱动，结果就是
+    # 假漏网，排查方向被引到判据身上。特殊注入器不能比通用路径更松。
+    if sc.count(old) != 1:
+        return False
+    _new_sc = sc.replace(old, new, 1)
+    # 同样不放过语法坏掉的替换串：让它伪装成被测系统异常是最坏结局。
+    try:
+        import ast as _ast_pp
+        _ast_pp.parse(_new_sc)
+    except SyntaxError:
+        return False
+    open(p, "w").write(_new_sc)
     _pp = os.path.join(S, "conf", "plan.md")
     try:
         _ps = open(_pp, encoding="utf-8").read()
