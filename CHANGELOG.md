@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2026-12-08]
+
 ### Changed
 
 - AI 单轮预算地板按实际使用从 180s 上调到 **220s**（`AI_MIN_CALL`）。
