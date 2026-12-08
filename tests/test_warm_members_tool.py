@@ -230,3 +230,19 @@ check("_MAINT_LOGS" in _used,
       "删掉一行没人发现")
 
 print(f"ALL PASS ({_ok} 断言)")
+
+# ⑨ 代理解析语义（2026-12-08 Codex 评审 P2）：与 marketlib 同口径 ——
+# MW_PROXY 出现即优先（空串 = 显式清空并覆盖 config.json），未设置才读
+# config。原实现 `env or cfg` 会让空串回落 config，与 collect/analyze
+# 的语义分叉。
+check(WM._pick_proxy(None, {"proxy": "http://p:1"}) == "http://p:1",
+      "未设置 MW_PROXY 时应读 config.json 的 proxy")
+check(WM._pick_proxy("", {"proxy": "http://p:1"}) == "",
+      "MW_PROXY 为空串 = 显式清空，不得回落 config（与 collect/analyze 同口径）")
+check(WM._pick_proxy("  http://q:2  ", {"proxy": "x"}) == "http://q:2",
+      "MW_PROXY 有值时优先并 strip")
+check(WM._pick_proxy(None, None) == "" and WM._pick_proxy(None, {}) == ""
+      and WM._pick_proxy(123, {}) == "",
+      "缺 config / 脏值一律空串（不伪造代理）")
+
+print(f"ALL PASS (预热工具 {_ok} 个断言)")

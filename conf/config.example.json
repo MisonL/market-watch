@@ -5,7 +5,7 @@
  "_note_4": "  · 保护时段在 marketlib.TH['guard_*']（开盘/午间/尾盘）",
  "_note_5": "  · 真正可调的阈值在 sectors.json 的 thresholds（改了立即生效，无需重启）",
  "_note_6": "保留这些字段仅为兼容旧版本读取，删除亦可（无代码引用）。",
- "_note_7": "本文件是**模板**。复制为 config.json 后填入你自己的 webhook，并把权限设为 600。",
+ "_note_7": "本文件是**模板**。复制为 config.json 后填入你自己的 webhook；建议权限 600（容器部署要同时对齐文件属主与容器 UID，见 README「文件权限」一节）。",
  "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REPLACE_WITH_YOUR_KEY",
  "poll_seconds": 300,
  "market_open": "09:30",

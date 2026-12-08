@@ -494,6 +494,142 @@ def _members_freshness_verdict(n_files, n_expired, newest_age, ttl,
     return "ok"
 
 
+# 预热状态文件存在但读不出/形状坏 —— 与「文件不存在」是两件事
+# （2026-12-08 评审 P3）：文件不存在 = 从未跑过（全新部署，可以灰）；
+# 损坏/不可读 = 曾经跑过、状态丢了，不能当成"还没跑"静默掉。
+_WARM_STATUS_CORRUPT = object()
+
+
+def _warm_proxy_unconfigured(warm_payload):
+    """状态是否来自「本部署未配置代理」这一**部署形态**。
+
+    warm 只走代理（`tools/warm_members.py` 的设计：不拿本机 IP 空撞
+    东财），无代理时它 rc=2、reason="proxy not configured"。容器/新用户
+    没配代理是部署形态而非故障 —— 与可选能力缺失同口径记 ℹ️；
+    有代理但坏了（reason 是别的）仍必须置红。
+    """
+    if not isinstance(warm_payload, dict):
+        return False
+    try:
+        return (int(warm_payload.get("rc")) == 2
+                and str(warm_payload.get("reason") or "")
+                == "proxy not configured")
+    except (TypeError, ValueError):
+        return False
+
+
+def _empty_cache_verdict(warm_payload):
+    """缓存为空时该报什么：fault / unprovisioned / fresh。
+
+    ⚠️ 为什么空缓存不一律置红（2026-12-08，Docker 首跑实测）：容器/全新
+    部署里 warm 与自检同为 RunAtLoad，**首轮自检先到**是常态 —— 此时
+    warm 还在跑第一轮（要几分钟），缓存目录当然是空的。原判据把它报成
+    ❌「预热从未成功」，新用户的第一条告警就是假红。
+    生产上 warm 每天跑、状态文件恒在：空缓存 + **有完成记录** = 真故障
+    （目录被清 / warm 假成功），仍然置红。
+
+    · fault         —— 有完成记录（或状态损坏）却还是空：真故障
+    · unprovisioned —— 状态说明「未配置代理」，预热在本部署无法运行：
+                       部署形态（ℹ️），配代理后自动恢复
+    · fresh         —— 没有任何记录：首轮还没跑完（⚠️ 未验证）
+    """
+    if isinstance(warm_payload, dict):
+        if _warm_proxy_unconfigured(warm_payload):
+            return "unprovisioned"
+        return "fault"
+    if warm_payload is _WARM_STATUS_CORRUPT:
+        return "fault"
+    return "fresh"
+
+
+def _warm_status_payload():
+    """读预热任务状态文件。三种结果可区分：
+
+    · dict                —— 正常读到的状态
+    · None                —— 文件不存在（从未完整运行过）
+    · _WARM_STATUS_CORRUPT —— 存在但不可读/坏形状（状态丢失，不是"没跑过"）
+
+    供 [成分股缓存]（空缓存归因）与 [预热任务] 共用，避免两处各自
+    解析、口径漂移。
+    """
+    import json as _json_wsp
+    try:
+        with open(p_cache("marketwarm-status.json"), encoding="utf-8") as _f:
+            _p = _json_wsp.load(_f)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return _WARM_STATUS_CORRUPT
+    return _p if isinstance(_p, dict) else _WARM_STATUS_CORRUPT
+
+
+def _members_cache_present():
+    """成分股缓存目录里是否有文件：空/目录不存在 → False；读不了 → None。
+
+    供 [预热任务] 区分「从未预热过」（无代理 = 部署形态，可放行）与
+    「预热过、后来代理被移除」（真故障，必须置红）—— 见
+    `_warm_status_verdict` 的 members_present 参数。
+    """
+    try:
+        _d = os.path.join(CACHE_DIR, "members")
+        return any(_f.endswith(".json") for _f in os.listdir(_d))
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return None
+
+
+def _opt_cap_verdict(present, evidence):
+    """可选能力（云端兜底 CLI / AI CLI）缺失时 → ok / red / info。
+
+    ⚠️ 为什么不是「缺了就红」（2026-12-08，Docker 首跑实测）：容器/新用户
+    从没装过 firecrawl / keenable / claude CLI，缺失是**部署形态**而不是
+    故障 —— 与同段「未配置代理 → ℹ️ 跳过该层」同级，不该让 rc=1 和
+    每日告警从第一天起就常亮。
+    但本机**有使用痕迹**（firecrawl 失败记录、keenable 用量文件、
+    ~/.claude、ANTHROPIC_API_KEY）却缺失时，正是 2026-10-23 nvm 升级把
+    firecrawl 路径整个带走的那类事故形态 —— 必须置红，不能静默降级。
+    """
+    if present:
+        return "ok"
+    if evidence:
+        return "red"
+    return "info"
+
+
+def _opt_cap_evidence(kind):
+    """`kind` 能力在本机的「曾部署」证据（决定缺失时红还是灰）。
+
+    判不了（异常）一律按「有证据」处理 —— 宁可维持置红，不可静默降级。
+    """
+    try:
+        if kind == "firecrawl":
+            if os.environ.get("FIRECRAWL_API_KEY"):
+                return True
+            # CLI 自己的凭据配置目录（有它 = 本机配置过/用过该工具；
+            # 2026-12-08 Codex 评审 P1：凭据常驻这里而非环境变量）
+            if os.path.exists(os.path.expanduser(
+                    "~/Library/Application Support/firecrawl-cli")):
+                return True
+            if os.path.exists(os.path.expanduser("~/.config/firecrawl-cli")):
+                return True
+            import marketlib as _M_ev
+            _ff = getattr(_M_ev, "_FC_FAIL_FILE", "")
+            # 失败记录或成功标记 —— `_fc_ok` 成功后也会落盘（含 ok_ts），
+            # 文件存在即"真实调用过"（2026-12-08 起）。
+            return bool(_ff) and os.path.exists(_ff)
+        if kind == "keenable":
+            import marketlib as _M_ev2
+            _uf = getattr(_M_ev2, "_KC_USAGE_FILE", "")
+            return bool(_uf) and os.path.exists(_uf)
+        if kind == "claude":
+            return (os.path.isdir(os.path.expanduser("~/.claude"))
+                    or bool(os.environ.get("ANTHROPIC_API_KEY")))
+    except Exception:
+        return True
+    return False
+
+
 def _delivery_day_pick(rows, today):
     """选 [投递结果] 统计的「报告日」：当日有真调 AI 轮次就用当日，否则
     用最近一个有 AI 轮次的更早日期（2026-12-03）。
@@ -579,12 +715,12 @@ def _trading_days_between(ts_start, ts_end, cap=60):
 
 
 def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
-                         trading_days_elapsed=None):
-    """返回 `(state, message)`；state ∈ ok / fail / unverified。
+                         trading_days_elapsed=None, members_present=None):
+    """返回 `(state, message)`；state ∈ ok / fail / skip / unverified。
 
     判据顺序：先判“有没有可用状态”（缺文件/坏形状 -> unverified，不伪造
-    失败），再判时间（>36h 且期间有交易日 -> 任务未运行/睡眠错过；期间
-    全是非交易日则不算失败），最后判 rc。
+    失败），再判部署形态（未配置代理），再判时间（>36h 且期间有交易日
+    -> 任务未运行/睡眠错过；期间全是非交易日则不算失败），最后判 rc。
     """
     if not isinstance(payload, dict):
         return ("unverified", "预热任务尚无状态记录（下次完整运行后生效）")
@@ -596,6 +732,20 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
     _age = _now - _ts
     if _age < -300:
         return ("unverified", f"预热状态时间戳在未来（{-_age:.0f}s）")
+    # 部署形态先于 rc 判：无代理时 warm 只走代理、必然 rc=2 ——
+    # 容器/新用户没配代理是部署形态（ℹ️），不是故障。
+    # ⚠️ 但成分股缓存**非空**说明预热曾经工作过：此时代理消失是
+    # **配置被移除**（真故障，缓存吃完 TTL 后热点榜退化为子集），
+    # 必须置红。members_present=None（判不了）按保守方向置红。
+    # reason 精确匹配 "proxy not configured"（warm 的落盘口径），
+    # 其余 rc≠0（含代理配置了但坏了）照旧置红。
+    if _warm_proxy_unconfigured(payload):
+        if members_present is False:
+            return ("skip", "未配置代理 —— 预热只走代理（不拿本机 IP 空撞"
+                            "东财），本部署无预热能力（部署形态，非故障）")
+        return ("fail", "未配置代理，但成分股缓存非空/不可判 —— 代理配置"
+                        "被移除后预热已停（缓存吃完 TTL 后热点榜退化为"
+                        "子集）；恢复 proxy 配置，或确认弃用后删缓存")
     # rc 先于“时间容差”判：失败状态不能因为跨了周末/长假就被放过。
     try:
         _rc = int(payload.get("rc"))
@@ -2636,10 +2786,14 @@ def _main(ok_all):
         else:
             print("  ℹ️  未配置代理（MW_PROXY 为空）—— 跳过该层")
         # (3) firecrawl CLI 是否在位（只查文件，不真发请求 —— 省额度）
-        if (os.path.exists(_Mfb._FIRECRAWL_NODE)
-                and os.path.exists(_Mfb._FIRECRAWL_CLI)):
+        # ⚠️ 缺失的红/灰由 `_opt_cap_verdict` 判：有使用痕迹却缺失 = 事故
+        # （置红）；从未部署（容器/新用户）= ℹ️，与「未配置代理」同级。
+        _fcp = (os.path.exists(_Mfb._FIRECRAWL_NODE)
+                and os.path.exists(_Mfb._FIRECRAWL_CLI))
+        _fcv = _opt_cap_verdict(_fcp, _opt_cap_evidence("firecrawl"))
+        if _fcv == "ok":
             print("  ✅ firecrawl CLI 在位（node + cli 均可执行）")
-        else:
+        elif _fcv == "red":
             # ⚠️ 标记用 ❌ 而非 ⚠️ —— 本行置了 ok_all=False，而 main() 的
             # 结论行是「总体: ⚠️ 有异常，**见上**」，那句承诺要求读者能在
             # 上面 grep 到 ❌。全文件 139 处 `ok_all = False` 里，
@@ -2652,17 +2806,24 @@ def _main(ok_all):
             print(f"  ❌ firecrawl CLI 缺失: node={_Mfb._FIRECRAWL_NODE} "
                   f"cli={_Mfb._FIRECRAWL_CLI} —— 该层兜底无效")
             ok_all = False
+        else:
+            print("  ℹ️  firecrawl CLI 未部署（无使用痕迹：无 FIRECRAWL_API_KEY、"
+                  "无失败记录）—— 云端兜底不含该层；需要时见 README「云端兜底」")
         # (3b) keenable CLI 是否在位（第三级云端兜底，2026-12-03 加）。
         # 背景：firecrawl 自己会 5xx/限流，而它一冷却，云端兜底就整段消失
         # （`[实测]` 12-03 11:40 本机两协议空回复 + firecrawl 网关 5xx，
         # collect 整轮跳过）。keenable 是另一个出口，缺了它这条链仍只剩
         # 本机直连 + firecrawl。只查文件，不真发请求（省额度）。
-        if _Mfb._KEENABLE_CLI and os.path.exists(_Mfb._KEENABLE_CLI):
+        _kcp = bool(_Mfb._KEENABLE_CLI) and os.path.exists(_Mfb._KEENABLE_CLI)
+        _kcv = _opt_cap_verdict(_kcp, _opt_cap_evidence("keenable"))
+        if _kcv == "ok":
             print("  ✅ keenable CLI 在位（第三级云端兜底）")
-        else:
+        elif _kcv == "red":
             print(f"  ❌ keenable CLI 缺失: {_Mfb._KEENABLE_CLI or '未找到'} "
                   f"—— 云端兜底只剩 firecrawl 一级（它 5xx 时整链失效）")
             ok_all = False
+        else:
+            print("  ℹ️  keenable CLI 未部署（无用量记录）—— 云端兜底不含该层")
         # (4) 兜底**真的被接进了调用链**（源码级，防被改回去）
         #     这是本项的核心：上面 (1)(3) 只证明"有能力"，
         #     这条证明"能力被用上了"—— 两者是不同的事。
@@ -2784,6 +2945,20 @@ def _main(ok_all):
         elif _tkf.count("proxy_get") < 1:
             _miss.append("marketlib._tx_kline_fetch() 未接代理兜底"
                          "（直连失败时无法经代理绕开本机 IP 风控）")
+        # (5b) `alert._kline_closes` 的同一不变量（2026-12-08 补）。
+        #     它是**同一个缺陷的第二处**：2026-11-03 修 `_kline_ohlc` 时
+        #     漏掉了它，裸 curl 又活了 5 周。`[实测]` 2026-12-08 本机 IP
+        #     再被腾讯风控：直连全 WAF 挑战页 → `_kline_closes` 静默
+        #     None → 紧急推送的 σ 静默退回静态值（连日志都没有）。
+        #     判据同样是"函数体内必须调用 `_tx_kline_fetch`"，不认注释
+        #     与存在性（AST 取 Call 节点）。
+        _al_src = open(os.path.join(SRC, "alert.py"), encoding="utf-8").read()
+        _klc = _calls_in(_al_src, "_kline_closes")
+        if _klc is None:
+            _miss.append("alert._kline_closes() 不存在")
+        elif _klc.count("_tx_kline_fetch") < 1:
+            _miss.append("alert._kline_closes() 未调用 `_tx_kline_fetch`"
+                         "（裸 curl 直连 = 本机 IP 被风控时 σ 静默丢失）")
         # (6) VIX 备用源：`_ov_sina_vix` 必须被 overseas() 引用
         #     腾讯 `usVIX` 是冻结占位值（已从 OVERSEAS 移出），VIX 维度靠
         #     新浪 `znb_VIX` 供数。判据两向：`_ov_sina_vix` 在 overseas()
@@ -2814,7 +2989,8 @@ def _main(ok_all):
         else:
             print("  ✅ 两个网络入口（cj / _curl）均已接入三级云端降级链"
                   "（代理 → firecrawl → keenable）")
-            print("  ✅ 日K取数（腾讯分支）已接入代理兜底（`_tx_kline_fetch`）")
+            print("  ✅ 日K取数（`_kline_ohlc` / `_kline_closes` 的腾讯分支）"
+                  "均已接入代理兜底（`_tx_kline_fetch`）")
         # (7) 兜底判据的**构造值自测**（2026-11-03 加）—— 上面是接线断言
         #     （函数被调用），这里验行为（直连失败真的会走代理）。
         #     纯函数喂构造的 direct/proxy，不需要真网络。
@@ -2886,6 +3062,59 @@ def _main(ok_all):
         # 与 ok_all=False 并存：前者说「没跑到」，后者说「要人看」。
         _unverified[0] += 1
         print(f"  ❌ {e}"); ok_all = False
+
+    # 1b-2) 可选能力判据的**判别力自检** —— 纯函数喂构造值
+    #
+    # ⚠️ 为什么单独测（2026-12-08，Docker 首跑实测）：缺失即置红会让
+    # 容器/新用户从第一天起 rc=1 常亮（firecrawl/keenable/claude 全是
+    # 可选件）；而一律不红又会把 2026-10-23 那种「用过、后来坏了」的
+    # 事故静默掉。判据抽成 `_opt_cap_verdict` 纯函数，构造值直接钉死
+    # 两边的边界，变异回归也有处可抓。
+    print("\n[可选能力判据]")
+    try:
+        _oc_cases = [
+            # (说明, present, evidence, 期望)
+            ("在位（无论有无痕迹）", True, False, "ok"),
+            ("在位 + 有痕迹", True, True, "ok"),
+            ("有使用痕迹却缺失 —— nvm 升级事故形态", False, True, "red"),
+            ("从未部署（容器/新用户）", False, False, "info"),
+            ("证据为真值串", False, "x", "red"),
+        ]
+        _oc_bad = []
+        for _on, _op, _oe, _oexp in _oc_cases:
+            _ogot = _opt_cap_verdict(_op, _oe)
+            if _ogot != _oexp:
+                _oc_bad.append(f"{_on}: 得 {_ogot!r}，期望 {_oexp!r}")
+        # 接线断言：三处可选能力（firecrawl/keenable/claude）都要走判据
+        try:
+            import ast as _ast_oc
+            _oc_src = open(os.path.abspath(__file__), encoding="utf-8").read()
+            _oc_calls = [n for n in _ast_oc.walk(_ast_oc.parse(_oc_src))
+                         if isinstance(n, _ast_oc.Call)
+                         and isinstance(n.func, _ast_oc.Name)
+                         and n.func.id == "_opt_cap_verdict"]
+            # 正确接线时是 4 处（firecrawl/keenable/claude + 本块自己的
+            # 构造值循环）—— 门槛取 4，删掉任一真实接线就红（评审 P3：
+            # 原取 3 时删一处仍全绿）。
+            if len(_oc_calls) < 4:
+                _oc_bad.append(
+                    f"源码里 `_opt_cap_verdict` 的调用点只有 {len(_oc_calls)} 处"
+                    f"（应为 4：三处可选能力 + 判据块）"
+                    f" —— firecrawl/keenable/claude 没都接上")
+        except Exception as _eoc:
+            _oc_bad.append(f"接线断言无法解析自身源码: {_eoc}")
+        if _oc_bad:
+            for _ob in _oc_bad:
+                print(f"  ❌ 可选能力判据错: {_ob}")
+            ok_all = False
+        else:
+            print(f"  ✅ {len(_oc_cases)} 种构造值判定正确"
+                  f"（在位/有痕迹缺失/从未部署/真值证据）+ 三处接线在位")
+    except Exception as _e_oc:
+        _unverified[0] += 1
+        print(f"  ❌ 可选能力判据自检异常（本项未生效）: "
+              f"{type(_e_oc).__name__}: {_e_oc}")
+        ok_all = False
 
 
     # 1c) JSON 形状契约 —— 解析成功 ≠ 拿到数据
@@ -5534,11 +5763,16 @@ def _main(ok_all):
         # 生产路径原先**没有**这层重试（只有自检有），现已补上。
         if binp:
             print(f"  ✅ CLI: {binp}")
-        else:
+        elif _opt_cap_verdict(False, _opt_cap_evidence("claude")) == "red":
             print(f"  ❌ 未找到 claude CLI（已重试 {M2.CLI_PROBE_ATTEMPTS} 次 / "
                   f"约 {M2.CLI_PROBE_ATTEMPTS * M2.CLI_PROBE_DELAY:.0f}s 仍失败）"
                   " → 所有推送都会退化成兜底模板")
             ok_all = False
+        else:
+            # 从未部署过 AI（容器/新用户）：这不是故障，是部署形态 ——
+            # 推送退化为模板兜底，功能降级但不置红（见 `_opt_cap_verdict`）。
+            print("  ℹ️  未部署 claude CLI（无 ~/.claude、无 ANTHROPIC_API_KEY）"
+                  " —— 推送将使用模板兜底；启用 AI 摘要见 README「AI 摘要」")
         # 模型参数构造 —— AI_MODEL 与 ai_model_args() 必须按规范对应。
         # ⚠️ 行为断言而非源码正则（源码正则类最弱，见历轮教训），且必须放在
         # `MW_SKIP_AI_PROBE` 分支**之外** —— 变异测试 runner 会设
@@ -8080,12 +8314,24 @@ def _main(ok_all):
         _mfv = _members_freshness_verdict(
             len(_mfs), len(_exp), _newest_age, _mem_ttl, _td_since_mem)
         if _mfv == "empty":
-            # 空缓存 = 预热从未成功或目录被清：热点榜只能按子集运行。
-            # 这是**可行动**的维护故障，置红（rc=1 → webhook），不能只
-            # 打 ⚠️ —— 否则 warm 任务某天失效永远没人知道（审查 P1）。
-            print("  ❌ 成分股缓存为空 —— 热点榜会以子集运行；"
-                  "跑 `python3 tools/warm_members.py` 预热")
-            ok_all = False
+            # 空缓存 + 有预热完成记录 = 预热从未成功或目录被清：热点榜只能
+            # 按子集运行。这是**可行动**的维护故障，置红（rc=1 → webhook）。
+            # 无完成记录（容器/全新部署首轮，warm 还没跑完）→ 未验证；
+            # 本部署无代理（warm 只走代理，跑不了）→ ℹ️ 部署形态。
+            # 见 `_empty_cache_verdict`。
+            _ecv = _empty_cache_verdict(_warm_status_payload())
+            if _ecv == "fault":
+                print("  ❌ 成分股缓存为空 —— 热点榜会以子集运行；"
+                      "跑 `python3 tools/warm_members.py` 预热")
+                ok_all = False
+            elif _ecv == "unprovisioned":
+                print("  ℹ️  成分股缓存为空：本部署未配置代理，预热只走代理"
+                      "无法运行 —— 热点榜以子集运行（部署形态，非故障；"
+                      "配好代理后自动预热）")
+            else:
+                _unverified[0] += 1
+                print("  ⚠️  成分股缓存为空，但预热任务尚无完成记录"
+                      "（首次部署/首轮预热尚未跑完）—— 本项未验证")
         elif _mfv == "dead":
             print(f"  ❌ 成分股缓存最新一份已是 {_newest_age / 86400:.1f} 天"
                   f"（> TTL {_mem_ttl / 86400:.0f} 天 + 1 天宽限）—— "
@@ -8135,6 +8381,23 @@ def _main(ok_all):
             _mgot = _members_freshness_verdict(_mnf, _mne, _mna, _mnt, _mtd)
             if _mgot != _mexp:
                 _mv_bad.append(f"{_mn}: 得 {_mgot!r}，期望 {_mexp!r}")
+        # 空缓存归因（2026-12-08 Docker 首跑）：有预热完成记录才置红；
+        # 无记录（首轮 warm 还在跑）= 未验证；无代理（warm 只走代理，
+        # 跑不了）= 部署形态 ℹ️；状态文件损坏 = 可疑，仍置红。
+        for _mwp, _mwexp in ((None, "fresh"),
+                             ("坏形状", "fresh"),
+                             ({}, "fault"),
+                             ({"ts": 1.0, "rc": 0}, "fault"),
+                             (_WARM_STATUS_CORRUPT, "fault"),
+                             ({"ts": 1.0, "rc": 2,
+                               "reason": "proxy not configured"},
+                              "unprovisioned"),
+                             ({"ts": 1.0, "rc": 2, "reason": "proxy-down"},
+                              "fault")):
+            _mwgot = _empty_cache_verdict(_mwp)
+            if _mwgot != _mwexp:
+                _mv_bad.append(
+                    f"空缓存归因 {_mwp!r}: 得 {_mwgot!r}，期望 {_mwexp!r}")
         # 接线断言：判据必须真的接进 [成分股缓存]（判据在、调用没接上
         # 的话上面用例全绿而生产仍按老规则报）。AST 找调用点。
         try:
@@ -8148,6 +8411,14 @@ def _main(ok_all):
                 _mv_bad.append(
                     f"源码里 `_members_freshness_verdict` 的调用点只有 "
                     f"{len(_mv_calls)} 处 —— 判据没接进 [成分股缓存]")
+            _mw_calls = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
+                         if isinstance(n, _ast_mv.Call)
+                         and isinstance(n.func, _ast_mv.Name)
+                         and n.func.id == "_empty_cache_verdict"]
+            if len(_mw_calls) < 2:
+                _mv_bad.append(
+                    f"源码里 `_empty_cache_verdict` 的调用点只有 "
+                    f"{len(_mw_calls)} 处 —— 空缓存归因没接进 [成分股缓存]")
         except Exception as _emv:
             _mv_bad.append(f"接线断言无法解析自身源码: {_emv}")
         if _mv_bad:
@@ -8156,7 +8427,8 @@ def _main(ok_all):
             ok_all = False
         else:
             print(f"  ✅ {len(_mv_cases)} 种构造值判定正确"
-                  f"（锯齿/TTL 宽限/长假/空/脏数据）+ 接线在位")
+                  f"（锯齿/TTL 宽限/长假/空/脏数据）+ 空缓存归因 7 例 "
+                  f"+ 接线在位")
     except Exception as _e_mv:
         _unverified[0] += 1
         print(f"  ❌ 成分股缓存判据自检异常（本项未生效）: "
@@ -8166,14 +8438,7 @@ def _main(ok_all):
     # 11.44) 预热任务状态：每次完整运行的 rc + 时间。
     print("\n[预热任务]")
     try:
-        import json as _json_wst
-        _wst_path = p_cache("marketwarm-status.json")
-        _wst_payload = None
-        try:
-            with open(_wst_path, encoding="utf-8") as _f_wst:
-                _wst_payload = _json_wst.load(_f_wst)
-        except FileNotFoundError:
-            _wst_payload = None
+        _wst_payload = _warm_status_payload()
         _wst_ts = None
         if isinstance(_wst_payload, dict):
             try:
@@ -8183,15 +8448,28 @@ def _main(ok_all):
         _wst_tde = (_trading_days_between(_wst_ts, time.time())
                     if _wst_ts is not None else None)
         _wst_state, _wst_msg = _warm_status_verdict(
-            _wst_payload, trading_days_elapsed=_wst_tde)
+            _wst_payload, trading_days_elapsed=_wst_tde,
+            members_present=_members_cache_present())
         if _wst_state == "ok":
             print(f"  ✅ {_wst_msg}")
+        elif _wst_state == "skip":
+            # 部署形态（未配置代理 → warm 必然跑不了）：ℹ️，不计未验证。
+            print(f"  ℹ️  {_wst_msg}")
         elif _wst_state == "fail":
             print(f"  ❌ {_wst_msg}")
             ok_all = False
         else:
             _unverified[0] += 1
-            print(f"  ⚠️  {_wst_msg}（本项未验证）")
+            # 与「文件不存在」区分：状态丢失是可疑信号（曾跑过），
+            # 不能静默成"还没跑过"（2026-12-08 评审 P3）。
+            # ⚠️ 两个文案必须留在**同一个 print 表达式**里：结论行反向
+            # 不变量（15y2）要求每个「未验证」print 的最小语句块里含
+            # _unverified 计数 —— 拆成嵌套 if/else 两个 print 会被判
+            # "成功路径上的噪音"并整轮误红（2026-12-08 实测）。
+            print(("  ⚠️  预热状态文件损坏/不可读 —— 状态丢失，"
+                   "下次完整预热会重写（本项未验证）")
+                  if _wst_payload is _WARM_STATUS_CORRUPT
+                  else f"  ⚠️  {_wst_msg}（本项未验证）")
     except Exception as _e_wst:
         _unverified[0] += 1
         print(f"  ⚠️  预热状态检查异常（本项未验证）: "
@@ -8208,27 +8486,47 @@ def _main(ok_all):
     try:
         _wv_now = 1_800_000_000.0
         _wv_cases = [
-            # (说明, payload, trading_days_elapsed, 期望 state)
+            # (说明, payload, trading_days_elapsed, members_present, 期望 state)
             ("健康：1.6h 前 rc=0",
-             {"ts": _wv_now - 1.6 * 3600, "rc": 0, "reason": "ok"}, 0, "ok"),
+             {"ts": _wv_now - 1.6 * 3600, "rc": 0, "reason": "ok"},
+             0, None, "ok"),
             ("失败：rc=2 必须置红（哪怕刚跑完）",
-             {"ts": _wv_now - 60, "rc": 2, "reason": "proxy-down"}, 0, "fail"),
+             {"ts": _wv_now - 60, "rc": 2, "reason": "proxy-down"},
+             0, None, "fail"),
             ("停跑：48h 且期间有交易日",
-             {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"}, 1, "fail"),
+             {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"},
+             1, None, "fail"),
             ("长假：48h 但 0 个交易日（无需运行）",
-             {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"}, 0, "ok"),
+             {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"},
+             0, None, "ok"),
             ("非交易日跳过：缓存仍新鲜",
              {"ts": _wv_now - 2 * 3600, "rc": 0,
-              "reason": "non-trading-day-skip"}, 0, "ok"),
-            ("缺状态文件", None, None, "unverified"),
-            ("坏时间戳", {"ts": "yesterday", "rc": 0}, None, "unverified"),
-            ("未来时间戳", {"ts": _wv_now + 3600, "rc": 0}, None, "unverified"),
-            ("缺 rc", {"ts": _wv_now - 60}, None, "unverified"),
+              "reason": "non-trading-day-skip"}, 0, None, "ok"),
+            ("缺状态文件", None, None, None, "unverified"),
+            ("坏时间戳", {"ts": "yesterday", "rc": 0}, None, None,
+             "unverified"),
+            ("未来时间戳", {"ts": _wv_now + 3600, "rc": 0}, None, None,
+             "unverified"),
+            ("缺 rc", {"ts": _wv_now - 60}, None, None, "unverified"),
+            # 2026-12-08 评审 P1：无代理容器里 warm 必然 rc=2
+            # （reason="proxy not configured"）。缓存为空 = 从未预热过，
+            # 是部署形态 → ℹ️（skip）；缓存非空/判不了 = 代理被移除，
+            # 必须置红。有代理但坏了（reason 是别的）上面 rc=2 用例仍红。
+            ("未配置代理且从未预热（部署形态）",
+             {"ts": _wv_now - 60, "rc": 2,
+              "reason": "proxy not configured"}, 0, False, "skip"),
+            ("未配置代理但缓存非空（代理被移除）",
+             {"ts": _wv_now - 60, "rc": 2,
+              "reason": "proxy not configured"}, 0, True, "fail"),
+            ("未配置代理且缓存不可判（保守置红）",
+             {"ts": _wv_now - 60, "rc": 2,
+              "reason": "proxy not configured"}, 0, None, "fail"),
         ]
         _wv_bad = []
-        for _wn, _wp, _wtd, _wexp in _wv_cases:
+        for _wn, _wp, _wtd, _wmp, _wexp in _wv_cases:
             _wgot, _wmsg = _warm_status_verdict(
-                _wp, now=_wv_now, trading_days_elapsed=_wtd)
+                _wp, now=_wv_now, trading_days_elapsed=_wtd,
+                members_present=_wmp)
             if _wgot != _wexp:
                 _wv_bad.append(f"{_wn}: 得 {_wgot!r}，期望 {_wexp!r}")
         # 接线断言：判据必须真的接进 [预热任务]（判据在、调用没接上，
@@ -8252,7 +8550,7 @@ def _main(ok_all):
             ok_all = False
         else:
             print(f"  ✅ {len(_wv_cases)} 种构造值判定正确"
-                  f"（rc/停跑/长假/脏数据）+ 接线在位")
+                  f"（rc/停跑/长假/脏数据/无代理部署形态）+ 接线在位")
     except Exception as _e_wv:
         _unverified[0] += 1
         print(f"  ❌ 预热任务判据自检异常（本项未生效）: "
@@ -11656,6 +11954,24 @@ def _main(ok_all):
             _m = _st22.S_IMODE(os.stat(_f).st_mode)
             return (_m & 0o077) == 0
 
+        def _perm_triage22(_f):
+            """敏感文件的处置：ok / fix（可写 → 必须收紧，置红）/
+            ro（只读 → 本进程收紧不了，记未验证）。
+
+            ⚠️ 2026-12-08 复评 P1：容器里 conf/ 是 **:ro 挂载**（还包含
+            镜像自带的 sectors.json，属主不是容器 UID），chmod 必然失败；
+            全新 clone 按 README `cp` 出来的模板默认 644。这是**宿主侧
+            部署形态**，不是我们代码的 umask 缺陷 —— 原始判据把它报 ❌
+            会让 Docker 用户第一天起 rc=1 并（经 XPC 注入）真推告警。
+            可写的文件（我们自己建的状态/日志/锁）照旧置红。
+            """
+            try:
+                if _is_private22(_f):
+                    return "ok"
+                return "fix" if os.access(_f, os.W_OK) else "ro"
+            except OSError:
+                return "ok"
+
         # 软链判据的已知答案两向锚（2026-12-05 复评 P3）：变异沙箱与全新
         # 安装都不会自然产生目录软链，若不在这里主动造样本，`islink`
         # 分支在回归里恒不被执行（删掉它，413 条变异体无一变红）。
@@ -11741,11 +12057,29 @@ def _main(ok_all):
         os.chmod(_pr22, 0o600)
         if not _is_private22(_pr22):
             _bad22.append("权限判据对 0600 的样本也报错 —— 判据过宽")
+        # 只读分支（2026-12-08 复评 P1）：可写 644 → fix（置红）；
+        # 只读 444 → ro（记未验证），两向都要锚住。root 对 444 也可写，
+        # 该锚在 root 下无判别力，跳过。
+        os.chmod(_pr22, 0o644)
+        if _perm_triage22(_pr22) != "fix":
+            _bad22.append("权限处置对可写的 0644 文件不止 fix —— "
+                          "只读豁免过宽，真 umask 缺陷会被静默")
+        if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+            os.chmod(_pr22, 0o444)
+            if _perm_triage22(_pr22) != "ro":
+                _bad22.append("权限处置对只读 0444 文件不止 ro —— "
+                              "容器只读挂载会被误红（rc=1 天天告警）")
+            os.chmod(_pr22, 0o644)
+        else:
+            _unverified[0] += 1
+            print("  ⚠️  root 下只读分支锚无判别力 —— 本项未验证")
+        os.chmod(_pr22, 0o600)
         _rm_probe(_pr22)
         _probe22 = [x for x in _probe22 if x != _pr22]
 
         # ① 扫现存文件
         _badf22 = []
+        _ro22 = []
         for _root22, _dirs22, _files22 in os.walk(DIR):
             # ⚠️ 按路径分量判 __pycache__（子串匹配会误伤
             # `runtime__pycache__private` 这类名字，2026-12-05 复评 P2）。
@@ -11769,9 +12103,15 @@ def _main(ok_all):
                 if not _sens22(_fp22):
                     continue
                 try:
-                    if not _is_private22(_fp22):
-                        _badf22.append(f"{os.path.relpath(_fp22, DIR)} "
-                                       f"{oct(_st22.S_IMODE(os.stat(_fp22).st_mode))}")
+                    _disp22 = _perm_triage22(_fp22)
+                    if _disp22 == "ok":
+                        continue
+                    _line22 = (f"{os.path.relpath(_fp22, DIR)} "
+                               f"{oct(_st22.S_IMODE(os.stat(_fp22).st_mode))}")
+                    if _disp22 == "fix":
+                        _badf22.append(_line22)
+                    else:
+                        _ro22.append(_line22)
                 except OSError:
                     pass
         if _badf22:
@@ -11779,6 +12119,13 @@ def _main(ok_all):
                 f"{len(_badf22)} 个状态/日志/锁文件带 group/other 位："
                 f"{_badf22[:6]}"
                 f"（.market-watch/ 是 700 才没泄漏，属纵深防御缺口）")
+        if _ro22:
+            _unverified[0] += 1
+            print(f"  ⚠️  {len(_ro22)} 个敏感文件只读且带 group/other 位，"
+                  f"本进程无法收紧：{_ro22[:6]}"
+                  f" —— 宿主侧处理（chmod 600 且属主对齐容器 UID，如 "
+                  f"chown 10001:10001），或接受只读挂载的该风险"
+                  f"（本项未验证）")
 
         # ② 真调创建函数：探针文件的 mode 必须是 600。
         _creators22 = []
@@ -22109,6 +22456,12 @@ def _main(ok_all):
                     'print(f"\\n{\'=\'*40}")':
                 _gv_hi = _i
                 break
+        if not _gv_lo:
+            # 标记丢了 = 反向检查里 `_gv_lo <= 行号` 恒真，会把**所有**
+            # print 当成本守卫自身排除 —— 判据静默失效。宁可红。
+            print("  ❌ 15y2 自身范围标记不见了 —— 「未验证」定位检查"
+                  "无法排除自身源码，本段失效")
+            ok_all = False
 
         # 所有语句块 (起行, 止行)
         _gv_suites = []

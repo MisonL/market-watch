@@ -19,11 +19,20 @@
 直接驱动主循环若干轮，用**假时钟**控制时间推进 —— 这样"300 秒后触发"
 在毫秒内可测，而且断言的是调度逻辑本身，不是子进程行为。
 """
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+# 沙箱纪律：直接单跑时也把 MW_DIR 指到临时目录，别让 paths/selfcheck 的
+# 模块级常量落在生产根上（run_all.sh 会另建沙箱，这里只兜单跑）。
+if "MW_DIR" not in os.environ:
+    os.environ["MW_DIR"] = tempfile.mkdtemp(prefix="mw_tsched_")
+    atexit.register(shutil.rmtree, os.environ["MW_DIR"], ignore_errors=True)
+
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
 
 import scheduler as S  # noqa: E402
@@ -130,6 +139,291 @@ for _n, _s, _iv2, _p in S.JOBS:
         check(S.MAX_RUNTIME[_n] >= 1800,
               f"{_n} 的 MAX_RUNTIME({S.MAX_RUNTIME[_n]}s) 比脚本自己的"
               f"看门狗(1800s)还短 —— 会抢在正常收尾之前动手")
+
+
+# ---------------------------------------------------------------- 日历型任务（warm）
+#
+# warm 是唯一的**日历型**任务：生产 launchd 用 StartCalendarInterval
+# 08:30（开盘前把成分股缓存刷好）。容器里若只写 86400 的 interval，
+# 触发时刻就从**启动时刻**起算 —— 晚上 20:00 起的容器永远在 20:00
+# 预热，自检 08:4x 读到的仍是旧状态，[预热任务] 判据形同虚设。
+_warm = [j for j in S.JOBS if j[0] == "warm"]
+check(len(_warm) == 1,
+      "JOBS 里必须恰有一个 warm 任务（容器里没人跑 warm，两个交易日后 "
+      "[预热任务] 恒红、[成分股缓存] 空缓存 ❌）")
+check(_warm[0][1] == "tools/warm_members.py",
+      f"warm 脚本路径不对：{_warm[0][1]}")
+check(os.path.exists(os.path.join(os.path.dirname(_HERE), _warm[0][1])),
+      "warm 脚本不存在 —— _present_jobs 启动时会把它筛掉，等于没加")
+check(S.DAILY_AT.get("warm") == (8, 30),
+      "warm 必须 08:30 触发（与 conf/launchd.example.plist 的 "
+      f"StartCalendarInterval 一致），实得 {S.DAILY_AT.get('warm')}")
+check("warm" in S.RUN_AT_START,
+      "warm 必须启动先跑一轮（全新卷立即开始填缓存，warm 自身幂等）")
+check("selfcheck" in S.RUN_AT_START, "selfcheck 的 RunAtLoad 语义要保留")
+for _n2 in ("collect", "watch", "agent"):
+    check(_n2 not in S.RUN_AT_START,
+          f"{_n2} 不该首轮即跑（launchd RunAtLoad=false，等一个间隔）")
+_job_names = {n for n, _s, _i, _p in S.JOBS}
+check(set(S.DAILY_AT) <= _job_names, "DAILY_AT 里有 JOBS 中不存在的孤儿")
+check(set(S.RUN_AT_START) <= _job_names, "RUN_AT_START 里有 JOBS 中不存在的孤儿")
+
+
+def _lt(y, mo, d, hh, mi, ss=0):
+    return time.mktime((y, mo, d, hh, mi, ss, 0, 0, -1))
+
+
+# _next_daily 的墙钟算术（构造值直测 —— 判据与取值分离，纯函数）
+check(S._next_daily(_lt(2026, 12, 8, 7, 0), 8, 30) == _lt(2026, 12, 8, 8, 30),
+      "07:00 → 当天 08:30（开盘前必须当天触发）")
+check(S._next_daily(_lt(2026, 12, 8, 9, 0), 8, 30) == _lt(2026, 12, 9, 8, 30),
+      "09:00 → 次日 08:30（错过就等明天，不补跑）")
+check(S._next_daily(_lt(2026, 12, 8, 8, 30), 8, 30) == _lt(2026, 12, 9, 8, 30),
+      "恰好 08:30:00 → 次日（严格晚于，避免同一时刻反复重触发）")
+check(S._next_daily(_lt(2026, 12, 8, 8, 29, 59), 8, 30) ==
+      _lt(2026, 12, 8, 8, 30), "08:29:59 → 当天 08:30")
+check(S._next_daily(_lt(2026, 12, 31, 9, 0), 8, 30) == _lt(2027, 1, 1, 8, 30),
+      "跨年边界 12-31 09:00 → 01-01 08:30")
+check(S._advance("warm", 86400, _lt(2026, 12, 8, 9, 0)) ==
+      _lt(2026, 12, 9, 8, 30),
+      "_advance 对日历型任务必须走墙钟，不是 now+86400")
+check(S._advance("collect", 300, _lt(2026, 12, 8, 9, 0)) ==
+      _lt(2026, 12, 8, 9, 5),
+      "_advance 对 interval 型任务必须是 now+interval")
+
+# 源码接线：主循环**四处**「下次触发」都必须走 _advance —— 留一处写死
+# `_t + interval`，日历型任务就会被它覆盖成「启动时刻 + 86400」。
+_src_sched = open(os.path.join(os.path.dirname(_HERE), "src", "scheduler.py"),
+                  encoding="utf-8").read()
+check("next_at[name] = _t + interval" not in _src_sched,
+      "还有写死的 _t + interval —— 日历型任务会被它覆盖")
+check(_src_sched.count("_advance(name, interval, _t)") == 4,
+      "主循环四处下次触发（超时杀/慢轮跳过/缺脚本/启动后）都要走 _advance")
+check("if name in RUN_AT_START:" in _src_sched
+      and "elif name in DAILY_AT:" in _src_sched,
+      "首轮时刻初始化没接 RUN_AT_START / DAILY_AT")
+check('_log("jobs: " + ", ".join(_job_desc(n, iv) for n, _s, iv, _p in _jobs)'
+      in _src_sched,
+      "启动日志没走 _job_desc（日历型任务会显示成误导性的 86400s）")
+check(S._job_desc("warm", 86400) == "warm/每天08:30",
+      f"日历型任务的日志描述不对：{S._job_desc('warm', 86400)}")
+check(S._job_desc("collect", 300) == "collect/300s",
+      f"interval 型任务的日志描述不对：{S._job_desc('collect', 300)}")
+
+
+# ---------------------------------------------------------------- 主循环驱动
+#
+# ⚠️ 2026-12-08 Codex 评审 P1 声称：warm 运行跨过 08:30、在结束时会被
+# 「直接越过 next_at 再 spawn」，同一天跑第二轮（其结论来自简化状态机
+# 转写，未驱动真实循环）。这里用**假时钟 + 桩 _spawn** 驱动真正的
+# main() 循环，把 08:30 前后的触发次数钉成可复现判据：
+#   · 场景 A（07:59 启动、单轮 90s）：RunAtLoad 一轮 + 08:30 日历槽
+#     一轮 —— 恰好 2 次，之后（到 08:40）不再触发；
+#   · 场景 B（08:29 启动、首轮跨过 08:30）：08:30 槽被「慢轮跳过」
+#     吞掉且**不补跑** —— 恰好 1 次。若评审所述缺陷存在，这里会是 2。
+import datetime as _dtm
+
+
+class _FakeTimeMod:
+    """只替换 time()/sleep()，其余委托真实 time（_next_daily 要用）。"""
+
+    def __init__(self, start, until):
+        self.now = start
+        self.until = until
+        self.on_stop = None
+
+    def time(self):
+        return self.now
+
+    def sleep(self, d):
+        try:
+            d = float(d)
+        except (TypeError, ValueError):
+            d = 1.0
+        self.now += max(0.01, d)
+        if self.on_stop is not None and self.now >= self.until:
+            _cb, self.on_stop = self.on_stop, None
+            _cb()
+
+    def localtime(self, *a):
+        return time.localtime(*a)
+
+    def mktime(self, *a):
+        return time.mktime(*a)
+
+    def strftime(self, *a):
+        return time.strftime(*a)
+
+
+class _FakeSignal:
+    SIGTERM = 15
+    SIGINT = 2
+
+    def __init__(self):
+        self.handlers = {}
+
+    def signal(self, sig, h):
+        self.handlers[sig] = h
+
+
+def _drive(start_hm, until_hm, run_seconds=90):
+    """在假时钟上从 start_hm 驱动 main() 到 until_hm，返回 warm 的
+    触发时刻列表（unix ts）。不触碰生产 state（PID_FILE 重定向）。"""
+    _start = _dtm.datetime(2026, 12, 8, *start_hm).timestamp()
+    _until = _dtm.datetime(2026, 12, 8, *until_hm).timestamp()
+    _spawns = []
+    FT = _FakeTimeMod(_start, _until)
+
+    class _P:
+        def __init__(self, end):
+            self.end = end
+            self.returncode = None
+            self.pid = -1
+
+        def poll(self):
+            if FT.now >= self.end:
+                self.returncode = 0
+                return 0
+            return None
+
+    _sig = _FakeSignal()
+    _saved = {}
+
+    def _patch(attr, val):
+        _saved[attr] = getattr(S, attr)
+        setattr(S, attr, val)
+
+    try:
+        _pidf = os.path.join(os.environ["MW_DIR"], "sched_test.pid")
+        os.makedirs(os.path.dirname(_pidf), exist_ok=True)
+        _patch("time", FT)
+        _patch("signal", _sig)
+        _patch("JOBS", [("warm", "tools/warm_members.py", 86400, False)])
+        _patch("WEBUI", ("webui", "src/__no_such_webui__.py"))
+        _patch("check_timezone", lambda: None)
+        _patch("_kill_group", lambda *a, **k: None)
+        _patch("PID_FILE", _pidf)
+
+        def _fake_spawn(name, script, root, env):
+            _spawns.append(FT.now)
+            return _P(FT.now + run_seconds)
+
+        _patch("_spawn", _fake_spawn)
+        FT.on_stop = lambda: _sig.handlers[15](15, None)
+        S.main()
+    finally:
+        for _k, _v in _saved.items():
+            setattr(S, _k, _v)
+    return _spawns
+
+
+def _hm8(hh, mm):
+    return _dtm.datetime(2026, 12, 8, hh, mm).timestamp()
+
+
+_sp_a = _drive((7, 59), (8, 40))
+check(len(_sp_a) == 2,
+      f"07:59 启动应恰好触发 2 次（RunAtLoad + 08:30 日历槽），"
+      f"实得 {len(_sp_a)} 次：{_sp_a}")
+check(abs(_sp_a[1] - _hm8(8, 30)) <= 1.5,
+      f"第二次触发必须落在 08:30 日历槽（实得偏差 "
+      f"{_sp_a[1] - _hm8(8, 30):.1f}s）")
+_sp_b = _drive((8, 29), (8, 35))
+check(len(_sp_b) == 1,
+      f"08:29 启动（首轮跨过 08:30）应只跑 1 次、不补跑 —— 实得 "
+      f"{len(_sp_b)} 次：Codex 评审所称「同日双跑」若存在这里会是 2"
+      f"（慢轮跳过分支必须把 next_at 推到次日）")
+# 场景 C —— 反例的另一面（第二轮评审复核点）：首轮在 08:30 **槽位之前**
+# （或恰好 tick 时）已结束 → 日历槽**照常触发**。这不是缺陷：launchd 里
+# RunAtLoad 轮 + StartCalendarInterval 轮本就是两次；跳过只发生在「槽位
+# tick 那一刻还在跑」（场景 B）。判定以 tick 为粒度（≤1s）。
+_sp_c = _drive((8, 29), (8, 35), run_seconds=60)
+check(len(_sp_c) == 2 and abs(_sp_c[1] - _hm8(8, 30)) <= 1.5,
+      f"08:29 启动、首轮 60s 在 08:30 前结束 → 应跑 2 次"
+      f"（RunAtLoad + 日历槽，与 launchd 一致），实得 {len(_sp_c)}：{_sp_c}")
+
+
+# ---------------------------------------------------------------- XPC 注入
+#
+# ⚠️ P0（迁移方案 v0.3 G1）：selfcheck 的 `_push_context` 与 agent 的
+# `_prod_push_context` 都是**白名单**闸门。容器里没有 launchd，
+# XPC_SERVICE_NAME 天然不存在 → 闸门恒判非生产 → rc=1 的 webhook 告警、
+# agent 的摘要推送**全部静默不发**（日志只有一行 not_prod）。
+# 「容器部署就是生产」→ 调度器按 job 注入与 launchd 相同的值；
+# 白名单设计本身不动（终端手工跑依旧不推）。
+#
+# ⚠️ 2026-12-08 评审 P1（安全）：注入**只能发生在容器里**。launchd 主机
+# 上手工/cron 启动调度器若不设防，selfcheck/agent 会把手工运行当成
+# 生产语境（agent 真推摘要）。开关是容器自证（MW_CONTAINER=1 或
+# dockerenv/containerenv 标记），见 `_container_context`。
+check(S._container_context({"MW_CONTAINER": "1"}) is True,
+      "MW_CONTAINER=1 必须判定为容器环境（注入开关）")
+check(S._container_context({"MW_CONTAINER": "0"})
+      == (os.path.exists("/.dockerenv")
+          or os.path.exists("/run/.containerenv")),
+      "MW_CONTAINER 非 1 时只认运行时标记文件（构造 env 验证分支）")
+
+_base_env = {"PATH": "/usr/bin"}
+# —— 非容器（launchd 主机手工跑调度器）：绝不注入 ——
+_orig_ctx = S.CONTAINER_CTX
+S.CONTAINER_CTX = False
+try:
+    check(S._job_env("selfcheck", _base_env) is _base_env,
+          "非容器环境下 selfcheck 不得带 XPC —— 手工启动调度器不能把"
+          "自检变成生产语境")
+    check(S._job_env("agent", _base_env) is _base_env,
+          "非容器环境下 agent 不得带 XPC —— 否则手工跑会真推摘要")
+finally:
+    S.CONTAINER_CTX = _orig_ctx
+
+# —— 容器内：按 job 注入 ——
+S.CONTAINER_CTX = True
+try:
+    check(S._job_env("collect", _base_env) is _base_env,
+          "非推送 job 必须原样返回共享 env（不能凭空带 XPC）")
+    check("XPC_SERVICE_NAME" not in _base_env,
+          "_job_env 不得原地修改共享 env —— 否则所有 job 都染上推送语境")
+    _e_sc = S._job_env("selfcheck", _base_env)
+    check(_e_sc.get("XPC_SERVICE_NAME") == S.XPC_BY_JOB["selfcheck"],
+          "selfcheck 子进程没拿到注入的 XPC_SERVICE_NAME")
+    check(_e_sc is not _base_env and _e_sc.get("PATH") == "/usr/bin",
+          "注入必须是「复制 + 加键」，共享环境变量不能丢")
+    check(S._job_env("agent", _base_env).get("XPC_SERVICE_NAME")
+          == "com.mison.marketagent",
+          "agent 闸门是精确比较，注入值必须恰为 com.mison.marketagent")
+finally:
+    S.CONTAINER_CTX = _orig_ctx
+check(set(S.XPC_BY_JOB) <= {"selfcheck", "agent"},
+      "XPC 只该注入有推送闸门的 job（collect/watch 带上它会骗过判据）")
+check("env=_job_env(name, env)" in _src_sched,
+      "_spawn 没用 _job_env —— 注入写了但没接进子进程")
+check("if not _xpc or not CONTAINER_CTX:" in _src_sched,
+      "注入没有容器语境闸门 —— 手工启动调度器会把自检/agent 变成生产语境")
+check("MW_CONTAINER=1" in open(
+    os.path.join(os.path.dirname(_HERE), "Dockerfile"),
+    encoding="utf-8").read(),
+    "Dockerfile 没设 MW_CONTAINER=1 —— 镜像里的调度器不会注入推送语境，"
+    "容器告警/摘要会静默不发")
+
+# 与真实闸门对表：注入值必须被 selfcheck._push_context 认账（返回元组）
+import selfcheck as _SF  # noqa: E402
+check(_SF._push_context({"XPC_SERVICE_NAME": S.XPC_BY_JOB["selfcheck"]})[0] is True,
+      "selfcheck 闸门不认调度器注入的 XPC 值 —— 容器里告警会被静默吞掉")
+check(_SF._push_context({"XPC_SERVICE_NAME": "com.mison.marketcollect"})[0]
+      is False,
+      "闸门必须仍然拒绝非白名单值（注入不是放宽白名单）")
+
+# agent 的闸门在 agent/src/mw_agent/__main__.py（CI 不克隆 agent/，
+# 缺席记 SKIP 不静默）
+_agent_py = os.path.join(os.path.dirname(_HERE), "agent", "src", "mw_agent",
+                         "__main__.py")
+try:
+    _agent_src = open(_agent_py, encoding="utf-8").read()
+except OSError:
+    _skipped.append("agent-XPC-注入值对表 (agent/ not cloned)")
+else:
+    check('"com.mison.marketagent"' in _agent_src,
+          "agent 闸门的精确值变了 —— 调度器注入值要同步")
 
 
 # ---------------------------------------------------------------- 退避

@@ -4,6 +4,179 @@
 
 ## [Unreleased]
 
+### Added
+
+- **容器调度器补齐 launchd 的三个生产语义缺口**（Docker 优先部署，
+  迁移方案 v0.3 的 G1/G2）：
+  - `warm` 成分股预热任务进入调度表：每天 **08:30 墙钟**触发（对齐
+    launchd `StartCalendarInterval`，不是"容器启动时刻 + 86400s"），
+    且启动即跑一轮（`RunAtLoad`）。不补则 2–3 个交易日后 `[预热任务]`
+    恒红、`[成分股缓存]` 空缓存 ❌。`Dockerfile` 相应补 `COPY tools/`
+    ——漏拷的话 `_present_jobs` 会把 warm 静默摘出调度表。
+  - **`XPC_SERVICE_NAME` 按 job 注入（仅容器环境）**：selfcheck/agent
+    的生产推送是白名单闸门（只认 launchd 拉起的语境），容器里该变量
+    天然不存在 → rc=1 的 webhook 告警与 agent 摘要推送**全部静默不发**。
+    调度器在**容器里**（`MW_CONTAINER=1` 或运行时标记）按 job 注入与
+    launchd 相同的值（selfcheck 跟随 `MW_LAUNCHD_PREFIX`，agent 精确
+    `com.mison.marketagent`）；launchd 主机上手工启动调度器不会注入。
+    白名单设计不变，终端手工跑依旧不推（闸门细节见 Fixed）。
+- `.env.example` + compose `env_file`：AI key（`ANTHROPIC_API_KEY`）与
+  代理（`MW_PROXY`）从 `.env` 注入容器。**不能**在 compose 的
+  `environment:` 里写 `${MW_PROXY:-}` —— 那会在未设置时注入空串，把
+  `conf/config.json` 的 `proxy` 字段静默覆盖（该变量"出现即生效，
+  空串也算显式值"）。
+- entrypoint 拒绝模板 webhook（`REPLACE_WITH_YOUR_KEY`）且校验其非空，
+  同时校验两份 JSON 的合法性：拷模板直接启动的话程序能跑、日志干净、
+  一条消息都发不出去——启动即拦。
+- selfcheck 新增两块判别力自检：`[可选能力判据]`（5 例）与
+  `[成分股缓存判据]` 的空缓存归因（7 例），各配变异体
+  （变异体总数 419）。
+
+### Fixed
+
+- **XPC 注入加容器语境闸门**（Codex 评审 P1，安全）：注入只在容器环境
+  （`MW_CONTAINER=1` —— 镜像里已写死；或 `/.dockerenv` /
+  `/run/.containerenv` 运行时标记）发生。此前在 launchd 主机上手工/
+  cron 启动 `scheduler.py` 会把 selfcheck/agent 变成生产推送语境
+  （agent 会真推摘要）。附**主循环驱动测试**（假时钟 + 桩 `_spawn`
+  驱动真 `main()`）：07:59 启动 → 恰好 2 次（RunAtLoad + 08:30 日历
+  槽）；08:29 启动、首轮跨过 08:30 → 恰好 1 次（慢轮跳过不补跑）——
+  同时证实评审所称「同日双跑」在真实循环中不存在（其结论来自简化
+  状态机转写）。
+- **firecrawl「用过、后来坏了」不再静默**（Codex 评审 P1）：`_fc_ok`
+  成功时也落盘 `ok_ts`（原实现只在失败计数非零时重写文件，从没失败过
+  的机器成功一次后什么文件都没有）；证据判定新增 CLI 凭据目录
+  （`~/Library/Application Support/firecrawl-cli`、
+  `~/.config/firecrawl-cli`）。nvm 升级把 CLI 带走后仍有痕迹可判红。
+- **compose 的 state/logs 改 named volume**（Codex 评审 P1）：容器以
+  UID 10001 运行，Linux 上 docker 会把**不存在的** bind-mount 源目录
+  建成 root:root —— 全新 checkout 直接 `docker compose up` 会卡在
+  entrypoint 的可写检查。named volume 首次创建继承镜像属主，开箱即用；
+  数据持久性不变（备份用 `docker compose cp`，别 `down -v`）。
+- **warm 的代理解析与 marketlib 同口径**（Codex 评审 P2）：`_pick_proxy`
+  —— `MW_PROXY` 出现即优先（空串 = 显式清空并覆盖 config.json），
+  修掉 `.env` 写 `MW_PROXY=` 时 collect/analyze 与 warm 语义分叉。
+- **firecrawl 状态文件加共享 flock**（第二轮复评 P1）：`_fc_ok` /
+  `_fc_fail_set` / `_fc_fail_bump` 原为无锁读改写 —— 并发下成功方会用
+  旧快照把失败方刚写的 `until` 覆盖为 0（隔离竞态探针复现），对故障
+  网关多打请求。现在三个写者共用 `_fc_state_update`（flock 串行化，
+  数据仍是原子替换；锁不可用时退化为旧行为不阻塞取数）。
+- **日历槽边界的第三个场景入测**（第二轮复评复核点）：首轮在 08:30
+  **槽位之前结束** → 日历槽照常触发（RunAtLoad 轮 + 日历轮 = 2 次，
+  与 launchd 一致）；「跳过不补跑」只发生在槽位 tick 时仍在跑的场景。
+  判定以 tick 为粒度（≤1s），已用 `_drive(run_seconds=60/90)` 两向钉死。
+- entrypoint webhook 校验加类型与形态（复评 P2）：要求字符串且
+  `https://` 开头 —— JSON 里 `webhook: 123` 会被 `str()` 放过启动校验、
+  随后被 analyze 拒收（容器活着却发不出消息）。
+- **权限判据区分「可写→置红 / 只读→未验证」**（第二轮复评 P1）：容器
+  里 `conf/` 是 `:ro` 挂载（还含镜像自带的 sectors.json），全新 clone
+  按 README `cp` 出的模板默认 644 —— 原判据一律 ❌，Docker 用户首日
+  起 rc=1（且经本批 XPC 注入会**真推告警**）。现在：只读且带
+  group/other 位的敏感文件记 ⚠️ 未验证并给宿主侧修法（chmod 600 +
+  属主对齐容器 UID），**可写**文件（我们自己建的状态/日志/锁）照旧
+  置红；附 644 可写 / 444 只读两向已知答案锚。README 增「文件权限」
+  说明。
+- entrypoint 诊断分型（复评 P1/P3）：`conf/` 下文件读不到
+  （PermissionError，Linux 上 600 但属主非 10001 的典型形态）与 JSON
+  损坏分开报错并各给修法；plan.md 可读性在启动时即验证；派生镜像缺
+  python3 时从静默跳过改为 ⚠️ 告警。
+- **compose 的 `env_file: - .env` 改为 `required: false`**（容器冒烟
+  实测 P2）：README 把 `cp .env.example .env` 标为可选、仓库本身也不
+  带 `.env`，但文件不存在时 `docker compose config/up` 直接报错 ——
+  全新检出照文档跳过就卡在第一步。现在缺 `.env` = 按未配置处理
+  （与「从未部署 AI/代理」同语义），存在但写坏仍报错。需要
+  compose ≥ 2.24。
+- 计数口径与文案（复评 P2/P3）：AGENTS/CONTRIBUTING 的锚点数
+  384→390（419−29）、CI 通过数 114→119；CHANGELOG 断言数
+  （70/20）；selfcheck 的「空缓存归因 4 例」→ 7 例；
+  `.env.example` 的 `ANTHROPIC_API_KEY` 改为注释掉（空串 env 与
+  「未设置」在部分 SDK 语义不同）；scheduler/CONFIGURATION 注明
+  「日历槽撞上慢轮 → 跳过不补跑」与 launchd 合并延后的已知差异。
+- 文档口径（独立评审 P1/P2）：README/CONFIGURATION 原写「手工运行不推
+  送 webhook」—— 对 `analyze.py` 不成立（它的推送**没有**语境闸门，
+  交易时段手工跑会真推）。已改为「selfcheck/agent 有白名单闸门不推；
+  analyze 手工跑会真推，演练先 `touch state/DRY_RUN`」。
+- 接线守卫差一（评审 P3）：`_opt_cap_verdict` 调用点门槛 3→4、测试
+  `>=4`→`>=5` —— 原值删掉一处真实接线仍全绿。
+- CONTRIBUTING.md / AGENTS.md 的用例数（122→127）与变异体数
+  （413→419）同步；scheduler/launchd 示例里「无 marketwarm 时空缓存
+  报 ❌」等旧口径注释更新。
+- **15y2 守卫（「未验证」计数可定位性）自身的误红**（D1–D3 端到端
+  实测 P1）：`[预热任务]` 新增的「状态文件损坏 vs 不存在」分支写成
+  计数在外、嵌套 if/else 两个「未验证」print 在内 —— 违反 15y2 的
+  双向配对判据，自检把自己红掉（`ok_all=False`）。后果：全新部署
+  （空缓存 + 无代理 + warm 尚未跑过）本应 rc=0 也变 rc=1，经本批
+  XPC 注入会**真推 webhook 告警**——正是本批要消灭的"第一天假红"。
+  修法：两个文案收进同一个 print 表达式（计数与 print 同块），并在
+  守卫里补「自身范围标记（`15y2)`）丢失即 ❌」的兜底——标记丢了会让
+  反向检查把全部 print 当自身排除、判据静默失效。e2e 五场景
+  （A 全新部署 rc=0 / B 代理被移除 rc=1 / C 生产沙箱 rc=0 零 ❌ /
+  D 只读 444 → rc=0 记未验证 / E 可写 644 → rc=1）复验通过。
+- **`alert._kline_closes` 退回裸 curl 的漏洞补上**（run_all 真实网络
+  断言实测 P1）：它是**同一个缺陷的第二处** —— 2026-11-03 修
+  `marketlib._kline_ohlc` 的裸 curl 时漏掉了它，之后 5 周里它一直是
+  全库唯一不走「直连→代理」降级链的取数路径。2026-12-08 本机 IP 再
+  被腾讯风控（直连一律 WAF 挑战页），`_kline_closes` 静默返回 None →
+  `ewma_sigma` 退回静态值，紧急推送阈值基于错误 σ，**连日志都没有**。
+  改为走 `M._tx_kline_fetch`（直连失败自动经代理重试；两路都挂才
+  None，且补一条「直连与代理均不可用」日志）。`[网络降级链]` 的接线
+  不变量从 `_kline_ohlc` 扩到 `_kline_closes`（AST 认调用不认注释），
+  并配变异体 `kline-closes-bare-curl-back`（419 条）。
+
+### Changed
+
+- **可选能力缺失按"使用痕迹"判红**（`_opt_cap_verdict`）：firecrawl /
+  keenable / claude CLI 在从未部署的容器/新机器上缺失 → `ℹ️`（与
+  「未配置代理」同级的部署形态，不再 rc=1 常亮、每日告警）；
+  本机有使用痕迹（firecrawl 失败记录、keenable 用量文件、`~/.claude`、
+  `ANTHROPIC_API_KEY`）却缺失 → 仍 ❌（2026-10-23 nvm 升级把 firecrawl
+  路径带走的事故形态不能静默）。
+- **全新部署首跑不再假红**：成分股缓存为空且预热**尚无完成记录**时记
+  「未验证」（容器里 warm 与自检同为 RunAtLoad，首轮自检先到是常态）；
+  有完成记录仍为空 → 仍 ❌（目录被清/warm 假成功）。
+- **未配置代理的部署不再天天告警**：warm 只走代理（设计如此：不拿本机
+  IP 空撞东财），无代理时必然 rc=2（reason=`proxy not configured`）。
+  此前会被 `[预热任务]` 判 fail、`[成分股缓存]` 判 fault —— 容器/新用户
+  首日与每日 rc=1 假红，且本批 XPC 注入会让它真推 webhook。现在：
+  缓存为空（从未预热过）= 部署形态 → ℹ️；缓存非空（预热过、代理被
+  移除）= 真故障 → 仍 ❌；缓存状态判不了时保守置红。判据
+  `_warm_proxy_unconfigured` + `members_present` 维度有构造值覆盖
+  （[预热任务判据] 12 例）并配变异体（`warm-proxy-skip-judged-fail`）。
+- 预热状态文件「损坏/不可读」与「不存在」区分开（评审 P3）：前者是
+  曾跑过、状态丢失（记未验证并明示「状态丢失」），后者是全新部署。
+- `marketlib` 的 firecrawl/node 查找加 **PATH 兜底**（nvm 优先不变）：
+  Linux/容器里 node 与 firecrawl 走发行版或 `npm i -g`，原先只认 nvm
+  路径 → 在镜像里装好了 CLI 兜底层也永远不可用。
+- README 改为 **Docker-first**（容器为推荐部署，launchd 移到「其他部署
+  方式」）；`docs/CONFIGURATION.md` 新增「容器部署」一节（调度语义、
+  推送语境注入、可选能力判据、`.env` 语义）。README 的用例数下限同步
+  到 127。
+
+### Tests
+
+- `tests/test_scheduler.py` 扩到 70 断言：warm 任务与 `DAILY_AT(8,30)`、
+  `_next_daily` 墙钟算术（跨日/跨年/边界秒）、`_advance` 接线（主循环
+  四处触发点）、`_job_env` XPC 注入与真实闸门对表（selfcheck
+  `_push_context` 认账、agent 精确值）。
+- 新增 `tests/test_opt_cap_verdict.py`（20 断言）与空缓存归因 7 例
+  （`test_members_freshness_verdict.py`）。
+- 新增 `tests/test_unverified_print_pairing.py`（13 断言）：把 15y2 的
+  「未验证」双向配对判据搬进 run_all —— 计数无 print / print 无计数 /
+  12-08 被禁的嵌套形状各有已知答案样本，形状违规在提交前就红，不等
+  生产自检误红。`bash tests/run_all.sh` 127/127 通过。
+- **v9 全量变异（419 条，最终树）：419 抓 / 0 漏 / 0 跳过 / 0 静默**，
+  空操作对照干净，基线回写全绿。零覆盖段 2 个（`[成分股缓存]`、
+  `[预热任务]`）—— 判据已抽纯函数并由「判据」块构造值 + 专属变异体
+  覆盖，剩薄接线。单条验证：`kline-closes-bare-curl-back` 被抓
+  （段=[网络降级链]）、空操作对照 rc=0/0 ❌。
+- 容器冒烟（docker build + 实跑）：镜像构建过；模板 webhook 被
+  entrypoint 拒绝（rc=1）；生产形态（named volume + TZ）启动后 jobs
+  表含 `warm/每天08:30`、agent 因镜像不含而预期移除、webui 返回 200、
+  `XPC_SERVICE_NAME=com.mison.marketselfcheck` 只注入 selfcheck 子进程
+  （scheduler 自身无）；warm 首轮 rc=2（proxy not configured，符合
+  设计）；容器内 selfcheck 唯一 ❌ 为 eastmoney（容器未配代理时直连被
+  封的真实信号，其余 21 项 ℹ️/未验证）——可选能力零假红。
+
 ## [2026-12-08]
 
 ### Changed

@@ -21,8 +21,9 @@
     marketwarm       → tools/warm_members.py StartCalendarInterval 08:30  [预热任务]/[成分股缓存] 用
   ⚠️ 缺项时自检会如实反映（红在哪因部署而异，不是误报）：没有
   marketagent 时 [定时任务] 报红；没有 marketwarm 时 [成分股缓存]
-  空缓存报 ❌、[预热任务] 记 ⚠️ 未验证；marketproxy 只在配置了代理时
-  参与判定（未配置则跳过）。不用对应功能时按自检说明逐项确认即可。
+  记未验证、[预热任务] 记未验证（从未预热过属部署形态）；预热过
+  却空/超龄才置红。marketproxy 只在配置了代理时参与判定（未配置则跳过）。
+  不用对应功能时按自检说明逐项确认即可。
 
   标签前缀要与你设的 MW_LAUNCHD_PREFIX 一致（默认 com.mison.market）。
   注意：plist 里的 EnvironmentVariables 不会自动带上你的 MW_LAUNCHD_PREFIX，

@@ -7,8 +7,9 @@
 A 股 / 港股盘中盯盘与推送系统。定时抓取行情、判断异动、生成简报并推送
 到企业微信群。
 
-面向**个人自用**，在 macOS 上用 `launchd` 常驻运行。不依赖数据库，
-不依赖付费数据源，全部配置为纯 JSON 文件。
+面向**个人自用**：不依赖数据库，不依赖付费数据源，全部配置为纯 JSON
+文件。推荐用 **Docker Compose** 部署（Linux / macOS 通用，调度由内置
+`scheduler.py` 接管）；macOS 也可以用 `launchd` 常驻（见「其他部署方式」）。
 
 ---
 
@@ -37,146 +38,167 @@ A 股 / 港股盘中盯盘与推送系统。定时抓取行情、判断异动、
 
 ---
 
-## 目录结构
+## 快速开始（Docker Compose，推荐）
 
-源码、测试、工具与数据目录见 `docs/ARCHITECTURE.md`。
-
-## 快速开始
-
-### 1. 依赖
-
-- Python **3.11+**（用了 `typing.NotRequired`，3.10 没有）
-- `curl`（取数用子进程调用）
+### 1. 配置
 
 ```bash
-python3 -m pip install -r requirements.txt   # 目前无第三方依赖
+cp conf/config.example.json conf/config.json   # 编辑：填入你的企业微信 webhook
+cp conf/plan.example.md     conf/plan.md       # 编辑：填你的市场语境（见下）
+cp .env.example .env                           # 可选：AI key / 代理（都可留空；不建也不报错，按未配置处理）
 ```
 
-### 2. 配置
+- `conf/config.json` 必须有真实 webhook —— 还是模板占位符
+  （`REPLACE_WITH_YOUR_KEY`）时容器会**拒绝启动**（静默发不出消息的
+  "半死不活"形态比启动失败难查得多）。
+- `conf/sectors.json` 定义监控哪些板块、触发阈值是多少，改完即时生效。
+  `watch` 条目可加 `"no_trigger": true`：只取数、不单独产出异动事件。
+- `conf/plan.md` 是注入 AI prompt 的市场语境（当前结构位置、关键位、
+  写法要求）。自检的 `[plan.md 新鲜度]` 会检查其日期标注 —— 超过 5 个
+  交易日未更新会报 ❌（过期认知会被 AI 当成"当前市场"写进推送）。
+
+**文件权限**：`cp` 出来的配置默认 644。容器里 `conf/` 以**只读**方式
+挂载，程序无法（也不应）改动宿主文件 —— 自检对「只读且带 group/other
+位」的敏感文件记 `⚠️ 未验证`（不置红），可写文件仍照旧置红。想收紧：
+`chmod 600 conf/config.json conf/plan.md conf/sectors.json`，并让属主与
+容器 UID 对齐（Linux：`chown -R 10001:10001 conf`，或给 compose 的
+service 加 `user: "${UID}:${GID}"`）；不对齐属主时容器会读不到。
+
+### 2. 启动
 
 ```bash
-cp conf/config.example.json conf/config.json
-# 编辑 conf/config.json，填入你的企业微信 webhook
-chmod 600 conf/config.json
-```
-
-`conf/sectors.json` 定义监控哪些板块、触发阈值是多少。改完即时生效，
-不需要重启。`watch` 条目可加 `"no_trigger": true`：只取数、不单独产出
-异动事件（适合"只作某类数据备用口径"的板块）。
-
-`conf/plan.md` 是**注入 AI prompt 的市场语境**（当前结构位置、关键位、
-写法要求）。它由模板生成，需要你自己维护：
-
-```bash
-cp conf/plan.example.md conf/plan.md
-```
-
-它已被 `.gitignore` 排除（属于个人市场判断）。自检有个
-`[plan.md 新鲜度]` 项会检查它的日期标注 —— 超过 5 个交易日未更新会报 ❌，
-因为过期认知会被 AI 当成"当前市场"写进推送。
-
-### 3. 运行
-
-```bash
-# 手动跑一轮
-python3 src/collect.py
-python3 src/analyze.py
-
-# 自检
-python3 src/selfcheck.py
-
-#单元测试（本仓库 122 个用例；CI 缺 agent/.venv 时为 114 通过 + 8 跳过 ——
-#agent/ 是独立仓库、不随本仓库分发）
-bash tests/run_all.sh
-#注意：run_all 给每个用例导出独立的 MW_DIR 与 MW_FC_PACE_FILE，
-#     新增用例不要写生产状态/配额窗口。用例数下限 122，删/改名会直接报错。
-```
-
-### 4. 常驻（macOS）
-
-系统用 `launchd` 调度。需要你自己创建 plist，示例见
-`conf/launchd.example.plist`。
-
-**标签前缀可配置**：默认 `com.mison.market*`，用环境变量
-`MW_LAUNCHD_PREFIX` 改成你自己的。
-
-### 5. 常驻（Docker / Linux）
-
-容器里**没有 launchd**，调度改由 `src/scheduler.py` 接管。它复现了
-launchd 的两条隐式语义：
-
-- **同一 job 不并发** —— 上一轮没结束就跳过本轮（`analyze` 慢轮能跑十几分钟）
-- **webui 常驻 + 退避重启** —— 挂了按 5→10→…→300s 退避，不会疯狂重启刷日志
-
-```bash
-cp conf/config.example.json conf/config.json   # 填 webhook
-cp conf/plan.example.md     conf/plan.md       # 填市场判断
 docker compose up -d
 docker compose logs -f
 ```
 
-⚠️ **时区必须显式给 `TZ=Asia/Shanghai`。** 容器默认 UTC，而这个程序的一切
-时段判断（09:25/10:00/…/15:00、盘中盘前、`plan.md` 新鲜度）都基于北京时间。
-设错的后果**不是报错**，是"能跑但全错"—— 盘中不推、半夜推。
-`scheduler.py` 会在启动时校验实际偏移，不是 UTC+8 就 `exit 2`。
+面板：<http://127.0.0.1:8787>（只映射到宿主机回环，见下方安全说明）。
 
-三个配置文件的区别：
+### 3. 验证
+
+```bash
+docker compose exec market-watch python3 src/selfcheck.py
+```
+
+全新部署第一次自检应当是 **rc=0**：未部署的可选能力（AI / 云端兜底）
+显示 `ℹ️` 或"未验证"，**不会**产生 ❌ 和告警。如果有 ❌，日志里
+`grep「❌」` 能直接定位每一项。
+
+### 时区
+
+⚠️ **时区必须显式给 `TZ=Asia/Shanghai`**（compose 文件里已给）。容器
+默认 UTC，而这个程序的一切时段判断（09:25/10:00/…/15:00、盘中盘前、
+`plan.md` 新鲜度）都基于北京时间。设错的后果**不是报错**，是"能跑但
+全错"—— 盘中不推、半夜推。`scheduler.py` 启动时会校验实际偏移，
+不是 UTC+8 就 `exit 2`。
+
+### 配置文件与镜像的边界
 
 | 文件 | 进镜像？ | 原因 |
 |---|---|---|
 | `conf/sectors.json` | ✅ | 无可执行凭据，是公开的板块与阈值定义 |
 | `conf/config.json` | ❌ 挂载 | 含 webhook key —— 进了镜像层就删不掉 |
 | `conf/plan.md` | ❌ 挂载 | 个人交易计划 |
+| `.env` | ❌ 注入 | AI key / 代理凭据（已在 `.gitignore`） |
 
-**面板访问**：`webui` 无认证（设计前提是"本机即信任边界"），且
-**绑非回环地址时会拒绝启动**。compose 里容器内绑 `0.0.0.0`（否则端口映射
-进不来）、但只把它映射到宿主机 `127.0.0.1`，边界由端口前缀守住。
+**代理（可选）**：行情源需要经代理访问时，`MW_PROXY`（写进 `.env`）
+优先，其次 `conf/config.json` 的 `proxy` 字段；两者语义与 fake-IP
+宿主机的注意事项见 `docs/CONFIGURATION.md`。
 
-**容器里自检会显示几项 ❌，这是预期内的**：
-`claude CLI` / `firecrawl CLI` / `keenable CLI` 未安装（AI 摘要会退化成
-模板兜底、云端取数兜底依次缺失）、以及全新卷上 `history/*.jsonl` 还不存在
-（跑一轮就有了）。
-`[定时任务]` 一项会显示 `⏭️ 不适用` —— 那是**标记为未验证**，既不算通过
-也不算故障。
+**数据卷**：`state/` 与 `logs/` 用 named volume（逻辑名 `mw_state` /
+`mw_logs`，Docker 实际命名为 `<项目名>_mw_state`，默认项目名
+`market-watch`）—— 容器以 UID 10001 运行，首次启动即可写，无需在宿主
+预建目录或对齐属主。查看/备份：
+`docker compose cp market-watch:/app/state ./state-bak`。
+`state/` 里有推送去重与记账，**丢了会重复推送** —— 别
+`docker compose down -v`。
+
+**面板安全**：`webui` 无认证（设计前提是"本机即信任边界"），且
+**绑非回环地址时会拒绝启动**。compose 里容器内绑 `0.0.0.0`（否则端口
+映射进不来）、但只把它映射到宿主机 `127.0.0.1`，边界由端口前缀守住。
 
 ---
 
-## 配置与数据源
+## AI 摘要（可选）
 
-环境变量、数据源优先级、降级链与已知限制见 `docs/CONFIGURATION.md`。
+默认推送用确定性模板生成正文 —— 能用、但只有盘面事实，没有 AI 撰写的
+解读与建议。启用 AI 需要两样东西：
+
+1. **claude CLI**：镜像默认**不含** node/CLI。需要时自行扩展镜像
+   （例如在 `Dockerfile` 里加 `nodejs npm` 并
+   `npm i -g @anthropic-ai/claude-code firecrawl`），或基于本镜像做派生镜像。
+2. **凭据**：把 `ANTHROPIC_API_KEY` 写进 `.env`（compose 会注入容器）。
+
+自检 `[AI 通道]` 的口径：**从未部署**（无 `~/.claude`、无
+`ANTHROPIC_API_KEY`）→ `ℹ️`，不置红；**部署过却坏了**（有痕迹但 CLI
+找不到）→ ❌ 并告警。
+
+## 云端兜底（可选）
+
+行情源直连失败（被目标站封出口 IP）时，可经 firecrawl / keenable 两个
+云端出口取数（各自需要账号与 API key，装在镜像里或宿主机上均可）。
+未部署时自检显示 `ℹ️` 不置红；有使用痕迹却缺失时置红。直连正常时
+这两层根本不会被调用 —— 它们只在"真正需要的那天"救场。
+
+---
+
+## 其他部署方式
+
+### macOS（launchd）
+
+```bash
+python3 -m pip install -r requirements.txt   # 目前无第三方依赖
+bash tests/run_all.sh                        # 单元测试
+```
+
+系统用 `launchd` 调度，plist 需要自己创建，示例见
+`conf/launchd.example.plist`（含 08:30 的 `warm` 日历任务与 `selfcheck`
+的 `RunAtLoad`）。**标签前缀可配置**：默认 `com.mison.market*`，用
+`MW_LAUNCHD_PREFIX` 改成你自己的。环境变量要写进 plist 的
+`EnvironmentVariables`（shell 里 `export` 不会进定时任务）。
+
+### 手动 / 裸机
+
+```bash
+python3 src/collect.py     # 抓一轮行情
+python3 src/analyze.py     # 判断 + 生成 + 推送
+python3 src/selfcheck.py   # 健康检查（约 1~3 分钟）
+```
+
+⚠️ `analyze.py` 手工跑**会真实推送到生产 webhook**（它的推送没有语境
+闸门）；只想演练先 `touch state/DRY_RUN`（dry 轮不落状态、不计数）。
+`selfcheck` 与 agent 的推送有白名单闸门（只认 launchd/容器调度语境），
+手工跑不会推。常驻请用容器或自己接调度器（`collect` 与 `analyze` 都是
+**300s** 节拍，`analyze` 上一轮没跑完时下一轮要跳过）。
+
+---
 
 ## 自检与测试
 
 ```bash
-# 自检：健康检查 + 契约校验（约 1~3 分钟）
-python3 src/selfcheck.py
-
-# 单元测试
-bash tests/run_all.sh
-
-# 变异测试：逐条注入缺陷，验证自检能否抓住（全量约 2~6 小时）
-python3 src/selfcheck_mutation.py
+bash tests/run_all.sh                      # 单元测试（用例数下限 127）
+python3 src/selfcheck.py                   # 健康检查 + 契约校验
+python3 src/selfcheck_mutation.py          # 变异测试（全量约 2~6 小时）
 ```
 
 **变异测试是本项目的核心质量保障**：它不检查「代码写对没有」，而是
 检查「自检有没有判别力」——往源码里注入一个已知缺陷，看自检是否
-报错。413 条变异体覆盖全部检查段。变异回归默认设置
+报错。419 条变异体覆盖全部检查段。变异回归默认设置
 `MW_PROBE_NO_CLOUD=1`，避免探针消耗云端账号额度。
 
-自检除了数据源/契约检查，还会看 `[预热任务]`（最近一次完整预热的
-rc 与按交易日计龄）和 `[代理隧道]`（marketproxy 是否已加载且运行）。
+目录结构见 `docs/ARCHITECTURE.md`；环境变量、数据源优先级、降级链与
+容器内的调度/推送语境见 `docs/CONFIGURATION.md`。
 
 ---
 
 ## 版本与发布
 
-- 版本用日期 tag `release-YYYY-MM-DD`，变更见 `CHANGELOG.md`。
+- 版本用日期 tag `release-YYYY-MM-DD`，变更见 `CHANGELOG.md`；同一天
+  第二次及以后的发布用 `release-YYYY-MM-DD.N`（N≥2，如
+  `release-2026-12-08.2`）。
 - 发版顺序：目标提交 CI 全绿 → annotated tag → push tag → GitHub Release；
   **已推送的 tag 不移动、不删除**，CI 红了用新 commit 和新 tag。
 - 项目内开发、测试、生产操作约定见 `AGENTS.md`；提交流程见
   `CONTRIBUTING.md`；回滚、备份与发布失败处理见 `docs/RELEASE.md`。
-
----
 
 ## 已知限制
 

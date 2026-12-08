@@ -29,6 +29,11 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ ./src/
+# ⚠️ tools/ 必须进镜像：调度表的 warm 任务跑 tools/warm_members.py，而
+# `scheduler._present_jobs` 会把缺失脚本**静默摘出调度表**（只留一行启动
+# 日志）。漏拷的后果不是报错，而是成分股缓存永远没人预热 —— 两个交易日
+# 后 [预热任务] 判红，且容器里没有任何东西会自己恢复。
+COPY tools/ ./tools/
 COPY conf/*.example.* ./conf/
 # ⚠️ sectors.json 是**唯一随镜像发布**的配置文件（无可执行凭据，
 # 见 docker/entrypoint.sh 的校验段）。原先漏了这行 —— 镜像里根本没有
@@ -54,7 +59,8 @@ RUN mkdir -p /app/state /app/logs /app/conf \
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    MW_DIR=/app
+    MW_DIR=/app \
+    MW_CONTAINER=1
 
 # ⚠️ `MW_DIR=/app` 是必须的，不是顺手加的。
 # `src/paths.py` 的运行根默认是 `~/.market-watch`，容器里 HOME=/home/mw，

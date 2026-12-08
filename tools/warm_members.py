@@ -230,9 +230,9 @@ def _run(argv=None):
             _cfg = json.load(f)
     except Exception:
         _cfg = {}
-    _proxy = os.environ.get("MW_PROXY", "") or (
-        _cfg.get("proxy") if isinstance(_cfg, dict) else "")
-    _proxy = _proxy.strip() if isinstance(_proxy, str) else ""
+    # 与 marketlib 同口径：MW_PROXY 出现即优先（空串也算显式值），
+    # 未设置才读 config 的 proxy —— 见 `_pick_proxy`。
+    _proxy = _pick_proxy(os.environ.get("MW_PROXY"), _cfg)
     if not _proxy:
         print("未配置代理（conf/config.json 的 proxy 或 MW_PROXY）—— "
               "本工具只走代理，不拿本机 IP 空撞；退出", file=sys.stderr)
@@ -290,6 +290,21 @@ def _run(argv=None):
     # 部分失败不能报成功（审查 P2）：列表分页未确认、抓取异常、或过多
     # 板块 miss（>3，容忍个别无成分股的板块）都按失败退出。
     return 0 if (err == 0 and not _incomplete and miss <= 3) else 1
+
+
+def _pick_proxy(env_value, cfg):
+    """解析生效的代理地址 —— 与 marketlib 同口径。
+
+    MW_PROXY **出现即优先，空串也算显式值**（`.env` 里 `MW_PROXY=` 表示
+    "不用代理"并覆盖 config.json 的 proxy）；未设置（None）才读
+    config.json。原写法 `env or cfg` 会让空串回落 config，与
+    collect/analyze 语义分叉（2026-12-08 评审 P2）。
+    """
+    if env_value is None:
+        _v = cfg.get("proxy") if isinstance(cfg, dict) else ""
+    else:
+        _v = env_value
+    return _v.strip() if isinstance(_v, str) else ""
 
 
 def main(argv=None):

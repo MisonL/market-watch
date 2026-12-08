@@ -69,11 +69,35 @@ check(V(None, "x", "y", "z", None) == "ok",
 check(V(100, 0, "y", _TTL, 1) == "ok",
       "newest_age 非数值按「无法判定」处理，不落 dead")
 
+# ---------- ⑥ 空缓存归因：有完成记录才置红（2026-12-08 Docker 首跑）----------
+# 容器/全新部署里 warm 与自检同为 RunAtLoad，首轮自检先到是常态 ——
+# 无预热完成记录的空缓存必须是 fresh（未验证），不能报 ❌。
+E = SF._empty_cache_verdict
+check(E(None) == "fresh",
+      "无预热完成记录（首轮 warm 还在跑）→ fresh，不制造首日假红")
+check(E("坏形状") == "fresh", "状态文件坏形状按「无记录」处理 → fresh")
+check(E(SF._WARM_STATUS_CORRUPT) == "fault",
+      "状态文件损坏/不可读（曾跑过、状态丢了）→ fault，不静默成「还没跑过」")
+check(E({}) == "fault",
+      "有记录（哪怕缺字段）却缓存为空 → fault（warm 假成功/目录被清）")
+check(E({"ts": 1.0, "rc": 0}) == "fault",
+      "生产形态：rc=0 的完成记录 + 空缓存 = 真故障，仍置红")
+# 无代理（warm 只走代理，必然 rc=2、reason="proxy not configured"）是
+# 部署形态：容器/新用户不配代理时不能天天报红（2026-12-08 评审 P1）。
+check(E({"ts": 1.0, "rc": 2, "reason": "proxy not configured"})
+      == "unprovisioned",
+      "未配置代理导致的空缓存 → unprovisioned（ℹ️），配代理后自动恢复")
+check(E({"ts": 1.0, "rc": 2, "reason": "proxy-down"}) == "fault",
+      "代理配了但坏了（reason 不是 proxy not configured）→ 仍置红")
+
 # ---------- ⑤ 接线：判据真的接进了 [成分股缓存] ----------
 _src = open(os.path.join(ROOT, "src", "selfcheck.py"), encoding="utf-8").read()
 check("_members_freshness_verdict(" in _src and _src.count(
           "_members_freshness_verdict") >= 2,
       "selfcheck.py 里判据有调用点（定义之外 ≥1 处）")
+check("_empty_cache_verdict(" in _src and _src.count(
+          "_empty_cache_verdict") >= 2,
+      "空缓存归因有调用点（定义之外 ≥1 处）")
 check("3 * 86400" not in _src.split("[成分股缓存]")[1].split("[成分股缓存判据]")[0],
       "[成分股缓存] 段内不得再有「3 天」阈值驱动判红（旧口径已移除）")
 

@@ -4,9 +4,9 @@
 
 ## 为什么需要它
 
-本项目的调度原本完全依赖 launchd（5 个 plist，见 `conf/launchd.example.plist`）。
+本项目的调度原本完全依赖 launchd（7 个 plist，见 `conf/launchd.example.plist`）。
 容器里**没有 launchd**（Linux 也没有），于是 `collect` / `analyze` / `selfcheck`
-/ `agent` 全都不会被触发，`webui` 也不会常驻 —— 装起来是个死程序。
+/ `agent` / `warm` 全都不会被触发，`webui` 也不会常驻 —— 装起来是个死程序。
 
 替代方案有三种：cron、supervisord、自己写循环。**选自己写**，理由：
 
@@ -19,7 +19,7 @@
 
 ## 语义对齐 launchd（关键）
 
-launchd 有两条语义**必须复现**，否则会踩到生产里已经踩过的坑：
+launchd 有**四条**语义必须复现，否则会踩到生产里已经踩过的坑：
 
 ① **同一 job 不并发**。launchd 对一个 plist 不会同时起两个实例。
    `analyze` 一轮可能跑十几分钟（`[实测]` 慢轮 241s，AI 超时能到 1800s），
@@ -31,6 +31,23 @@ launchd 有两条语义**必须复现**，否则会踩到生产里已经踩过�
 ② **webui 是常驻进程，不是定时任务**。它挂了要**重启**（launchd 的
    `KeepAlive`），但要有**退避**，否则端口被占时会疯狂重启把日志刷满
    （webui.py 自己的注释记着这个坑）。
+
+③ **日历型任务按墙钟触发**。`warm` 在生产用 `StartCalendarInterval`
+   08:30 启动（开盘前刷好成分股缓存）。86400 的 interval 会把它钉在
+   容器启动时刻 —— 晚上起的容器永远在晚上预热，"开盘前"这个语义就
+   丢了。见 `DAILY_AT`。
+   ⚠️ 与 launchd 的一个已知差异：日历槽到点时上一轮**还在跑**，本调度器
+   **跳过该槽、不补跑**（launchd 会合并延后补跑一次）。对 warm 无实际
+   损失 —— 正在跑的那轮刚做过同样的工作；对 300s 节拍的 job 无影响
+   （它们没有日历槽）。
+
+④ **推送语境由调度器注入（仅容器内）**。容器里没有 launchd，
+   `XPC_SERVICE_NAME` 天然不存在 —— selfcheck/agent 的生产推送是
+   **白名单**闸门，会恒判非生产，告警与摘要**静默不发**。调度器在
+   **容器环境**（`MW_CONTAINER=1` 或 dockerenv/containerenv 标记）里
+   按 job 注入与 launchd 相同的值（见 `XPC_BY_JOB`）；launchd 主机上
+   手工/ cron 启动本调度器**不会**注入（否则手工运行会被当成生产语境，
+   agent 会真推摘要）。白名单设计不动，终端手工跑依旧不推。
 
 ## 时区
 
@@ -51,13 +68,34 @@ import time
 # 与 plist 的 StartInterval 一一对应（见 conf/launchd.example.plist）。
 # collect 与 analyze 必须同间隔：analyze 读 collect 写的快照，
 # 节拍不一致会让"数据滞后一轮"，而这是最难查的一类问题。
+# （warm 是唯一的日历型任务，见 DAILY_AT。）
 JOBS = [
     # (名字, 脚本, 间隔秒, 是否常驻)
     ("collect",   "src/collect.py",   300,   False),
     ("watch",     "src/analyze.py",   300,   False),
     ("agent",     "agent/run.py",     3600,  False),
     ("selfcheck", "src/selfcheck.py", 86400, False),
+    # 预热任务（对齐 launchd 的 StartCalendarInterval 08:30）：不跑则
+    # [预热任务] 按停跑置红（未配置代理的部署除外，记 ℹ️）、成分股缓存
+    # 吃完 TTL 后 [成分股缓存] 判 dead 置红。
+    # 间隔写 86400 只是占位；实际触发时刻由 DAILY_AT 决定（见下）。
+    ("warm",      "tools/warm_members.py", 86400, False),
 ]
+
+# 日历型 job：每天固定在**墙钟**某时刻触发（对齐 launchd 的
+# StartCalendarInterval）。键是 job 名，值是 (时, 分)，本地时区（TZ 已在
+# 启动时强制 Asia/Shanghai）。不在表里的 job 走 interval 语义。
+#
+# ⚠️ 为什么不能只用 interval：86400 的 interval 从启动时刻起算，容器
+# 20:00 启动就永远 20:00 预热 —— 而 warm 的价值在于**开盘前**（08:30）
+# 把成分股缓存刷好，晚间的预热门槛毫无意义（自检 08:4x 读到的仍是旧
+# 状态）。launchd 生产 plist 用的就是 StartCalendarInterval 08:30。
+DAILY_AT = {"warm": (8, 30)}
+
+# 启动即跑一轮的 job（对齐 launchd 的 RunAtLoad）：selfcheck 的 86400
+# 间隔不该让首轮等一天；warm 首跑让**全新卷**立刻开始填成分股缓存
+# （warm 内部有自己的 TTL/非交易日跳过逻辑，重复启动是廉价的）。
+RUN_AT_START = {"selfcheck", "warm"}
 WEBUI = ("webui", "src/webui.py")
 
 # 期望的时区：必须与 A 股交易时段同一时区。
@@ -101,7 +139,95 @@ MAX_RUNTIME = {
     "watch":     3000,
     "agent":     2400,
     "selfcheck": 1800,
+    "warm":      1800,
 }
+
+# 按 job 注入的推送语境（XPC_SERVICE_NAME）—— 容器里**唯一**能让
+# selfcheck/agent 的「生产语境」闸门认账的手段。
+#
+# ⚠️ 为什么必须注入（v0.3 方案 G1，P0）：两处推送守卫都是**白名单**——
+#   · selfcheck `_push_context`：XPC_SERVICE_NAME 必须等于
+#     `<LAUNCHD_PREFIX>selfcheck`（默认 com.mison.marketselfcheck）
+#   · agent `_prod_push_context`：必须精确等于 com.mison.marketagent
+# 容器里没有 launchd，这两个变量天然不存在 → 闸门**恒判非生产** →
+# 自检 rc=1 时的 webhook 告警、agent 的摘要推送**全部静默不发**，
+# 日志里只有一行 not_prod。生产语义上"容器部署就是生产"，所以由
+# 调度器按 job 注入 —— 与 launchd 拉起时注入的是同一个值。
+# 白名单设计本身不动（终端手工跑依旧不推）。
+def _xpc_by_job():
+    try:
+        from paths import LAUNCHD_PREFIX as _p
+    except Exception:
+        _p = "com.mison.market"
+    return {
+        "selfcheck": _p + "selfcheck",
+        # agent 的闸门是**精确**比较（不认前缀），按它的判据给。
+        "agent": "com.mison.marketagent",
+    }
+
+
+XPC_BY_JOB = _xpc_by_job()
+
+
+# 是否**容器执行环境** —— 决定要不要注入推送语境（见 `XPC_BY_JOB`）。
+#
+# ⚠️ 2026-12-08 评审 P1（安全）：注入必须只在容器里发生。在 launchd
+# 主机上手工/ cron 启动本调度器时，若把 XPC_SERVICE_NAME 注进去，
+# selfcheck/agent 的白名单闸门会把**手工运行**当成生产语境 —— agent
+# 真的推摘要、selfcheck 真的推告警。"能自证是平台拉起的"不能靠
+# "谁跑了 scheduler"来满足。
+# 容器自证：镜像里写死 ENV MW_CONTAINER=1（Dockerfile），另外认
+# docker/podman 的运行时标记文件（不设 ENV 的派生镜像也能工作）。
+def _container_context(environ=None):
+    _env = os.environ if environ is None else environ
+    if _env.get("MW_CONTAINER") == "1":
+        return True
+    return (os.path.exists("/.dockerenv")
+            or os.path.exists("/run/.containerenv"))
+
+
+CONTAINER_CTX = _container_context()
+
+
+def _job_env(name, base):
+    """job 子进程的环境：**容器里**按 job 注入推送语境；非容器原样返回。"""
+    _xpc = XPC_BY_JOB.get(name)
+    if not _xpc or not CONTAINER_CTX:
+        return base
+    env = dict(base)
+    env["XPC_SERVICE_NAME"] = _xpc
+    return env
+
+
+def _next_daily(now_ts, hh, mm):
+    """`now_ts` 之后**严格晚于当前时刻**的下一个 hh:mm（本地时区）。
+
+    纯函数（判据与取值分离），供测试用构造值直接验证 —— 与
+    `_starved_verdict` 同款做法。返回 unix 时间戳。
+    """
+    _lt = time.localtime(now_ts)
+    _today = time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday,
+                          int(hh), int(mm), 0, 0, 0, -1))
+    if _today > now_ts:
+        return _today
+    return _today + 86400
+
+
+def _advance(name, interval, t):
+    """某 job 本轮结束后的下次触发时刻：日历型用下一个墙钟时刻，
+    其余用 interval。"""
+    _d = DAILY_AT.get(name)
+    if _d:
+        return _next_daily(t, _d[0], _d[1])
+    return t + interval
+
+
+def _job_desc(name, interval):
+    """启动日志里的一项 job 描述：日历型显示墙钟，其余显示间隔。"""
+    _d = DAILY_AT.get(name)
+    if _d:
+        return f"{name}/每天{_d[0]:02d}:{_d[1]:02d}"
+    return f"{name}/{interval}s"
 
 
 def _log(msg):
@@ -150,7 +276,7 @@ def _spawn(name, script, root, env):
         # 真正的超时处理在 `_kill_group` 里（`proc.wait(timeout=grace)`）。
         proc = subprocess.Popen(
             [sys.executable, "-B", os.path.join(root, script)],
-            cwd=root, env=env,
+            cwd=root, env=_job_env(name, env),
             stdout=_fo, stderr=_fe,
             stdin=subprocess.DEVNULL,
             # 独立进程组：收 SIGTERM 时能整组杀掉（analyze 会起 curl/claude 子进程）
@@ -238,7 +364,7 @@ def main():
     if _absent:
         _log(f"ℹ️ 本部署没有这些脚本，已从调度表移除：{', '.join(_absent)}"
              f"（容器镜像按 .dockerignore 不含 agent/，属预期）")
-    _log("jobs: " + ", ".join(f"{n}/{iv}s" for n, _s, iv, _p in _jobs)
+    _log("jobs: " + ", ".join(_job_desc(n, iv) for n, _s, iv, _p in _jobs)
          + f" + {WEBUI[0]}(常驻)")
 
     procs = {}        # name -> Popen（只在跑着的 job 里有）
@@ -247,10 +373,16 @@ def main():
     _missing_logged = set()   # 运行期才缺的脚本：每个名字只报一次
     _now = time.time()
     for name, _script, interval, _persist in _jobs:
-        # 对齐 launchd 的 RunAtLoad：collect/watch/agent 是 false（等一个间隔），
-        # selfcheck 是 true（启动就跑一轮）。这里按"间隔"等，selfcheck 首次
-        # 立即跑是它自己的语义（86400s 的间隔不该让首轮等一天）。
-        next_at[name] = _now if interval >= 86400 else _now + interval
+        # 三种首轮时刻，对齐 launchd 的三种语义：
+        #   · RUN_AT_START（selfcheck/warm）—— RunAtLoad，启动立即跑
+        #   · DAILY_AT（warm 若不在 RUN_AT_START 时）—— StartCalendarInterval
+        #   · 其余 —— StartInterval，等一个间隔
+        if name in RUN_AT_START:
+            next_at[name] = _now
+        elif name in DAILY_AT:
+            next_at[name] = _next_daily(_now, *DAILY_AT[name])
+        else:
+            next_at[name] = _now + interval
 
     webui = _spawn(*WEBUI, root, env) if os.path.exists(
         os.path.join(root, WEBUI[1])) else None
@@ -289,12 +421,12 @@ def main():
                             _kill_group(_p, name)
                             procs.pop(name, None)
                             started_at.pop(name, None)
-                            next_at[name] = _t + interval
+                            next_at[name] = _advance(name, interval, _t)
                             continue
                         if _t >= next_at[name]:
                             _log(f"{name} 上一轮未结束（pid={_p.pid}），"
                                  f"本轮跳过 —— 慢轮吞掉了调度")
-                            next_at[name] = _t + interval
+                            next_at[name] = _advance(name, interval, _t)
                         continue
                     # 已结束：记退出码
                     _rc = _p.returncode
@@ -314,7 +446,7 @@ def main():
                         _missing_logged.add(name)
                         _log(f"⚠️ {name}: {script} 运行中消失，本轮起跳过"
                              f"（只报这一次）")
-                    next_at[name] = _t + interval
+                    next_at[name] = _advance(name, interval, _t)
                     continue
                 try:
                     procs[name] = _spawn(name, script, root, env)
@@ -322,7 +454,7 @@ def main():
                     _log(f"{name} 启动 pid={procs[name].pid}")
                 except Exception as _e:
                     _log(f"❌ {name} 启动失败: {type(_e).__name__}: {_e}")
-                next_at[name] = _t + interval
+                next_at[name] = _advance(name, interval, _t)
 
             # ---- webui 常驻 ----
             if webui is not None:

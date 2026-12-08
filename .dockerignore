@@ -39,3 +39,6 @@ conf/launchd/
 # ---- 文档与工具（镜像里不需要） ----
 CONTRIBUTING.md
 docs/
+
+# 容器环境变量（含 AI key / 代理口令；gitignore 之外再挡一层，别进 build 上下文）
+.env

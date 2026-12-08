@@ -3,6 +3,7 @@
 # 用法：
 #   cp conf/config.example.json conf/config.json   # 填入 webhook
 #   cp conf/plan.example.md     conf/plan.md       # 填市场判断
+#   cp .env.example .env                           # 可选：AI key / 代理
 #   docker compose up -d
 #   docker compose logs -f
 #
@@ -44,16 +45,43 @@ services:
       MW_HOST: 0.0.0.0
       MW_HOST_ALLOW_REMOTE: "1"
       MW_PORT: "8787"
-      # 代理：需要经代理访问行情源时才设（留空=禁用）
-      # MW_PROXY: "http://host.docker.internal:7890"
+      # 代理 / AI 凭据等可选变量走 .env（见下面的 env_file）。
+      #
+      # ⚠️ 为什么不在这里写 `MW_PROXY: ${MW_PROXY:-}`：本程序对
+      # `MW_PROXY` 的口径是「**环境变量存在即优先，哪怕空串**」
+      # （2026-12-03 修的：要能用空串临时停用配置里的代理）。写成
+      # `${MW_PROXY:-}` 会在用户没设时注入一个空串，把 conf/config.json
+      # 里的 "proxy" 整段静默覆盖掉 —— 用户明明配了代理却不生效。
+      # env_file 只注入 .env 里真实出现的变量，语义正好。
+
+    env_file:
+      # .env 可选：cp .env.example .env 后按需填写（AI key / 代理）。
+      #
+      # 2026-12-08（容器冒烟实测 P2）：原为 `- .env` —— 文件不存在时
+      # `docker compose config/up` 直接报错，而 README 把这一步标为可选、
+      # 仓库本身也不带 .env：全新检出照文档跳过就会卡在第一步。
+      # 现在 `required: false`：文件不存在 = 未配置（与「从未部署 AI/
+      # 代理」同语义，自检按使用痕迹判红）；存在但写坏仍然报错。
+      # ⚠️ 需要 compose ≥ 2.24（`required` 字段）。
+      - path: .env
+        required: false
 
     volumes:
       # 配置（只读挂载：程序不需要改它，减少误写面）
       - ./conf:/app/conf:ro
-      # 状态与日志（可写）。state/ 里有去重与推送记账，**丢了会重复推送**，
-      # 所以这两个必须落在持久卷上，不能用匿名卷。
-      - ./state:/app/state
-      - ./logs:/app/logs
+      # state/ 与 logs/ 用 **named volume**（2026-12-08 评审 P1）：
+      # 容器以 UID 10001 运行，而 Linux 上 docker 会把**不存在的**
+      # bind-mount 源目录建成 root:root —— 全新 checkout 直接
+      # `docker compose up` 会卡在 entrypoint 的可写检查上。
+      # named volume 首次创建时继承镜像里 /app/state、/app/logs 的属主
+      # （mw:10001），开箱即用；数据同样持久（`docker volume` 管理）。
+      #   · 看内容/备份：docker compose cp market-watch:/app/state ./state-bak
+      #   · state/ 里有去重与推送记账，**丢了会重复推送**，务必随卷备份，
+      #     不要 `docker compose down -v`。
+      # 需要宿主目录直读（并已自行对齐属主）时，换回 bind mount：
+      #   - ./state:/app/state
+      - mw_state:/app/state
+      - mw_logs:/app/logs
 
     ports:
       # 只映射到宿主机回环 —— 配合 webui 无认证的设计
@@ -76,3 +104,7 @@ services:
     # 子进程会走自己的收尾（回滚 inflight、落 state）。
     # 给 30 秒：足够正常收尾；再长会让 `docker compose down` 卡着。
     stop_grace_period: 30s
+
+volumes:
+  mw_state:
+  mw_logs:

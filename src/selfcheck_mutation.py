@@ -1291,6 +1291,22 @@ MUTANTS = [
      "（去掉 → 本机 IP 被风控时 6 个指数关键位段整段消失）",
      "日K兜底"),
 
+    # --- alert._kline_closes 退回裸 curl（2026-12-08 加，P1 修复的变异体）---
+    # 与 kline-tx-proxy-fallback-dropped 同族：同一缺陷的**第二处** ——
+    # 2026-11-03 修 `_kline_ohlc` 时漏了 alert，裸 curl 又活了 5 周。
+    # 2026-12-08 本机 IP 再被腾讯风控（直连全 WAF 页）才暴露：σ 静默
+    # 退回静态值。把取数改回不经过 `_tx_kline_fetch` 的直接 subprocess ——
+    # 正是修复前形态。[网络降级链] 5b 的接线断言应抓。
+    ("kline-closes-bare-curl-back",
+     "alert.py",
+     "        kl = M._tx_kline_fetch(TX_KLINE.format(code=tx, n=n), tx)",
+     '        kl = __import__("subprocess").run(\n'
+     '            ["curl", "-s", "-m", "15", TX_KLINE.format(code=tx, n=n)],\n'
+     '            capture_output=True).stdout   # 注入：退回裸 curl',
+     "[网络降级链] alert._kline_closes 必须走 `_tx_kline_fetch`"
+     "（裸 curl = 本机 IP 被风控时 σ 静默丢失）",
+     "alert._kline_closes() 未调用"),
+
     # --- VIX 备用源被拔（2026-11-03 加，P3 修复的变异体）---
     # 对应修复 `_ov_sina_vix`。腾讯 usVIX 是冻结占位值，VIX 维度全靠新浪。
     # 这里把 overseas() 里的新浪源拿掉 —— 接线断言（_ov_sina_vix 按名引用）
@@ -1647,10 +1663,10 @@ MUTANTS = [
     # 白等 90s（历史真实缺陷，冷却形同虚设）。
     ("fc-fail-not-persisted",
      "marketlib.py",
-     '        _atomic_write_json(_FC_FAIL_FILE,\n'
-     '                           {"until": until,\n'
-     '                            "t": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})',
-     "        pass  # 注入：不再落盘，冷却退化成进程内",
+     '            _atomic_write_json(_FC_FAIL_FILE,\n'
+     '                               {"until": until,\n'
+     '                                "t": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})',
+     "            pass  # 注入：不再落盘，冷却退化成进程内",
      "_fc_fail_set 不落盘 → 跨进程冷却失效"),
 
     # --- [行情取数] quotes 恒返回空（该段应抓）---
@@ -4949,6 +4965,57 @@ MUTANTS = [
      "[预热任务] 停跑判据失效 → warm 连续多日不跑也报「上次预热 …h 前"
      "成功」，缓存吃完 TTL 后热点榜退化成子集而无人知晓",
      "预热任务判据错: 停跑"),
+
+    # --- 空缓存归因（2026-12-08 Docker 首跑假红修复）---
+    # 无预热完成记录时把「空缓存」判成故障 = 容器/新用户第一条告警就是
+    # 假红（首轮自检先于 warm 跑完是常态）。判别力块在 [成分股缓存判据]。
+    ("empty-cache-fresh-judged-fault",
+     "selfcheck.py",
+     '    if warm_payload is _WARM_STATUS_CORRUPT:\n'
+     '        return "fault"\n'
+     '    return "fresh"',
+     '    if warm_payload is _WARM_STATUS_CORRUPT:\n'
+     '        return "fault"\n'
+     '    return "fault"   # 注入：无完成记录也判故障（首日假红）',
+     "[成分股缓存] 空缓存归因失效 → 全新部署（warm 首轮还没跑完）也报"
+     " ❌ 并把 rc 抬成 1，Docker 用户第一天就收到假告警",
+     "成分股缓存判据错: 空缓存归因 None"),
+
+    # --- 可选能力缺失的严重度（2026-12-08 Docker 首跑 UX）---
+    # `[网络降级链]`/`[AI 通道]` 原判据「缺了就红」：容器里 firecrawl/
+    # keenable/claude 从未部署（可选件），rc=1 与每日告警从第一天起常亮；
+    # 但一律不红又会把「用过、后来坏了」（2026-10-23 nvm 升级事故）静默。
+    # 判据抽成 `_opt_cap_verdict`（有使用痕迹才置红），判别力块在
+    # [可选能力判据]。
+    ("optcap-evidence-never-reds",
+     "selfcheck.py",
+     '    if present:\n'
+     '        return "ok"\n'
+     '    if evidence:\n'
+     '        return "red"\n'
+     '    return "info"',
+     '    if present:\n'
+     '        return "ok"\n'
+     '    if evidence:\n'
+     '        return "info"   # 注入：有使用痕迹却缺失也不再置红\n'
+     '    return "info"',
+     "可选能力判据失效 → nvm 升级把 firecrawl/keenable/claude 路径整个"
+     "带走后自检只报 ℹ️「从未部署」，云端兜底与 AI 通道静默报废",
+     "可选能力判据错: 有使用痕迹却缺失"),
+
+    # --- 无代理部署形态（2026-12-08 独立评审 P1）---
+    # 容器/新用户不配代理时 warm 只走代理、必然 rc=2（reason=
+    # "proxy not configured"）。判成 fail 的话首日与每日恒红，且本批
+    # XPC 注入让这条假红开始真推 webhook。判别力块在 [预热任务判据]。
+    ("warm-proxy-skip-judged-fail",
+     "selfcheck.py",
+     '    if _warm_proxy_unconfigured(payload):\n'
+     '        if members_present is False:',
+     '    if False:   # 注入：无代理部署形态不再放行\n'
+     '        if members_present is False:',
+     "[预热任务]/[成分股缓存] 把「未配置代理且从未预热」判成故障 → 无代理"
+     "容器首日与每日 rc=1 并推假告警（warm 只走代理，是部署形态不是故障）",
+     "预热任务判据错: 未配置代理且从未预热"),
 
     # --- 占位剔除余段头（2026-11-20，实推缺陷）---
     # 生产 5 条推送里出现过光秃秃的 `**热点**` 段头、下面空无一字。

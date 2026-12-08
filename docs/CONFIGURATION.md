@@ -5,8 +5,9 @@
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `MW_DIR` | `~/.market-watch` | 数据根目录（容器里设 `/app`） |
-| `MW_PROXY` | 空（禁用） | 代理地址，如 `http://127.0.0.1:7890` |
-| `MW_LAUNCHD_PREFIX` | `com.mison.market` | launchd 标签前缀 |
+| `MW_PROXY` | 未设置→读 config.json | 代理地址，如 `http://127.0.0.1:7890`。**变量出现即生效，空串也算显式值**（`MW_PROXY=` 表示"不用代理"并覆盖 config.json 的 `proxy` 字段） |
+| `ANTHROPIC_API_KEY` | 空 | claude CLI 的凭据；出现即视为"AI 已部署"的证据（见「容器部署」一节）。容器里经 `.env` 注入 |
+| `MW_LAUNCHD_PREFIX` | `com.mison.market` | launchd 标签前缀；容器里决定自检「生产语境」认的 label（`<前缀>selfcheck`），迁移自自定义 label 的部署需要同步 |
 | `MW_LAUNCHAGENTS` | `~/Library/LaunchAgents` | launchd plist 目录覆盖（沙箱/异机部署用；自检按此目录对账定时任务与 watch plist 的环境变量） |
 | `MW_FULL` | — | 变异测试强制全量 |
 | `MW_ONLY` | — | 只跑指定变异体（`a\|b\|c`） |
@@ -45,12 +46,21 @@
 主机失败进入 5 分钟冷却（按连续失败次数指数退避，封顶 1 小时），
 到期后半开探测自动恢复。
 
+⚠️ 自检 `[网络降级链]` 按「使用痕迹」判定可选能力缺失：firecrawl 的
+痕迹包括 `state/cache/firecrawl_fail.json`（失败记录；成功调用也会
+写入 `ok_ts`，文件保留不删）、CLI 凭据目录
+（`~/Library/Application Support/firecrawl-cli` 或
+`~/.config/firecrawl-cli`）、`FIRECRAWL_API_KEY`。
+决定**弃用** firecrawl 时请删掉该记录文件（或整段缓存），否则自检会
+持续按「用过、后来坏了」置红；同理 keenable 的痕迹是
+`state/cache/keenable_usage.json`。
+
 **成分股缓存**（`state/cache/members/`，TTL 7 天）：冷启动/过期后热点榜
 会先以子集运行（推送标注「成分股未取全」）。可运行
 `python3 tools/warm_members.py` 走代理并行预热（全市场约 1058 个板块，
 实测 74s；`--limit N` 只预热前 N 个，调试用），之后各轮直接命中。
-launchd 每日 08:30 跑一次；非交易日且缓存 <5 天、期间无交易日时自动跳过，
-缓存接近 TTL 或工作日漏跑时会在周末补跑。
+launchd 与容器调度器都每日 08:30 跑一次；非交易日且缓存 <5 天、期间无
+交易日时自动跳过，缓存接近 TTL 或工作日漏跑时会在周末补跑。
 
 每次**完整**运行会在 `state/cache/` 下写一份 marketwarm-status.json 状态文件
 （0600，含 `ts/rc/reason`）；`--limit` 调试运行不覆盖它。自检 `[预热任务]` 在
@@ -76,11 +86,49 @@ rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过�
 
 ---
 
+## 容器部署（Docker / Linux）
+
+容器里没有 launchd，调度由 `src/scheduler.py` 接管。它复现的 launchd
+语义与容器专属行为：
+
+- **同一 job 不并发**、**webui 常驻 + 退避重启**（见 scheduler.py 文档）；
+- **warm 是日历任务**：每天 **08:30** 墙钟触发（对齐 launchd 的
+  `StartCalendarInterval`），不是"从容器启动时刻起算 86400s"；
+  `selfcheck` / `warm` 启动即跑一轮（`RunAtLoad`）。已知差异：日历槽
+  到点时上一轮还在跑，调度器**跳过该槽、不补跑**（launchd 会合并延后
+  补跑一次）；对 warm 无实际损失（在跑的那轮刚做过同样的工作）。
+- **推送语境由调度器注入（仅容器内）**：`XPC_SERVICE_NAME` 按 job 注入
+  （selfcheck → `<MW_LAUNCHD_PREFIX>selfcheck`，agent →
+  `com.mison.marketagent`）。容器里没有 launchd、这个变量天然不存在，
+  而两处推送守卫都是**白名单**——不注入的话，自检 rc=1 的 webhook 告警
+  和 agent 摘要推送会**静默不发**。注入只在容器环境发生（镜像写死
+  `MW_CONTAINER=1`，或 `/.dockerenv`/`/run/.containerenv` 标记）：
+  launchd 主机上手工/cron 启动调度器**不会**注入，手工运行不会被当成
+  生产语境。⚠️ 但 `analyze.py` 的推送**没有**语境闸门，手工跑会真实
+  推送（演练先 `touch state/DRY_RUN`）。
+- **数据卷**：compose 用 named volume（`mw_state`/`mw_logs`）承载
+  `state/` 与 `logs/` —— 容器 UID 10001 对 named volume 首启即可写，
+  避免 Linux 上 bind-mount 目录被 docker 建为 root:root 的启动失败。
+  备份用 `docker compose cp`，`state/` 是推送去重记账，别 `down -v`。
+- **可选能力按"使用痕迹"判红**：firecrawl / keenable / claude CLI 在
+  **从未部署**的容器里缺失 → `ℹ️`（部署形态，不是故障）；本机有使用
+  痕迹（firecrawl 失败记录、keenable 用量文件、`~/.claude`、
+  `ANTHROPIC_API_KEY`）却缺失 → ❌（nvm 升级事故形态）。
+- **全新卷首跑**：成分股缓存为空且预热尚无完成记录 → 记「未验证」
+  （warm 首轮要几分钟，自检先到是常态），预热跑完后按正常口径判定。
+
+`.env`（`cp .env.example .env`）是容器里注入可选变量（AI key / 代理）
+的入口；compose 用 `env_file` 注入，**只注入真实出现的变量** —— 别在
+compose 的 `environment:` 里写 `MW_PROXY: ${MW_PROXY:-}`，那会在未设置
+时注入空串，把 `conf/config.json` 的 `proxy` 静默覆盖掉。
+
+---
+
 
 ## 已知限制
 
 - **调度平台**：macOS 用 `launchd`；Linux/容器用内置 `src/scheduler.py`
-  （见 README 的「常驻（Docker / Linux）」一节与 `Dockerfile`）。Windows 未支持
+  （见 README 与 `Dockerfile`）。Windows 未支持
 - **板块数据以单源为主**：东财提供完整口径；其不可达时仅有新浪行业
   粗分类降级（无资金/涨跌家数字段），已在推送中标注
 - **资金流字段无替代**：`f62`/`f184` 是东财独有加工数据

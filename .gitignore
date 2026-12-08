@@ -33,3 +33,6 @@ test-output-*/
 
 # Added by ggshield
 .cache_ggshield
+
+# 容器环境变量（含密钥）
+.env

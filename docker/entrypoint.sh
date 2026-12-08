@@ -46,17 +46,63 @@ if [ -n "$_missing" ]; then
 fi
 _ok "配置文件齐全（config.json / sectors.json / plan.md）"
 
-# sectors.json 是唯一随镜像发布的配置（无可执行凭据），但用户若覆盖了
-# 就用自己的 —— 这里只做合法性校验，避免挂错文件。
+# 两份 JSON 的合法性 + webhook 可用性 —— 都在启动时拦，别让它半死不活：
+#   · sectors.json 挂错文件（不是 JSON）→ 每轮取数都炸；
+#   · 模板 webhook 没替换 / webhook 为空 → 程序能跑、日志干净，唯独一条
+#     推送都发不出去（企业微信对无效 key 返回 errcode，程序按投递失败
+#     静默重试）。这正是本入口要消灭的形态，启动即拦。
 if command -v python3 >/dev/null 2>&1; then
-  python3 - <<'PY' || _die "conf/sectors.json 不是合法 JSON —— 请检查挂载的文件"
+  python3 - <<'PY' || _die "conf/ 下的配置校验失败（见上）"
 import json, sys
+
+
+def _load_json(p):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except PermissionError as e:
+        # 误配提示分型：Linux 上把 conf 打成 600 而属主又不是容器 UID
+        # （10001）时，程序整段读不到 —— 报成「不是合法 JSON」会把人
+        # 引向错误方向（2026-12-08 复评 P1）。
+        sys.exit(f"  {p} 不可读（{e}）—— 文件属主与容器 UID(10001) 不一致？\n"
+                 f"   二选一：chown 10001:10001 conf/*.json conf/plan.md，\n"
+                 f"   或保持 644（只读挂载推荐 644；自检会对只读文件记未验证）")
+    except Exception as e:
+        sys.exit(f"  {p} 不是合法 JSON: {type(e).__name__}: {e}")
+
+
+# plan.md 是挂载进来的个人文件，同样先验证可读 —— 读不到时后面的
+# 每一轮 analyze 都会失败，启动即拦比半死不活好。
 try:
-    json.load(open("conf/sectors.json", encoding="utf-8"))
+    with open("conf/plan.md", encoding="utf-8") as f:
+        f.read(1)
 except Exception as e:
-    sys.exit(f"  {type(e).__name__}: {e}")
+    sys.exit(f"  conf/plan.md 不可读（{type(e).__name__}: {e}）—— "
+             f"检查挂载与属主（容器 UID 10001）")
+
+_load_json("conf/sectors.json")
+c = _load_json("conf/config.json")
+# 类型先于内容（2026-12-08 复评 P2）：JSON 里 webhook=123 时 str() 会
+# 让启动校验通过，而 analyze.py 的推送校验随后拒收 —— 容器 keep
+# running 却一条消息都发不出去。要求**字符串**且是 https URL。
+w = c.get("webhook") if isinstance(c, dict) else None
+if not isinstance(w, str) or not w.strip():
+    sys.exit("  conf/config.json 的 webhook 缺失或不是字符串 —— "
+             '填 "webhook": "https://qyapi.weixin.qq.com/..."')
+w = w.strip()
+if "REPLACE_WITH_YOUR_KEY" in w:
+    sys.exit("  conf/config.json 的 webhook 还是模板占位符（REPLACE_WITH_YOUR_KEY）\n"
+             "   到企业微信群机器人设置里复制真实 webhook 填入，例如：\n"
+             '     "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx"')
+if not w.startswith("https://"):
+    sys.exit("  conf/config.json 的 webhook 不是 https:// URL —— "
+             "企业微信机器人地址以 https://qyapi.weixin.qq.com/ 开头")
 PY
-  _ok "sectors.json 合法"
+  _ok "配置校验通过（JSON 合法、webhook 已配置、plan.md 可读）"
+else
+  # 基础镜像保证有 python3；派生镜像删掉它时至少让这层降级可见，
+  # 而不是静默跳过整段校验。
+  _warn "未找到 python3 —— 跳过 conf/ 的 JSON/webhook 校验"
 fi
 
 # ---------- 3. 目录与权限 ----------

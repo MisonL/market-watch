@@ -8,14 +8,14 @@
 ### 第一层：单元测试 + 自检
 
 ```bash
-bash tests/run_all.sh        # 122 个测试文件，分钟级（并发度自适应）
+bash tests/run_all.sh        # 127 个测试文件，分钟级（并发度自适应）
 python3 src/selfcheck.py     # 契约校验 + 健康检查，1~3 分钟
 ```
 
 这一层跟普通项目一样，改坏了会红。
 
 `run_all` 对每个用例导出独立的 `MW_DIR` 与 `MW_FC_PACE_FILE`，用例不得写
-生产状态或 firecrawl 账号级配额窗口。用例数下限 122（删/改名一个文件会
+生产状态或 firecrawl 账号级配额窗口。用例数下限 127（删/改名一个文件会
 直接判失败，改测试时同步调 `tests/run_all.sh` 的 `_MIN_TESTS`）。
 
 ### 第二层：变异测试（关键）
@@ -27,7 +27,7 @@ MW_FULL=1 python3 src/selfcheck_mutation.py
 ```
 
 它的逻辑是：**往源码里注入一个已知缺陷，看自检能不能抓住**。
-413 个变异体，每个都是一条 `(name, file, old, new, desc, must_contain)`：
+419 个变异体，每个都是一条 `(name, file, old, new, desc, must_contain)`：
 
 ```python
 ("hk-calendar-emptied",
@@ -119,12 +119,12 @@ MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 发布前检查清单：
 
 1. `git status` 干净；没有密钥/生成物/无关改动。
-2. `bash tests/run_all.sh`：本机满配（含 agent/.venv）122 通过/0 跳过/
-   0 失败（rc=0）；无 agent/.venv 的检出与 CI 是 114 通过/8 跳过/0 失败
+2. `bash tests/run_all.sh`：本机满配（含 agent/.venv）127 通过/0 跳过/
+   0 失败（rc=0）；无 agent/.venv 的检出与 CI 是 119 通过/8 跳过/0 失败
    （rc=2 —— 跳过不算验证过，见 run_all.sh 文件尾的返回码说明）。
 3. `python3 src/selfcheck.py` rc=0。
-4. `python3 tests/test_anchor_integrity.py`：413 条变异体、0 条失配
-   （29 条特殊注入器跳过、384 条逐字匹配）。
+4. `python3 tests/test_anchor_integrity.py`：419 条变异体、0 条失配
+   （29 条特殊注入器跳过、390 条逐字匹配）。
 5. 大改跑全量变异，或在发布说明里写明“未跑全量”。
 6. 在目标 commit 上跑 CI 并等绿，再打 tag / 发 Release。
 7. 按 `docs/RELEASE.md` 确认备份与回滚路径；发布后盯一轮核心推送与自检。

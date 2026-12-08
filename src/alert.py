@@ -56,7 +56,6 @@ TX_HK_INDEX = {
 
 def _kline_closes(secid, n):
     """取日K收盘价序列。含损坏校验：出现不可能的单日波动即判定源不可信。"""
-    import subprocess as _sp
     mkt, code = secid.split(".")
     tx = ("sh" if mkt == "1" else "sz") + code if mkt in ("0","1") else None
     if not tx:
@@ -89,27 +88,28 @@ def _kline_closes(secid, n):
                         if isinstance(x, str)]
             except (TypeError, KeyError, AttributeError, ValueError, IndexError):
                 return None
+    # ⚠⚠ 2026-12-08（P1，run_all 真实网络断言实测）：本分支曾是**裸 curl**
+    # —— 全库最后一个不走「直连→代理」降级链的取数路径（同型缺陷在
+    # `marketlib._kline_ohlc` 已于 2026-11-03 修复，这里当时漏了）。
+    # 当天本机 IP 被腾讯风控（直连一律 WAF 挑战页），本函数静默返回
+    # None → `ewma_sigma` 退回静态值，紧急推送阈值基于错误 σ ——
+    # 与 2026-11-02 关键位段整段消失完全同型，且更隐蔽（σ 退化无日志）。
+    # 改走 `M._tx_kline_fetch`：直连失败自动经代理重试（风控针对本机
+    # IP，代理出口能救）；两路都挂返回 None（上层照旧按"源不可信"
+    # 处理）。`_tx_kline_fetch` 内部带 Python 级超时（timeout+5），
+    # 原先 2026-10-21 注释里担心的 DNS 卡死同样被覆盖。
     try:
-        # ⚠️ Python 层超时**必须显式给**（2026-10-21 补）：`curl -m 15`
-        # 盖不住 DNS 解析卡死（resolver 挂起时 curl 停在 connect 之前，
-        # -m 不计时）。本函数在 `should_alert()` 的紧急推送判定里被调用，
-        # 卡住就等于**整轮紧急推送判定挂死** —— 而它跑在 analyze 的主路径上，
-        # 后果是整轮不退出、后续槽位全被 launchd 丢弃，且日志无痕。
-        # marketlib 的 cj / proxy_get 都写了 `timeout=... + 5`，这里对齐。
-        raw = _sp.run(["curl","-s","-m","15",TX_KLINE.format(code=tx, n=n)],
-                      capture_output=True, timeout=20).stdout.decode(
-                          "utf-8","ignore")
-        import json as _json
-        j = _json.loads(raw)
-        node = j["data"][tx]
-        kl = node.get("qfqday") or node.get("day") or []
-        px = [float(r[2]) for r in kl]          # [日期,开,收,高,低,量]
-    except _sp.TimeoutExpired:
-        # 超时 = 本次拿不到，不是坏数据。与下面几条一样返回 None，
-        # 让调用方按"源不可信"处理（宁可缺数据，不要错数据）。
-        _log(f"K线取数超时({secid}，20s) —— 本次跳过", "ALERT")
-        return None
+        kl = M._tx_kline_fetch(TX_KLINE.format(code=tx, n=n), tx)
     except Exception:
+        return None
+    if not kl:
+        # 原先这里静默 None：σ 为什么退化、什么时候退化的都查不到。
+        _log(f"K线取数失败({secid}) —— 直连与代理均不可用，本次跳过",
+             "ALERT")
+        return None
+    try:
+        px = [float(r[2]) for r in kl]          # [日期,开,收,高,低,量]
+    except (TypeError, ValueError, IndexError):
         return None
     if len(px) < 20:
         return None

@@ -83,7 +83,7 @@ check(_src.count("for name, script, interval, _persist in _jobs:") ==1,
 	"主循环没有遍历筛过的 _jobs（会照旧每轮判缺文件）")
 check("for name, _script, interval, _persist in _jobs:" in _src,
 	"next_at 初始化没有遍历筛过的 _jobs")
-check("_log(\"jobs: \" + \", \".join(f\"{n}/{iv}s\" for n, _s, iv, _p in _jobs)"
+check("_log(\"jobs: \" + \", \".join(_job_desc(n, iv) for n, _s, iv, _p in _jobs)"
 	in _src, "启动日志里的 job 列表还不是筛过的表（与实际调度不一致）")
 check('_log(f"⚠️ {name}: {script} 不存在，跳过")' not in _src,
 	"仍留着每轮复读的「不存在，跳过」日志（应改为启动期一次 + 运行期只报一次）")

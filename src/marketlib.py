@@ -2675,8 +2675,13 @@ def _nvm_bin(sub: str = "", root: str | None = None) -> str:
 # （2026-10-25 审查）：nvm 半装态下某个版本可能只有 node 没有 firecrawl，
 # 统一取"最大版本的 bin"会让缺 firecrawl 的那版把整层兜底带垮。
 # 传 `sub` 时 `_nvm_bin` 会逐个版本验证该文件确实存在。
-_FIRECRAWL_NODE = _nvm_bin("node")
-_FIRECRAWL_CLI = _nvm_bin("firecrawl")
+#
+# ⚠️ 2026-12-08（Docker 优先）：nvm 路径之外必须有 PATH 兜底 —— Linux/
+# 容器里没有 nvm，node/firecrawl 走发行版或 `npm i -g`（/usr/local/bin），
+# 只在 PATH 里。原实现 nvm 找不到就直接空串 → 用户明明在镜像里装好了
+# CLI，firecrawl 兜底层仍永远不可用。nvm 优先保持本机行为不变。
+_FIRECRAWL_NODE = _nvm_bin("node") or (shutil.which("node") or "")
+_FIRECRAWL_CLI = _nvm_bin("firecrawl") or (shutil.which("firecrawl") or "")
 FIRECRAWL_TIMEOUT = 90          # 单次抓取上限（云端抓取通常 5~20s）
 # 连续失败后的冷却截止（避免每轮都白等 90s）。
 #
@@ -2688,6 +2693,40 @@ FIRECRAWL_TIMEOUT = 90          # 单次抓取上限（云端抓取通常 5~20s�
 # 单次失败往返 3.24s，当日 18 次失败全部未跨轮冷却。
 # 落盘范式与本文件 `_HOLIDAY_WARN_FILE` / alert 的 `none_ts.json` 一致。
 _FC_FAIL_FILE = p_cache("firecrawl_fail.json")
+
+# firecrawl 状态文件的**跨进程写锁**（2026-12-08 复评 P1）。
+#
+# ⚠️ 三个写者（`_fc_ok` / `_fc_fail_set` / `_fc_fail_bump`）原先都是无锁
+# 读改写：成功方读到旧快照 → 失败方写入新 `until` → 成功方整份写回，
+# 把刚设的冷却覆盖成 0（`[实测]` 隔离竞态探针复现）。后果是对故障网关
+# 多打几次请求（额度/风控面），概率低但形态真实。
+# 锁文件与数据文件分离：数据写仍是"唯一临时名 + os.replace"的原子替换，
+# 锁只负责让读-改-写三步不被交错。锁拿不到时退化为旧行为（不阻塞取数）。
+_FC_LOCK = p_cache("firecrawl.lock")
+
+
+def _fc_state_update(fn):
+    """在共享 flock 下执行 firecrawl 状态文件的读改写；锁不可用则直接跑。"""
+    try:
+        import fcntl as _fcl
+        _fh = _open_lockfile(_FC_LOCK)
+    except Exception:
+        return fn()
+    try:
+        try:
+            _fcl.flock(_fh, _fcl.LOCK_EX)
+        except OSError:
+            pass
+        return fn()
+    finally:
+        try:
+            _fcl.flock(_fh, _fcl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            _fh.close()
+        except OSError:
+            pass
 
 
 # ⚠️⚠️ 2026-11-24 第三次修（前两次都是"给单个入口开小灶"，这里是治类）：
@@ -2727,12 +2766,15 @@ def _fc_fail_get():
 
 def _fc_fail_set(until):
     """写冷却截止时刻。写失败不影响取数（退化成进程内冷却）。"""
-    try:
-        _atomic_write_json(_FC_FAIL_FILE,
-                           {"until": until,
-                            "t": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    except Exception:
-        pass
+    def _w():
+        try:
+            _atomic_write_json(_FC_FAIL_FILE,
+                               {"until": until,
+                                "t": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        except Exception:
+            pass
+
+    _fc_state_update(_w)
 
 
 def _fc_fail_bump():
@@ -2745,39 +2787,53 @@ def _fc_fail_bump():
     "计数清零了但冷却还在"（或反过来）的中间态 —— 那正是本仓库反复
     修的「同一真值抄两份」。
     """
-    _n = 1
-    try:
-        _d = _load_json(_FC_FAIL_FILE, {}) or {}
-        _prev = _d.get("n")
-        _n = (int(_prev) + 1) if isnum(_prev) and int(_prev) >= 1 else 1
-    except Exception:
+    def _w():
         _n = 1
-    _delay = min(FC_ESCALATE_BASE * (2 ** (_n - 1)), FC_ESCALATE_MAX)
-    try:
-        _atomic_write_json(_FC_FAIL_FILE,
-                           {"until": time.time() + _delay,
-                            "n": _n,
-                            "t": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    except Exception:
-        pass
-    return _delay, _n
+        try:
+            _d = _load_json(_FC_FAIL_FILE, {}) or {}
+            _prev = _d.get("n")
+            _n = (int(_prev) + 1) if isnum(_prev) and int(_prev) >= 1 else 1
+        except Exception:
+            _n = 1
+        _delay = min(FC_ESCALATE_BASE * (2 ** (_n - 1)), FC_ESCALATE_MAX)
+        try:
+            _atomic_write_json(_FC_FAIL_FILE,
+                               {"until": time.time() + _delay,
+                                "n": _n,
+                                "t": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        except Exception:
+            pass
+        return _delay, _n
+
+    return _fc_state_update(_w)
 
 
 def _fc_ok():
-    """firecrawl 成功一次 -> 连续失败计数清零。
+    """firecrawl 成功一次 -> 连续失败计数清零，**并留下"用过"的证据**。
 
     ⚠️ 必须**真的清**，不能只在内存里清：本进程每 300s 就被 launchd
     重起，内存里的计数活不过一轮。
     ⚠️ 只清计数、**不动** `until`：成功的那次调用本来就已经过了冷却
     （否则它根本不会被发出），无谓改写只会放大并发写冲突。
+    ⚠️ 2026-12-08（Codex 评审 P1）：原实现只在失败计数非零时才重写
+    文件 —— 从没失败过的机器成功一次后**什么文件都不产生**；nvm 升级
+    把 CLI 带走后，自检"有使用痕迹才置红"的证据判据
+    （`selfcheck._opt_cap_evidence`）会误判"从未部署"而静默降级。
+    现在成功一律落盘（保留原 until/失败计数结构，只加 ok_ts），
+    文件存在本身 = 该能力被真实使用过。
     """
-    try:
-        _d = _load_json(_FC_FAIL_FILE, {}) or {}
-        if isinstance(_d, dict) and _d.get("n"):
+    def _w():
+        try:
+            _d = _load_json(_FC_FAIL_FILE, {}) or {}
+            if not isinstance(_d, dict):
+                _d = {}
             _d["n"] = 0
+            _d["ok_ts"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             _atomic_write_json(_FC_FAIL_FILE, _d)
-    except Exception:
-        pass
+        except Exception:
+            pass
+
+    _fc_state_update(_w)
 
 
 def _proxy_host_key(url):
