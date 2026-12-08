@@ -41,7 +41,7 @@ from typing import Any, TypedDict
 # 38 个测试、以及生产里的 collect/analyze 全起不来。
 #
 # `[实测]` GitHub Actions 的 3.11 job：38 个测试失败，全部是这个错；
-# 本机 `/Users/mison/.local/bin/python3.11` 可完整复现（traceback 指到
+# 本机 `/Users/<user>/.local/bin/python3.11` 可完整复现（traceback 指到
 # 本文件的 `def isnum` 那一行）。
 #
 # 修法：兜底用一个**可下标**的代理对象 —— 它被调用时返回第一个参数，
