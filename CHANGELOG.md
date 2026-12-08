@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [2026-12-08.2]
+
+同日第二次发布（Docker 优先部署批）。
+
 ### Added
 
 - **容器调度器补齐 launchd 的三个生产语义缺口**（Docker 优先部署，
@@ -176,6 +180,17 @@
   （scheduler 自身无）；warm 首轮 rc=2（proxy not configured，符合
   设计）；容器内 selfcheck 唯一 ❌ 为 eastmoney（容器未配代理时直连被
   封的真实信号，其余 21 项 ℹ️/未验证）——可选能力零假红。
+
+### 发布门槛偏离（按 CONTRIBUTING 发布前检查清单第 3 条写明范围）
+
+- 第 3 条 `selfcheck` rc=0 本次未达成：发版时（22:2x 盘外）自检 rc=1，
+  唯一红项是「当日模板兜底 **10/10 轮**」—— 2026-12-08 全天 AI 单轮
+  超时（自检原文归因：取数只占预算 <4 成，是 AI 自己跑太久），属当日
+  生产 AI 通道实况，与本批代码无关（本批未改 AI 调用路径；今晨
+  release-2026-12-08 已就同一红项记录过一次偏离）。同一次运行里本批
+  相关项（可选能力判据、成分股缓存、预热任务、状态文件权限）均为
+  ✅/ℹ️；另 3 项未验证为 baidu 风控窗口、历史日回退无日志覆盖、
+  盘外存活检查不适用。
 
 ## [2026-12-08]
 
@@ -719,7 +734,10 @@
 - 全面复核：`_fmt_yi` 非有限值、`_site_of` 端口/IPv4、`source_stat.json`
   只写不读（已接入 `/api/summary.sources`）。
 
-[Unreleased]: https://github.com/MisonL/market-watch/compare/release-2026-12-06...main
+[Unreleased]: https://github.com/MisonL/market-watch/compare/release-2026-12-08.2...main
+[2026-12-08.2]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-08.2
+[2026-12-08]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-08
+[2026-12-07]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-07
 [2026-12-06]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-06
 [2026-12-04]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-04
 [2026-12-01]: https://github.com/MisonL/market-watch/releases/tag/release-2026-12-01
