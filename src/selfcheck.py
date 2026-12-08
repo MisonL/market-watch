@@ -8197,6 +8197,68 @@ def _main(ok_all):
         print(f"  ⚠️  预热状态检查异常（本项未验证）: "
               f"{type(_e_wst).__name__}: {_e_wst}")
 
+    # 11.44b) 预热任务判据的**判别力自检** —— 纯函数喂构造值
+    #
+    # ⚠️ 为什么必须单独测：沙箱的 marketwarm-status.json 要么缺失、
+    # 要么是生产快照（健康 rc=0、小时级年龄），「rc≠0」「停跑 48h」
+    # 这些异常形态在沙箱里**永远出现不了** —— 该段在 v6 全量变异里
+    # 因此是零覆盖段（没有任何变异体能验证它的判别力）。与
+    # [吞槽位归因]/[成分股缓存判据] 同型：判据抽纯函数、构造值直接喂。
+    print("\n[预热任务判据]")
+    try:
+        _wv_now = 1_800_000_000.0
+        _wv_cases = [
+            # (说明, payload, trading_days_elapsed, 期望 state)
+            ("健康：1.6h 前 rc=0",
+             {"ts": _wv_now - 1.6 * 3600, "rc": 0, "reason": "ok"}, 0, "ok"),
+            ("失败：rc=2 必须置红（哪怕刚跑完）",
+             {"ts": _wv_now - 60, "rc": 2, "reason": "proxy-down"}, 0, "fail"),
+            ("停跑：48h 且期间有交易日",
+             {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"}, 1, "fail"),
+            ("长假：48h 但 0 个交易日（无需运行）",
+             {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"}, 0, "ok"),
+            ("非交易日跳过：缓存仍新鲜",
+             {"ts": _wv_now - 2 * 3600, "rc": 0,
+              "reason": "non-trading-day-skip"}, 0, "ok"),
+            ("缺状态文件", None, None, "unverified"),
+            ("坏时间戳", {"ts": "yesterday", "rc": 0}, None, "unverified"),
+            ("未来时间戳", {"ts": _wv_now + 3600, "rc": 0}, None, "unverified"),
+            ("缺 rc", {"ts": _wv_now - 60}, None, "unverified"),
+        ]
+        _wv_bad = []
+        for _wn, _wp, _wtd, _wexp in _wv_cases:
+            _wgot, _wmsg = _warm_status_verdict(
+                _wp, now=_wv_now, trading_days_elapsed=_wtd)
+            if _wgot != _wexp:
+                _wv_bad.append(f"{_wn}: 得 {_wgot!r}，期望 {_wexp!r}")
+        # 接线断言：判据必须真的接进 [预热任务]（判据在、调用没接上，
+        # 上面用例全绿而生产仍按老规则报）。AST 找调用点。
+        try:
+            import ast as _ast_wv
+            _wv_src = open(os.path.abspath(__file__), encoding="utf-8").read()
+            _wv_calls = [n for n in _ast_wv.walk(_ast_wv.parse(_wv_src))
+                         if isinstance(n, _ast_wv.Call)
+                         and isinstance(n.func, _ast_wv.Name)
+                         and n.func.id == "_warm_status_verdict"]
+            if len(_wv_calls) < 2:
+                _wv_bad.append(
+                    f"源码里 `_warm_status_verdict` 的调用点只有 "
+                    f"{len(_wv_calls)} 处 —— 判据没接进 [预热任务]")
+        except Exception as _ewv:
+            _wv_bad.append(f"接线断言无法解析自身源码: {_ewv}")
+        if _wv_bad:
+            for _wb in _wv_bad:
+                print(f"  ❌ 预热任务判据错: {_wb}")
+            ok_all = False
+        else:
+            print(f"  ✅ {len(_wv_cases)} 种构造值判定正确"
+                  f"（rc/停跑/长假/脏数据）+ 接线在位")
+    except Exception as _e_wv:
+        _unverified[0] += 1
+        print(f"  ❌ 预热任务判据自检异常（本项未生效）: "
+              f"{type(_e_wv).__name__}: {_e_wv}")
+        ok_all = False
+
     # 11.45) 新鲜度闸门的**覆盖面**：每条取数路径都必须带上 _ts。
     #
     # ⚠️ 为什么单列一项：`quotes()` 末尾的陈旧数据闸门只对**带 _ts 的行**
@@ -11552,7 +11614,7 @@ def _main(ok_all):
                                   ("agent/memory.md", True)):
             _fp_md = os.path.join(DIR, _rel_md)
             if os.path.exists(_fp_md) and _sens22(_fp_md) != _want_md:
-                _bad22.append(f"敏感 .md 分类错误: {_rel_md} "
+                _bad22.append(f"敏感文件分类错误: {_rel_md} "
                               f"应 {'敏感' if _want_md else '公开'}")
         # 合成路径锚：上面的真实文件锚依赖文件存在（变异沙箱只拷了
         # conf/plan.md；全新安装的 MW_DIR 沙箱里三个文件都没有），故真实
@@ -11578,7 +11640,7 @@ def _main(ok_all):
                 (os.path.join(DIR, ".git", "config"), False),
                 (os.path.join(DIR, "plan.md"), True)):
             if _sens22(_syn_md) != _want_md:
-                _bad22.append(f"敏感 .md 分类错误: {_syn_md} "
+                _bad22.append(f"敏感文件分类错误: {_syn_md} "
                               f"应 {'敏感' if _want_md else '公开'}（合成路径）")
 
         def _dir_link_bad22(_f):

@@ -4936,6 +4936,20 @@ MUTANTS = [
      "无感知的盲区同型）",
      "成分股缓存判据错: 超过 TTL+1"),
 
+    # --- 预热任务停跑判据（2026-12-08 补最后一个零覆盖段）---
+    # 沙箱的 marketwarm-status.json 要么缺失、要么是健康快照（rc=0、
+    # 小时级年龄），「rc≠0」「停跑 48h」永远造不出来 → v6 时该段零覆盖。
+    # 修法与 [成分股缓存判据] 同款：自检内加构造值判别力块
+    # （[预热任务判据]），本变异体即有射程。
+    ("warm-status-age-rule-never-fires",
+     "selfcheck.py",
+     '    if _age > max_age:\n        if trading_days_elapsed == 0:',
+     '    if False:   # 注入：预热停跑（超龄）不再判红\n'
+     '        if trading_days_elapsed == 0:',
+     "[预热任务] 停跑判据失效 → warm 连续多日不跑也报「上次预热 …h 前"
+     "成功」，缓存吃完 TTL 后热点榜退化成子集而无人知晓",
+     "预热任务判据错: 停跑"),
+
     # --- 占位剔除余段头（2026-11-20，实推缺陷）---
     # 生产 5 条推送里出现过光秃秃的 `**热点**` 段头、下面空无一字。
     # 判据在 selfcheck 的 [占位剔除余段头]（删得掉 + 不误伤 两头都测）。
@@ -7203,6 +7217,20 @@ def _inj_planmd_pct_read_as_threshold(S, name, old, new, p, sc):
         _ast_pp.parse(_new_sc)
     except SyntaxError:
         return False
+    # ⚠️ 夹具百分比 3.4 与「真实阈值恰好也是 3.4」相撞时触发条件不成立
+    # （2026-12-08 独立评审 P3-2）：点位阈值（当前 3367.15）撞上百分比
+    # 的概率可忽略，但真撞上时绝不能静默失去触发 —— 拒绝注入，让回归
+    # 报告「跳过」而不是又一个假漏网。
+    try:
+        import json as _js_pp
+        with open(os.path.join(S, "conf", "sectors.json"),
+                  encoding="utf-8") as _f_pp:
+            _thd_pp = ((_js_pp.load(_f_pp) or {}).get("thresholds")
+                       or {}).get("hstech_down")
+        if _thd_pp is not None and abs(float(_thd_pp) - 3.4) < 1e-9:
+            return False
+    except Exception:
+        pass        # sectors.json 缺失/坏形状按不碰撞处理（注入后自然暴露）
     open(p, "w").write(_new_sc)
     _pp = os.path.join(S, "conf", "plan.md")
     try:
