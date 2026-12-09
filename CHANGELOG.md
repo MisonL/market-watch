@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **容器运行时切到 SDK 驱动（release-2026-12-09 部署，2026-12-09 18:22）**：
+  81.4 镜像链重建为 `mw-20261209.1`（基础层）+ `mw-sdk-20261209.1`（AI 层：
+  claude-code 2.1.335 / firecrawl-cli 1.30.0 / keenable 0.9.0 /
+  claude-agent-sdk 0.2.165 / agent venv 预构建），compose override v2 接位
+  （旧 override 原位备份）。容器实测：自检 `[AI 通道]` ✅ AI 驱动=sdk
+  （冒烟 5.0s 真实返回）、镜像内桥测试 90 断言全过（一次性容器）、
+  `CLAUDE_CONFIG_DIR` 下 `.claude.json`/transcript/plugins 均 0600、
+  `[投递结果]` 当日模板兜底 3/13 未过半。自检唯一 ❌ 为 `[调研 Agent]`
+  记录停在 12-08（旧镜像无 `agent/`）；agent 真跑窗口是**交易日
+  16:05~17:55**（每小时唤醒、窗口内只跑一次），窗口外的 tick 只写
+  `last_tick.json`（`gate=window`）不碰 `last_run_result.json`，因此容器
+  内首次真跑验收在 2026-12-10 收盘窗口。
+
+  已知限制（接受，不修）：① 容器形态下 agent 的 `_code_sync_threshold`
+  （改阈值时把兜底值同步回 `src/` 的多份副本）写入的是**容器可写层** ——
+  容器重建即回退到镜像内值；`sectors.json` 在 state 卷持久，正常读配置
+  不受影响，仅在配置缺键、需要兜底值时才暴露。**重建镜像前应把兜底值
+  同步进仓库源码**。② 镜像内 `/app/agent/uv.lock` 为 0644（只读层，
+  容器内无法收紧），自检 `[状态文件权限]` 记为未验证；该文件不含凭据，
+  接受。
+
 ## [2026-12-09]
 
 SDK 驱动桥批次（用户指令：所有调用 claude code 的地方都用 SDK）。
