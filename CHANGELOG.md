@@ -4,6 +4,60 @@
 
 ## [Unreleased]
 
+### Added
+
+- **AI 调用改由 claude_agent_sdk 驱动**（2026-12-09 用户指令：所有调用
+  claude code 的地方都用 SDK）：新增 `src/ai_sdk_run.py`「claude 兼容 SDK
+  桥」——argv 形状、stdout stream-json 事件流（紧凑分隔符，`_StreamScanner`
+  的字节子串判据逐字兼容）、stderr 行为都与 claude CLI 完全一致，进程内部
+  改用 `claude_agent_sdk.query()` 驱动同一个 CLI。生产两条调用点
+  （analyze.py 盘中轮次、selfcheck AI 冒烟）经 `*M.ai_driver_prefix()`
+  展开前缀；`MW_AI_DRIVER=cli` 一条环境变量回退旧形态。桥作为直接子进程，
+  看门狗/预算/重试/重写/熔断/流解析全部零改动；后代清理由三段组成：①收到
+  SIGTERM/SIGHUP/SIGINT 时同步清树再以 143/129/130 退出；②登记名单只增不减
+  （中间层 claude 先退出会把顽固孙进程 reparent 出树，每轮重算就永远补不到刀）、
+  收工要求"空且无新增"的确认轮；③正常/异常收尾也过一遍兜底清扫（SDK 半途崩
+  不留 claude）。Linux 另设 `PR_SET_CHILD_SUBREAPER`；/proc 读不动≠已死；
+  总预算 6s 严格小于看门狗 `AI_KILL_GRACE=10s`；stderr 留一行清理留痕（通路/
+  subreaper/登记数/SIGKILL 数/耗时）。ps 快照对空表/缺自身做有界重试（并行
+  门禁下 ps 偶发超时曾被静默吞成空表 = 一个后代都不杀；24 路压测可复现），
+  仍退化则把通路留痕为 `ps-degraded`，不冒充正常。容器实测与本机两层树复现
+  都证明"只抛 SystemExit 靠 asyncio 收尾"会留下孤儿 claude 继续烧网关额度。
+- **跨轮常驻会话**：桥以 `state/ai_session.json`（08:30 分界，之前算前一
+  交易日）逐轮 `--resume`，transcript 落 `CLAUDE_CONFIG_DIR=state/claude`
+  （随 state 卷持久化，容器重建不丢）；跨日 / resume 失败 / resume 后错误
+  零产出自动回退新会话一次；**已回放过内容事件（assistant/stream_event）的
+  轮次不重试**（重试会把上一轮残文拼进正文、rc=0 静默推送）。result 收尾
+  事件推迟到重试判定之后才回放：否则 stream-json（生产唯一模式）下
+  is_error 的 result 一进流就被当成"已回放"，stale 会话回退恒不触发、一次
+  本地会话问题被误写成 10 分钟通道熔断（第二路评审实测复现）；推迟后回退
+  轮次的 stdout 也不会残留上一轮的 `API Error` 错误串。账本 0600 + flock +
+  pid 唯一 tmp；自检 AI 冒烟用独立 `--session-scope smoke` 账本，不混进盘中
+  会话。（app/state 卷备份与分享时注意：`state/claude/` 的 transcript 含
+  plan 原文与持仓口径。）
+  1M 上下文为该 CLI 版本对此模型的默认（实测 result JSON
+  `contextWindow=1000000`）；800k 自动压缩由
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=800k` 继承（随 .env 注入）。
+- 桥的 `--output-format` 默认值与 CLI 一致为 **text**（未显式传 flag 时
+  回放 JSONL 会让 AI_OUTPUT_MODE=text 的正文闸门收到事件流）；`--session-scope`
+  非法值直接报错。
+- 桥显式传 `system_prompt={"type":"preset","preset":"claude_code"}`：SDK 对
+  `None` 会传 `--system-prompt ""` 把 CLI 默认系统提示关掉，与直连 CLI 行为漂移。
+- selfcheck `[AI 通道]` 新增驱动检查：非法 `MW_AI_DRIVER` 报红（不静默回落）、
+  sdk 前缀形态与桥文件验证（用 `ai_driver_prefix_for("sdk", …)` 纯函数恒定
+  执行，与当前生效驱动无关——保证 cli 回退模式下这两类缺陷仍可判红）、
+  解释器可导入 `claude_agent_sdk`（sdk 生效时缺失即 ❌，cli 模式计入未验证）；
+  另加 AST 接线断言「AI 调用点必须拼 `*ai_driver_prefix()`」。配套变异体
+  3 条（`sdk-prefix-broken` / `sdk-prefix-unwired` / `sdk-bridge-missing`，
+  总数 419→422）。
+- agent/run.py 支持 `MW_AGENT_PY` 直连预构建 venv 解释器（容器只读镜像层
+  跑不了 `uv run` 对 .venv 的写操作；且不装 uv 也能运行）——G7 调研 Agent
+  进容器的运行时基础。
+
+### Changed
+
+- `AI 调用` 留痕日志新增「驱动 sdk|cli」字段（排查时区分驱动形态与模型）。
+
 ## [2026-12-08.2]
 
 同日第二次发布（Docker 优先部署批）。

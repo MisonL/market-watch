@@ -15,6 +15,8 @@
 | `MW_TEST_JOBS` | 动态 | 单元测试并行度（**IO 密集型**；不设则按实测吞吐自适应 4~12 路） |
 | `MW_SKIP_AI_PROBE` | — | 跳过 AI 探活（离线自检用） |
 | `MW_AI_EFFORT` | `low` | Claude CLI 思考强度（`low`/`medium`/`high`/`xhigh`/`max`）；`default`/`none` 不传 `--effort`，用 CLI 默认值；空值等同默认 `low`；**非法值回落 `low` 并在自检 `[AI 通道]` 置红** |
+| `MW_AI_DRIVER` | `sdk` | AI 调用驱动：`sdk` = 经 `src/ai_sdk_run.py` 桥用 claude-agent-sdk 驱动同一 CLI；`cli` = 直接 exec CLI（回退开关，**不带头信号后的后代清理**）。**非法值按 sdk 处理并在自检置红**。`cli` 回退同时要保证 CLI 自己的凭据路径可用（`~/.claude/settings.json` 或真实环境变量）—— sdk 桥把 `CLAUDE_CONFIG_DIR` 重定向到 `state/claude`，磁盘 settings 不再被读取 |
+| `MW_AGENT_PY` | — | 指向**预构建 venv 解释器**时，`agent/run.py` 直接 `python -m mw_agent`（容器只读镜像层跑不了 `uv run` 的写路径，且不要求装 uv）。**设了却不存在会指名报错**，不静默回落 uv |
 | `MW_PROBE_NO_CLOUD` | — | `probe=True` 时跳过 firecrawl/keenable 云端兜底（变异回归默认开） |
 | `MW_FC_PACE_FILE` | `~/.market-watch-firecrawl-pace.json` | firecrawl 配额窗口文件覆盖（测试隔离用） |
 | `MW_NO_LOCK` | — | 跳过 run 锁（仅调试） |

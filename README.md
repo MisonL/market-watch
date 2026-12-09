@@ -123,9 +123,12 @@ docker compose exec market-watch python3 src/selfcheck.py
 默认推送用确定性模板生成正文 —— 能用、但只有盘面事实，没有 AI 撰写的
 解读与建议。启用 AI 需要两样东西：
 
-1. **claude CLI**：镜像默认**不含** node/CLI。需要时自行扩展镜像
+1. **claude CLI + SDK**：镜像默认**不含** node/CLI/SDK。需要时自行扩展镜像
    （例如在 `Dockerfile` 里加 `nodejs npm` 并
-   `npm i -g @anthropic-ai/claude-code firecrawl`），或基于本镜像做派生镜像。
+   `npm i -g @anthropic-ai/claude-code firecrawl`，再
+   `pip install claude-agent-sdk`），或基于本镜像做派生镜像。
+   AI 调用默认经 `src/ai_sdk_run.py` 桥用官方 SDK 驱动同一个 CLI；
+   需要临时退回直接 exec CLI 时在 `.env` 设 `MW_AI_DRIVER=cli`。
 2. **凭据**：把 `ANTHROPIC_API_KEY` 写进 `.env`（compose 会注入容器）。
 
 自检 `[AI 通道]` 的口径：**从未部署**（无 `~/.claude`、无
@@ -175,14 +178,14 @@ python3 src/selfcheck.py   # 健康检查（约 1~3 分钟）
 ## 自检与测试
 
 ```bash
-bash tests/run_all.sh                      # 单元测试（用例数下限 127）
+bash tests/run_all.sh                      # 单元测试（用例数下限 128）
 python3 src/selfcheck.py                   # 健康检查 + 契约校验
 python3 src/selfcheck_mutation.py          # 变异测试（全量约 2~6 小时）
 ```
 
 **变异测试是本项目的核心质量保障**：它不检查「代码写对没有」，而是
 检查「自检有没有判别力」——往源码里注入一个已知缺陷，看自检是否
-报错。419 条变异体覆盖全部检查段。变异回归默认设置
+报错。422 条变异体覆盖全部检查段。变异回归默认设置
 `MW_PROBE_NO_CLOUD=1`，避免探针消耗云端账号额度。
 
 目录结构见 `docs/ARCHITECTURE.md`；环境变量、数据源优先级、降级链与
