@@ -113,20 +113,40 @@ try:
     #「agent/run.py不存在，跳过」/或 FileNotFoundError rc=1，调研永不发生。
     #现在按 MW_UV环境变量 -> PATH查找 ->常见安装位置依次解析；
     #全找不到时给出**可操作**的错误（而不是一个裸 FileNotFoundError）。
-    _uv = os.environ.get("MW_UV") or shutil.which("uv")
-    if not _uv:
-        for _cand in ("/usr/local/bin/uv", "/opt/homebrew/bin/uv",
-            os.path.expanduser("~/.local/bin/uv"),
-            os.path.expanduser("~/.cargo/bin/uv")):
-            if os.path.exists(_cand):
-                _uv = _cand
-                break
-    if not _uv:
-        print("找不到 uv可执行文件 ——请安装 uv，或用 MW_UV指定路径",
-            file=sys.stderr)
+    # ⚠️ 容器形态（2026-12-09，G7）：镜像里预构建了 agent 的 venv 且镜像层
+    # 只读 —— `uv run` 可能尝试写 .venv（锁文件/更新校验），在只读层上
+    # 直接失败。MW_AGENT_PY 指向预构建 venv 的解释器时**跳过 uv**，
+    # 直接 exec `python -m mw_agent`（PYTHONPATH 补 agent/src）。
+    # 与 uv 路径共用同一套 start_new_session/killpg/看门狗逻辑，只换命令。
+    # 注意：MW_AGENT_PY 模式**不要求 uv 存在**（容器不装 uv）。
+    _py = os.environ.get("MW_AGENT_PY")
+    if _py and not os.path.exists(_py):
+        # 设了却指向不存在的路径：静默回落 uv 会让真因（env 拼错）变成
+        # 「找不到 uv」误导排查 —— 这里指名报错。
+        print(f"MW_AGENT_PY 指向的解释器不存在: {_py}", file=sys.stderr)
         raise SystemExit(2)
-    _p = subprocess.Popen([_uv, "run", "--project", _agent,
-                           "python", "-m", "mw_agent"], env=_env_run,
+    if not _py:
+        _uv = os.environ.get("MW_UV") or shutil.which("uv")
+        if not _uv:
+            for _cand in ("/usr/local/bin/uv", "/opt/homebrew/bin/uv",
+                os.path.expanduser("~/.local/bin/uv"),
+                os.path.expanduser("~/.cargo/bin/uv")):
+                if os.path.exists(_cand):
+                    _uv = _cand
+                    break
+        if not _uv:
+            print("找不到 uv可执行文件 ——请安装 uv，或用 MW_UV指定路径"
+                  "（容器形态可改用 MW_AGENT_PY 指向预构建 venv 解释器）",
+                file=sys.stderr)
+            raise SystemExit(2)
+        _cmd = [_uv, "run", "--project", _agent,
+                "python", "-m", "mw_agent"]
+    else:
+        _env_run["PYTHONPATH"] = os.pathsep.join(
+            [_p for _p in (os.path.join(_agent, "src"),
+                           _env_run.get("PYTHONPATH", "")) if _p])
+        _cmd = [_py, "-m", "mw_agent"]
+    _p = subprocess.Popen(_cmd, env=_env_run,
                           stdout=sys.stdout, stderr=sys.stderr,
                           start_new_session=True)
     # ⚠️ 本进程自己被杀时也要带走子进程组（2026-11-01 修，P4）。
