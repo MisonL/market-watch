@@ -5773,6 +5773,62 @@ def _main(ok_all):
             # 推送退化为模板兜底，功能降级但不置红（见 `_opt_cap_verdict`）。
             print("  ℹ️  未部署 claude CLI（无 ~/.claude、无 ANTHROPIC_API_KEY）"
                   " —— 推送将使用模板兜底；启用 AI 摘要见 README「AI 摘要」")
+        # ---- AI 驱动（2026-12-09 用户指令：所有调用 claude code 的地方用 SDK）----
+        # sdk 模式下必须真的接上桥，判三条：
+        #   ① ai_driver_prefix 产出 [python, -B, 桥, --cli-path, <claude>]，
+        #      且**不等于** claude 本体 —— 防"以为换了驱动、实际还在 exec CLI"；
+        #   ② 桥文件存在且可读；
+        #   ③ 桥用的解释器（sys.executable，与生产同源）能 import
+        #      claude_agent_sdk —— 镜像漏装是最可能的部署缺陷。
+        # cli 是回退开关：只提示、不置红，但计入未验证（SDK 桥这轮没被验证）。
+        _drv = M2.ai_driver()
+        if getattr(M2, "AI_DRIVER_INVALID", False):
+            print("  ❌ MW_AI_DRIVER 取值非法（仅支持 sdk/cli）—— 已按 sdk 处理；"
+                  "拼错的值不该被静默忽略")
+            ok_all = False
+        if binp is None:
+            print("  ⚠️  AI 驱动检查跳过：CLI 未找到（上方已判定）—— 本轮未验证")
+            _unverified[0] += 1
+        else:
+            # ⚠️ 形态与桥文件的验证**恒定按 sdk 形态做**（ai_driver_prefix_for
+            # 纯函数），与当前生效驱动无关 —— 否则运行在 cli 回退模式下时，
+            # "sdk 前缀被拆/桥文件缺失"这两类缺陷在这里判不出来，
+            # 对应的两个变异体会在沙箱（固定 cli 驱动）里漏网。
+            _bp = M2.ai_bridge_path()
+            _pfx = M2.ai_driver_prefix_for("sdk", binp)
+            _pfx_ok = (len(_pfx) == 5 and _pfx[0] == sys.executable
+                       and _pfx[2] == _bp and _pfx[3] == "--cli-path"
+                       and _pfx[4] == binp)
+            if not _pfx_ok:
+                print(f"  ❌ AI 驱动=sdk 但 argv 前缀异常：{_pfx!r} —— "
+                      f"驱动开关没接上，实际仍会 exec CLI 本体")
+                ok_all = False
+            elif not (os.path.isfile(_bp) and os.access(_bp, os.R_OK)):
+                print(f"  ❌ SDK 桥不存在/不可读: {_bp}")
+                ok_all = False
+            else:
+                try:
+                    import claude_agent_sdk as _sdkv
+                    _sdkline = (f"claude_agent_sdk "
+                                f"{getattr(_sdkv, '__version__', '?')}")
+                except Exception as _esdk:
+                    _sdkline = None
+                    _esdk_msg = f"{type(_esdk).__name__}: {_esdk}"
+                if _sdkline:
+                    print(f"  ✅ AI 驱动={_drv}（桥 {os.path.basename(_bp)}，"
+                          f"CLI {binp}，{_sdkline}）")
+                elif _drv == "sdk":
+                    print(f"  ❌ AI 驱动=sdk 但解释器 {sys.executable} 无法 "
+                          f"import claude_agent_sdk（{_esdk_msg}）—— "
+                          f"镜像/环境漏装")
+                    ok_all = False
+                else:
+                    print("  ⚠️  AI 驱动=cli（回退开关生效）—— SDK 形态与桥"
+                          "文件已验证，但本解释器未装 claude_agent_sdk，"
+                          "sdk 路径本轮未验证（注意：cli 回退时看门狗只杀直接"
+                          "子进程，卡死轮可能留 claude 孤儿；桥的后代清理不在"
+                          "该路径上）")
+                    _unverified[0] += 1
         # 模型参数构造 —— AI_MODEL 与 ai_model_args() 必须按规范对应。
         # ⚠️ 行为断言而非源码正则（源码正则类最弱，见历轮教训），且必须放在
         # `MW_SKIP_AI_PROBE` 分支**之外** —— 变异测试 runner 会设
@@ -6124,6 +6180,46 @@ def _main(ok_all):
             except Exception as _eat:
                 print(f"  ⚠️  调用点工具禁用检查跳过（{type(_eat).__name__}: "
                       f"{_eat}）—— 计入未验证")
+                _unverified[0] += 1
+            # AI 驱动接线（2026-12-09）：argv 里拼了 *ai_tools_args() 的
+            # run_with_idle_watchdog 调用点（= 生产的两条 AI 路径）也必须拼
+            # *ai_driver_prefix(...)。缺了它就是"驱动开关只接了一半"：
+            # 冒烟验的是桥、生产仍 exec CLI（或反之），而两条路径的日志
+            # 都会自称驱动=sdk。
+            try:
+                import ast as _ast_dv
+                _drv_miss = []
+                for _fn_dv in ("analyze.py", "selfcheck.py"):
+                    _ap_dv = os.path.join(
+                        os.path.dirname(os.path.abspath(__file__)), _fn_dv)
+                    _at_dv = _ast_dv.parse(open(_ap_dv, encoding="utf-8").read())
+                    for _n_dv in _ast_dv.walk(_at_dv):
+                        if not (isinstance(_n_dv, _ast_dv.Call)
+                                and getattr(_n_dv.func, "attr", "")
+                                == "run_with_idle_watchdog"):
+                            continue
+                        _av_dv = _n_dv.args[0] if _n_dv.args else None
+                        if not isinstance(_av_dv, _ast_dv.List):
+                            continue
+                        _stars_dv = {
+                            getattr(_el.value.func, "attr", "")
+                            for _el in _av_dv.elts
+                            if isinstance(_el, _ast_dv.Starred)
+                            and isinstance(_el.value, _ast_dv.Call)}
+                        if ("ai_tools_args" in _stars_dv
+                                and "ai_driver_prefix" not in _stars_dv):
+                            _drv_miss.append(f"{_fn_dv}:{_n_dv.lineno}")
+                if _drv_miss:
+                    print(f"  ❌ AI 调用点（{_drv_miss}）拼了 ai_tools_args() "
+                          f"却没拼 *ai_driver_prefix() —— SDK 驱动开关只接了"
+                          f"一半（冒烟与生产可能各跑各的形态）")
+                    ok_all = False
+                else:
+                    print("  ✅ AI 驱动接线在位（生产调用点均经 "
+                          "ai_driver_prefix 展开）")
+            except Exception as _edv:
+                print(f"  ⚠️  AI 驱动接线检查跳过（{type(_edv).__name__}: "
+                      f"{_edv}）—— 计入未验证")
                 _unverified[0] += 1
             # 单轮 AI 预算接线（2026-10-26 加）：治"慢轮吞调度"。
             # `[实测]` 当天 11 次触发被 launchd 丢弃（占盘内有效轮次 20%），
@@ -6666,7 +6762,13 @@ def _main(ok_all):
                     if _att == 2:
                         _t.sleep(15)
                     _rc, _so, _se, _to = M3.run_with_idle_watchdog(
-                        [_b, "-p", "回复 OK", *M3.ai_model_args(),
+                        # 驱动前缀与生产同源（2026-12-09）：sdk 时冒烟同样走
+                        # SDK 桥 —— 自检验证的就是生产实际使用的调用形态。
+                        [*M3.ai_driver_prefix(_b), "-p", "回复 OK",
+                         # 冒烟用独立会话账本：不把「回复 OK」混进盘中会话
+                         # 的 resume 链（同一天 13+ 轮全量上下文会拖慢尾盘）。
+                         "--session-scope", "smoke",
+                         *M3.ai_model_args(),
                          *M3.ai_effort_args(),
                          *M3.ai_output_args(), *M3.ai_tools_args()],
                         stdin=sp.DEVNULL, cwd=os.path.expanduser("~"), env=env)

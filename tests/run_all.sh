@@ -234,7 +234,7 @@ if [ "$_n_total" -eq 0 ]; then
 fi
 # ⚠️ 2026-12-03（审查 P2-10）：用例数量下限。删除/改名一个测试文件后，
 # 其余仍然全绿、汇总照样“通过 N”，CI 看不出少验了什么。改测试时同步改这里。
-_MIN_TESTS=127
+_MIN_TESTS=128
 if [ "$_n_total" -lt "$_MIN_TESTS" ]; then
     echo "❌ 只收集到 $_n_total 个用例（下限 $_MIN_TESTS）—— tests/*.py 被删/改名/漏跑"
     exit 2

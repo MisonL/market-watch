@@ -66,7 +66,7 @@ except ImportError:                                # pragma: no cover
         TypeIs = _TypeIsFallback  # type: ignore[assignment,misc]
 
 # 允许 MW_DIR 覆盖：测试可在沙箱里跑而完全不碰线上状态文件
-from paths import p_cache, p_state, p_conf, p_log, CACHE_DIR, LOGS_DIR
+from paths import p_cache, p_state, p_conf, p_log, CACHE_DIR, LOGS_DIR, DIR
 LOG = p_log("watch.log")   # 统一日志：analyze/collect/hot 共用
 
 # ---------- 常量 ----------
@@ -935,6 +935,57 @@ def ai_output_mode() -> str:
         except Exception:
             pass
     return "stream-json"
+# ---- AI 驱动选择（2026-12-09 用户指令：所有调用 claude code 的地方用 SDK 驱动）----
+#
+# `MW_AI_DRIVER`:
+#   "sdk"（默认）—— argv 前缀换成 [python, -B, src/ai_sdk_run.py, --cli-path <claude>]，
+#                    由桥用 claude_agent_sdk 驱动同一个 CLI（见 ai_sdk_run.py）；
+#   "cli"         —— 维持直接 exec claude 本体的旧形态（回退开关，一条 env）。
+#
+# 非法值按 "sdk" 处理并置 AI_DRIVER_INVALID（自检据此报 ❌，不静默）——
+# 与 ai_output_mode() 的合法化口径一致：消费点只能有一个判据。
+_AI_DRIVERS = ("sdk", "cli")
+AI_DRIVER = (os.environ.get("MW_AI_DRIVER") or "sdk").strip().lower()
+AI_DRIVER_INVALID = AI_DRIVER not in _AI_DRIVERS
+if AI_DRIVER_INVALID:
+    AI_DRIVER = "sdk"
+
+
+def ai_driver() -> str:
+    """当前生效的 AI 驱动（"sdk" | "cli"）。"""
+    return AI_DRIVER
+
+
+def ai_bridge_path() -> str:
+    """SDK 桥脚本的绝对路径（运行根的 src/ 下）。
+
+    ⚠️ 不能用 `__file__` 推导：本仓库的 [未绑定全局名] 守卫禁止模块函数
+    引用 `__file__`（symtable 判据），且沙箱/容器的运行根由 paths.DIR 统一
+    管辖（MW_DIR 纪律）—— 桥脚本随 src/ 一起拷贝，跟着 DIR 走才对。
+    """
+    return os.path.join(DIR, "src", "ai_sdk_run.py")
+
+
+def ai_driver_prefix_for(driver, binp) -> list[str]:
+    """按**给定**驱动值构造前缀（纯函数，自检用它恒定验证 sdk 形态 —
+    这样即使运行在 cli 回退模式下，sdk 的接线判据仍然可被判红/判绿）。"""
+    if driver == "cli" or not binp:
+        return [binp]
+    return [sys.executable, "-B", ai_bridge_path(), "--cli-path", binp]
+
+
+def ai_driver_prefix(binp) -> list[str]:
+    """AI 子进程 argv 的**前缀**（到 "-p" 之前）。
+
+    sdk: [python, "-B", 桥, "--cli-path", <claude>]
+    cli: [<claude>]
+
+    ⚠️ analyze.py 的调用点必须保持 argv 为**字面 List**（自检 AST 断言按
+    `*ai_tools_args()` 的 Starred 节点扫），所以本函数只返回前缀、由调用点
+    以 `*ai_driver_prefix(binp)` 展开。
+    """
+    return ai_driver_prefix_for(ai_driver(), binp)
+
 # stream-json 事件流里"真的开始产出正文"的标志。
 #
 # ⚠️ 为什么闸门必须认这个、而不是认"任意字节"（2026-10-23 实测）：

@@ -5439,7 +5439,11 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # 原 `stdin=DEVNULL` 的作用（不让子进程继承 launchd 的管道、
             # 否则 CLI 会等输入卡死）由 watchdog 的 `_feed()` 等价承担：
             # 写完立即 close，子进程看到 EOF。
-            [binp, "-p", *M.ai_model_args(model),
+            # ⚠️ 驱动前缀（2026-12-09）：MW_AI_DRIVER=sdk 时换成
+            # [python, -B, ai_sdk_run.py, --cli-path, <claude>]（SDK 桥），
+            # "cli" 时仍是 claude 本体。**必须是字面 List**：自检 AST 断言
+            # 按 `*ai_tools_args()` 的 Starred 节点扫描本调用点。
+            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),
              *M.ai_effort_args(),
              *M.ai_output_args(), *M.ai_tools_args()],
             first_byte_limit=_fb_limit,
@@ -5465,6 +5469,7 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
               f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符 · rc={_rc} "
               f"· 预算 {(_budget if _budget is not None else -1):.0f}s"
               f" · effort {M.AI_EFFORT or 'CLI 默认'}"
+              f" · 驱动 {M.ai_driver()}"
               f"{'（被掐停）' if _to else ''}"
               # ⚠️ `dry` **不是**本函数的可见名（它是 main() 的局部量）——
               # 第一版直接写了 `if dry`，NameError 被 `_invoke` 外层那句

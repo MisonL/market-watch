@@ -980,10 +980,10 @@ MUTANTS = [
     # "argv 里没拼 ai_tools_args()"。
     ("ai-tools-not-disabled",
      "analyze.py",
-     '            [binp, "-p", *M.ai_model_args(model),\n'
+     '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),\n'
      '             *M.ai_effort_args(),\n'
      '             *M.ai_output_args(), *M.ai_tools_args()],',
-     '            [binp, "-p", *M.ai_model_args(model),\n'
+     '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),\n'
      '             *M.ai_effort_args(),\n'
      '             *M.ai_output_args()],',
      "[AI 通道] 生产 AI 调用必须拼 ai_tools_args()（禁用内置工具）"
@@ -1001,6 +1001,33 @@ MUTANTS = [
      "[AI 通道] ai_tools_args() 必须产出 ['--tools', '']"
      "（少了空串会让 CLI 把下一个 argv 当 tools 值吃掉）",
      "ai_tools_args() 应为"),
+
+    # --- SDK 驱动（2026-12-09 用户指令：所有调用 claude code 的地方用 SDK）---
+    # 三条一组：前缀退回 CLI 本体 / 生产调用点没接线 / 桥文件失踪。
+    # [AI 通道] 的形态验证用 ai_driver_prefix_for("sdk", …) 纯函数恒定执行，
+    # 与当前生效驱动无关 —— 沙箱固定 cli 驱动时这三条也必须被抓。
+    ("sdk-prefix-broken",
+     "marketlib.py",
+     '    return [sys.executable, "-B", ai_bridge_path(), "--cli-path", binp]',
+     '    return [binp]   # 注入：sdk 模式退回 exec CLI 本体',
+     "[AI 通道] AI 驱动=sdk 时 argv 前缀必须以 python/桥脚本开头"
+     "（退回 exec CLI = 驱动开关被拆，冒烟与生产各跑各的形态）",
+     "AI 驱动=sdk 但 argv 前缀异常"),
+    ("sdk-prefix-unwired",
+     "analyze.py",
+     '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),',
+     '            [binp, "-p", *M.ai_model_args(model),',
+     "[AI 通道] 生产 AI 调用点必须拼 *ai_driver_prefix()"
+     "（缺了它 SDK 驱动只接了一半：冒烟验桥、生产仍 exec CLI）",
+     "却没拼 *ai_driver_prefix()"),
+    ("sdk-bridge-missing",
+     "marketlib.py",
+     '    return os.path.join(DIR, "src", "ai_sdk_run.py")',
+     '    return os.path.join(DIR, "src", "ai_sdk_run_missing.py")'
+     '   # 注入：桥文件失踪',
+     "[AI 通道] sdk 驱动必须能定位到桥文件（缺失 = 所有 AI 调用在子进程"
+     "启动时失败，全部退模板）",
+     "SDK 桥不存在/不可读"),
 
     # --- 最终地板收缩被拆（2026-12-05 复评 P1 的永久护栏）---
     # 快取数 + 15:00 宽限尾部时给满 240s，推送越过 15:35 失效复检被
@@ -4849,7 +4876,7 @@ MUTANTS = [
     # 11-20 排查 AI 变慢时只能手工跑 CLI 才知道是 claude-fable-5。
     ("ai-observability-log-removed",
      "analyze.py",
-     '        M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or \'CLI 默认\')} "\n              f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符 · rc={_rc} "\n              f"· 预算 {(_budget if _budget is not None else -1):.0f}s"\n              f" · effort {M.AI_EFFORT or \'CLI 默认\'}"\n              f"{\'（被掐停）\' if _to else \'\'}"\n              # ⚠️ `dry` **不是**本函数的可见名（它是 main() 的局部量）——\n              # 第一版直接写了 `if dry`，NameError 被 `_invoke` 外层那句\n              # `except Exception: pass` **静默吞掉**，日志一条都不出，\n              # 而我以为是"没走到这里"。用模块级判定函数 `_dry_flag_active()`\n              # 才是对的（同名函数本就在，见 768 行）。\n              f"{\'（dry）\' if _dry_flag_active() else \'\'}", "AI")',
+     '        M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or \'CLI 默认\')} "\n              f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符 · rc={_rc} "\n              f"· 预算 {(_budget if _budget is not None else -1):.0f}s"\n              f" · effort {M.AI_EFFORT or \'CLI 默认\'}"\n              f" · 驱动 {M.ai_driver()}"\n              f"{\'（被掐停）\' if _to else \'\'}"\n              # ⚠️ `dry` **不是**本函数的可见名（它是 main() 的局部量）——\n              # 第一版直接写了 `if dry`，NameError 被 `_invoke` 外层那句\n              # `except Exception: pass` **静默吞掉**，日志一条都不出，\n              # 而我以为是"没走到这里"。用模块级判定函数 `_dry_flag_active()`\n              # 才是对的（同名函数本就在，见 768 行）。\n              f"{\'（dry）\' if _dry_flag_active() else \'\'}", "AI")',
      "        pass  # 注入：删掉 AI 留痕",
      "[AI 调用留痕] 留痕日志被删 → 「今天用哪个模型」又变成查不到，"
      "「变慢了」分不清是换模型还是同模型变慢",
@@ -6157,6 +6184,14 @@ def run(S, skip_ai=True):
                # 探针不真的打 firecrawl/keenable：变异回归只验检查器逻辑，
                # 不能把云端账号额度当燃料（w2 P1-2 的放大路径）。
                MW_PROBE_NO_CLOUD="1",
+               # SDK 驱动（2026-12-09）：沙箱跑在宿主 python 上，没有
+               # claude_agent_sdk —— 若按生产默认 sdk，[AI 通道] 的
+               # "解释器无法 import SDK" 会把基线判脏（rc=1/带 ❌），
+               # 整轮回归当场中止。夹具化：沙箱显式回退 cli 驱动（与
+               # MW_HEALTH_FIXTURE 同一思路）。sdk 路径本身由
+               # tests/test_ai_sdk_bridge.py 与容器内开机自检覆盖，
+               # 驱动开关的判据逻辑仍由 [AI 通道] 在两种取值下各自验证。
+               MW_AI_DRIVER="cli",
                MW_LAUNCHAGENTS=os.path.join(S, "LaunchAgents"),
                # launchd 夹具：`[定时任务]` 的三支 rc 判定（0/设计内非零/真故障）
                # 从此在沙箱恒可达，不再随宿主机重启/bootstrap 归零而漂移。
