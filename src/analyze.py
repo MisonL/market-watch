@@ -3581,8 +3581,12 @@ def build_brief(q, sg, hits, now, hot=None, slot=None):
         # 数据源限制：A股指数走腾讯（EM 对指数口径错误），而腾讯日K
         # 只有 6 列、**不含成交额**（EM 有第 7 列成交额，但源不可用）。
         # 所以量比是这里唯一能拿到的可靠口径。
-        _vol_lines.append(f"  {i.get('name') or _icode}: 今日至此刻 {_amt:.0f}亿"
-                          f"（成交量为上日全天的 {_ratio*100:.0f}%）")
+        # ⚠️ 2026-12-10：原句「今日至此刻 {额}亿（成交量为上日全天的 X%）」把
+        # **成交额**（f6，亿元）与**成交量之比**（日K 量列算出来的）并排混排，
+        # 读者会把百分比当成前面那个金额的比例。两个口径各自标明。
+        _vol_lines.append(f"  {i.get('name') or _icode}: 今日至此刻成交额 "
+                          f"{_amt:.0f}亿，成交量相当于上一交易日全天的 "
+                          f"{_ratio*100:.0f}%")
     if not _vol_lines and _vol_miss and slot != "09:25":
         # 显式标注，与「日K暂不可用」「热点数据缺失」同形 ——
         # 让 AI 与读者都知道这一段缺了、且知道为什么缺。
@@ -6195,6 +6199,15 @@ def _quotes_from_snapshot(max_age_s=360, now=None):
                 # marketlib 备用源行的同名字段同型，_ts_parse 可解析），
                 # 让闸门对每一行独立生效。
                 row_out["_ts"] = snap_dt.strftime("%Y/%m/%d %H:%M:%S")
+                # ⚠️ 2026-12-10（用户实报）：13:12 的触发提醒里「关注板块」8 行
+                # 全是约 4 分半前的值、消息里没有任何时点标注。根因就在这里 ——
+                # 披露机制（`build_brief` 段头、`_ensure_sector_gap` 后置守卫）
+                # 只认 `_fill_sectors_from_today_snapshot` 打的 `_snap_hhmm`，
+                # 而**主路径复用**一行都不打，于是最常用的一条路成了披露盲区。
+                # `_snap_reuse` 区分来源：补齐路径的文案是「本轮板块源未取到」，
+                # 复用路径必须用另一句 —— 否则把"快照里有数据"说成"源没取到"。
+                row_out["_snap_hhmm"] = snap_dt.strftime("%H:%M")
+                row_out["_snap_reuse"] = True
                 out[code] = row_out
         return out or None
     except Exception:
@@ -6457,6 +6470,14 @@ def run(now, force, dry, hm, _t0=None):
     _from_snap = isinstance(q, dict) and bool(q)
     if not _from_snap:
         q = _quotes(ids)
+    else:
+        # 复用成功就留痕（2026-12-10）：13:12 那条提醒里「关注板块」是 4 分半
+        # 前的值、消息里无标注，事后只能翻 pending.json 反推。时点标记随行
+        # 透出后（见 `_quotes_from_snapshot`），这里取一个打进日志即可。
+        _hh_snap = next((str(_v0["_snap_hhmm"]) for _v0 in q.values()
+                         if isinstance(_v0, dict) and _v0.get("_snap_hhmm")), "")
+        M.log(f"行情复用 {_hh_snap or '未知时点'} 快照（collect 落盘），"
+              f"本轮判定与渲染基于该时点", "FEED")
     _dq = time.time() - _td_q
     if _dq >= 5:
         M.log(f"取数耗时：行情 {'快照复用' if _from_snap else '实时取数'} "
@@ -9155,6 +9176,7 @@ def _ensure_sector_gap(txt, q):
     # 必须放在 `if not _miss: return txt` **之前**：补齐后 `_miss` 为空，
     # 走不到后面的"全部缺失"兜底分支，标注就丢了。
     _snap_hhmm = ""
+    _snap_reuse = False
     for _i0 in _items:
         _c0 = M._cfg_id(_i0, "code")
         if not _c0:
@@ -9162,18 +9184,25 @@ def _ensure_sector_gap(txt, q):
         _x0 = _pq(q, M._sid(_c0), _c0)
         if isinstance(_x0, dict) and _x0.get("_snap_hhmm"):
             _snap_hhmm = str(_x0["_snap_hhmm"])
+            _snap_reuse = bool(_x0.get("_snap_reuse"))
             break
     if _snap_hhmm:
+        # ⚠️ 2026-12-10：文案按**来源**区分。复用 collect 快照时板块源是正常
+        # 工作的（数据只是几分钟前的），写「本轮板块源未取到」是错话；那句只
+        # 属于全缺补齐路径（见 `_fill_sectors_from_today_snapshot`）。
+        _gap_txt = (f"（数据截至 {_snap_hhmm} 快照）" if _snap_reuse
+                    else f"（数据截至 {_snap_hhmm} 快照，本轮板块源未取到）")
         _l0 = txt.split("\n")
         _h0 = next((_n0 for _n0, _ln0 in enumerate(_l0)
                     if _ln0.strip().startswith("**关注板块")), None)
         if _h0 is not None:
             _near = "\n".join(_l0[_h0:_h0 + 3])
             if "快照" not in _near:
-                _l0.insert(_h0 + 1,
-                           f"（数据截至 {_snap_hhmm} 快照，本轮板块源未取到）")
+                _l0.insert(_h0 + 1, _gap_txt)
                 txt = "\n".join(_l0)
-                _log(f"关注板块来自 {_snap_hhmm} 快照，已在段内标注数据时点")
+                _log(f"关注板块来自 {_snap_hhmm} 快照"
+                     f"（{'复用' if _snap_reuse else '全缺补齐'}），"
+                     f"已在段内标注数据时点")
     if not _miss:
         return txt
     _lines = txt.split("\n")
