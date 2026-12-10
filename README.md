@@ -131,8 +131,9 @@ docker compose exec market-watch python3 src/selfcheck.py
    docker build -f Dockerfile.ai --build-arg BASE=<基础镜像 tag> -t <tag> .
    ```
 
-   ⚠️ 构建上下文是**工作树根且需含 `agent/`**（独立仓库，未随本仓库分发；
-   上下文白名单见 `Dockerfile.ai.dockerignore`，只有 agent 源码进上下文）。
+   构建上下文 = 仓库根；`agent/` 已随本仓库分发（subtree 保留原历史），
+   上下文白名单见 `Dockerfile.ai.dockerignore`（只有 agent 源码进上下文，
+   运行时 venv/state/memory.md 永不进镜像）。
    AI 调用默认经 `src/ai_sdk_run.py` 桥用官方 SDK 驱动同一个 CLI；
    需要临时退回直接 exec CLI 时在 `.env` 设 `MW_AI_DRIVER=cli`。
 2. **凭据**：把 `ANTHROPIC_API_KEY` 写进 `.env`（compose 会注入容器）。

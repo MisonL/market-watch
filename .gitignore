@@ -1,5 +1,11 @@
-# agent 是独立 git 仓库（uv 项目），不进外层版本控制
-agent/
+# agent/ 已于 2026-12-10 并入主仓库（原独立仓库，subtree 保留历史）。
+# 运行态与私有数据仍不入库：venv、状态、持久记忆、日志、审计缓存。
+agent/.venv/
+agent/state/
+agent/memory.md
+agent/logs/
+agent/.cache_ggshield
+*.bak-*
 # launchd 运行时日志与锁（体积大、随进程重建）—— 生产运行态，不入 git
 logs/
 # 沙箱/回归临时产物

@@ -23,7 +23,7 @@ conf/           配置
   plan.example.md     注入 AI 的市场语境模板
 tools/          运维工具（预热、成员抓取等一次性/定时脚本）
   warm_members.py     板块成员预热（launchd 每日 08:30）
-agent/          调研 Agent（**独立仓库**，以子目录形式挂在这里）
+agent/          调研 Agent（2026-12-10 起并入本仓库，subtree 保留原历史）
 docs/           文档（架构、配置、发布 runbook）
 state/          运行数据（**不入库**）：history 推送流水、cache 缓存/熔断/去重
 logs/           运行日志（**不入库**，含轮转）：watch/collect/webui/selfcheck

@@ -6,6 +6,14 @@
 
 ### Changed
 
+- **agent/ 并入主仓库、整体方案一起发布（2026-12-10）**：调研 Agent 原为
+  被 `.gitignore` 排除的独立仓库、无远端、仅存于本机；按用户决定与主系统
+  作为整体方案发布，以 `git subtree` 并入并保留原提交历史（tip 098fbd4）。
+  运行时私有数据仍不入库：`agent/state/`、`agent/memory.md`、
+  `agent/.venv`、`agent/logs`。CI 克隆由此获得 agent 源码（MW_AGENT_PY
+  接线断言在 CI 也生效）；`agent/.venv` 不入库，8 项 venv 相关跳过逻辑
+  不变。`Dockerfile.ai` 的构建上下文现在可直接来自仓库克隆。
+
 - **容器运行时切到 SDK 驱动（release-2026-12-09 部署，2026-12-09 18:22）**：
   81.4 镜像链重建为 `mw-20261209.1`（基础层）+ `mw-sdk-20261209.1`（AI 层：
   claude-code 2.1.335 / firecrawl-cli 1.30.0 / keenable 0.9.0 /

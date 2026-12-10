@@ -2,10 +2,10 @@
 # 叠加在发布镜像之上；凭据不打进镜像（运行时只读挂载，见 compose.override.yaml）。
 # 分步 RUN 便于定位失败层与利用缓存。
 #
-# 构建上下文 = **工作树根**（不是 git archive）：agent/ 是独立仓库、被外层
-# .gitignore 排除，需先在工作树里备好 agent/（pyproject.toml / uv.lock /
-# run.py / CLAUDE.md / memory.example.md / src/）；上下文白名单见
-# `Dockerfile.ai.dockerignore`（只有 agent 源码进上下文）。
+# 构建上下文 = 仓库根（agent/ 已随本仓库分发，2026-12-10 并入）：
+# 需要的 agent 源码（pyproject.toml / uv.lock / run.py / CLAUDE.md /
+# memory.example.md / src/）白名单见 `Dockerfile.ai.dockerignore`
+# （只有 agent 源码进上下文，venv/state/memory.md 永不进镜像）。
 # 用法：docker build -f Dockerfile.ai --build-arg BASE=<基础镜像 tag> -t <tag> .
 ARG BASE=market-watch:mw-20261209.1
 FROM ${BASE}

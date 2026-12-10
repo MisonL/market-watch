@@ -206,7 +206,7 @@ if os.path.isfile(_rpp):
     check(_rp.find("MW_AGENT_PY") < _rp.find("找不到 uv可执行文件"),
           "MW_AGENT_PY 分支在 uv 强依赖之后 —— 容器不装 uv 时仍会先退出")
 else:
-    print(f"  （提示：本环境无 agent/run.py（独立仓库未克隆），"
+    print(f"  （提示：本环境无 agent/run.py（克隆不完整），"
           f"MW_AGENT_PY 两条断言本轮未验证）")
 
 # ---- 7. 桥作为子进程的可定位失败（不依赖本机是否装了 SDK）----
