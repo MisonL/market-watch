@@ -123,10 +123,16 @@ docker compose exec market-watch python3 src/selfcheck.py
 默认推送用确定性模板生成正文 —— 能用、但只有盘面事实，没有 AI 撰写的
 解读与建议。启用 AI 需要两样东西：
 
-1. **claude CLI + SDK**：镜像默认**不含** node/CLI/SDK。需要时自行扩展镜像
-   （例如在 `Dockerfile` 里加 `nodejs npm` 并
-   `npm i -g @anthropic-ai/claude-code firecrawl`，再
-   `pip install claude-agent-sdk`），或基于本镜像做派生镜像。
+1. **claude CLI + SDK**：基础镜像默认**不含** node/CLI/SDK。仓库提供
+   `Dockerfile.ai`（AI 层：node 22 + claude CLI + firecrawl-cli + keenable +
+   claude-agent-sdk + 预构建 agent venv），以基础镜像为 BASE 构建：
+
+   ```bash
+   docker build -f Dockerfile.ai --build-arg BASE=<基础镜像 tag> -t <tag> .
+   ```
+
+   ⚠️ 构建上下文是**工作树根且需含 `agent/`**（独立仓库，未随本仓库分发；
+   上下文白名单见 `Dockerfile.ai.dockerignore`，只有 agent 源码进上下文）。
    AI 调用默认经 `src/ai_sdk_run.py` 桥用官方 SDK 驱动同一个 CLI；
    需要临时退回直接 exec CLI 时在 `.env` 设 `MW_AI_DRIVER=cli`。
 2. **凭据**：把 `ANTHROPIC_API_KEY` 写进 `.env`（compose 会注入容器）。

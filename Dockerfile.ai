@@ -1,0 +1,32 @@
+# AI/云兜底 CLI + SDK + 调研 Agent 层（2026-12-09 v3 = SDK 驱动 + G7）
+# 叠加在发布镜像之上；凭据不打进镜像（运行时只读挂载，见 compose.override.yaml）。
+# 分步 RUN 便于定位失败层与利用缓存。
+#
+# 构建上下文 = **工作树根**（不是 git archive）：agent/ 是独立仓库、被外层
+# .gitignore 排除，需先在工作树里备好 agent/（pyproject.toml / uv.lock /
+# run.py / CLAUDE.md / memory.example.md / src/）；上下文白名单见
+# `Dockerfile.ai.dockerignore`（只有 agent 源码进上下文）。
+# 用法：docker build -f Dockerfile.ai --build-arg BASE=<基础镜像 tag> -t <tag> .
+ARG BASE=market-watch:mw-20261209.1
+FROM ${BASE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends xz-utils ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+RUN npm i -g @anthropic-ai/claude-code@2.1.335 firecrawl-cli@1.30.0 \
+ && npm cache clean --force
+RUN curl -fsSL https://github.com/keenableai/keenable-cli/releases/download/v0.9.0/keenable-cli-installer.sh | sh \
+ && install -m 755 /root/.cargo/bin/keenable /usr/local/bin/keenable \
+ && rm -rf /root/.cargo
+# Python 侧：SDK（系统解释器，供 src/ai_sdk_run.py 桥）+ uv + 预构建 agent venv。
+# venv 在镜像层里只读：run.py 用 MW_AGENT_PY 直连解释器（不跑 uv run 的写路径）。
+RUN pip install --no-cache-dir claude-agent-sdk==0.2.165
+COPY agent/pyproject.toml agent/uv.lock agent/run.py agent/CLAUDE.md agent/memory.example.md /app/agent/
+COPY agent/src/ /app/agent/src/
+RUN pip install --no-cache-dir uv \
+ && cd /app/agent && uv sync --frozen --no-dev \
+ && chmod -R a+rX /app/agent
+RUN claude --version && firecrawl --version && keenable --version \
+ && python3 -c "import claude_agent_sdk as s; print('bridge-sdk', s.__version__)" \
+ && /app/agent/.venv/bin/python -c "import claude_agent_sdk as s; print('agent-sdk', s.__version__)"
+USER mw

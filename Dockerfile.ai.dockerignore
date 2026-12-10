@@ -1,0 +1,11 @@
+# Only application-independent agent source belongs in the AI layer context.
+**
+!agent/
+!agent/pyproject.toml
+!agent/uv.lock
+!agent/run.py
+!agent/CLAUDE.md
+!agent/memory.example.md
+!agent/src/
+!agent/src/mw_agent/
+!agent/src/mw_agent/*.py
