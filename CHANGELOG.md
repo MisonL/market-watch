@@ -15,7 +15,7 @@
   不变。`Dockerfile.ai` 的构建上下文现在可直接来自仓库克隆。
 
 - **容器运行时切到 SDK 驱动（release-2026-12-09 部署，2026-12-09 18:22）**：
-  81.4 镜像链重建为 `mw-20261209.1`（基础层）+ `mw-sdk-20261209.1`（AI 层：
+  生产主机上镜像链重建为 `mw-20261209.1`（基础层）+ `mw-sdk-20261209.1`（AI 层：
   claude-code 2.1.335 / firecrawl-cli 1.30.0 / keenable 0.9.0 /
   claude-agent-sdk 0.2.165 / agent venv 预构建），compose override v2 接位
   （旧 override 原位备份）。容器实测：自检 `[AI 通道]` ✅ AI 驱动=sdk
