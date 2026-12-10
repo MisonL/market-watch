@@ -6765,9 +6765,11 @@ def _main(ok_all):
                         # 驱动前缀与生产同源（2026-12-09）：sdk 时冒烟同样走
                         # SDK 桥 —— 自检验证的就是生产实际使用的调用形态。
                         [*M3.ai_driver_prefix(_b), "-p", "回复 OK",
-                         # 冒烟用独立会话账本：不把「回复 OK」混进盘中会话
-                         # 的 resume 链（同一天 13+ 轮全量上下文会拖慢尾盘）。
-                         "--session-scope", "smoke",
+                         # ⚠️ 2026-12-10：scope 参数是 SDK 桥的专属参数，
+                         # cli 驱动下会落到 claude CLI 头上报 unknown option
+                         # —— 交给 marketlib 按驱动取值（sdk 才带；cli 的
+                         # 冒烟本就没有会话账本可隔离）。
+                         *M3.ai_smoke_scope_args(),
                          *M3.ai_model_args(),
                          *M3.ai_effort_args(),
                          *M3.ai_output_args(), *M3.ai_tools_args()],

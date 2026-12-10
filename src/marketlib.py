@@ -1218,6 +1218,23 @@ def ai_tools_args() -> list[str]:
     return ["--tools", ""]
 
 
+def ai_smoke_scope_args() -> list[str]:
+    """自检 AI 冒烟的会话隔离参数 —— **仅 sdk 驱动**需要。
+
+    ⚠️ 2026-12-10（P5 演练实锤）：`--session-scope` 是 SDK 桥
+    （`ai_sdk_run.py`）的专属参数：它把冒烟的「回复 OK」隔离进独立会话
+    账本，不污染盘中会话的 resume 链。但冒烟调用点原先**无条件**拼接这
+    对参数 —— cli 驱动前缀只有 claude 本体，参数直接落到 CLI 头上：
+    `error: unknown option '--session-scope'`，冒烟 0.5s 失败、自检置红，
+    冷备回滚语境下会被误读成「AI 通道坏了」。
+    生产 analyze 各调用点从不带此参数；cli 也没有桥的会话账本可隔离 ——
+    故按驱动取值：cli 返回空列表。
+    """
+    if ai_driver() == "cli":
+        return []
+    return ["--session-scope", "smoke"]
+
+
 def ai_extract_model(raw: str) -> str:
     """从 stream-json 的 `system/init` 事件里取**实际生效的模型 id**。
 

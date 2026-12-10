@@ -53,6 +53,19 @@
 
 ### Fixed
 
+- **冷备（cli 驱动）自检 AI 冒烟误传 SDK 专属参数，0.5s 假红（2026-12-10）**：
+  P5 回滚演练最后一轮自检报 `AI 空输出（0.5s）stderr="error: unknown
+  option '--session-scope'"`。`--session-scope` 是 SDK 桥 `ai_sdk_run.py`
+  的专属参数（独立会话账本），冒烟调用点原先**无条件**拼接 —— cli 驱动
+  下前缀只有 claude 本体，参数直接落到 CLI 上 → unknown option（并因
+  `--tools ""` 等后续参数一并被拒，冒烟快速失败）。生产 analyze 各调用点
+  从不传该参数，故冷备的生产 AI 路径不受影响，坏的只是冒烟判据本身
+  （会把「冷备 AI 可用」误报成通道故障）。修法：新增
+  `marketlib.ai_smoke_scope_args()` 按驱动取值（sdk → 带 scope 参数；
+  cli → 空），冒烟改为接线调用；新增 `tests/test_ai_smoke_scope.py`
+  （4 断言：两档取值、selfcheck 接线、字面量回归）。本机 run_all
+  130/0/0 全绿、锚点完整性 422 条 0 失配。
+
 - **「关注板块」用复用快照时不标注数据时点；量能行成交额/成交量口径混排
   （2026-12-10）**：`analyze.run()` 每轮优先复用 collect 刚落盘的
   pending.json（≤360s），但 `_quotes_from_snapshot()` 不给行打
