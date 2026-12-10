@@ -68,15 +68,14 @@ def check(cond, msg):
         sys.exit(1)
 
 
-# ⚠️⚠️ `agent/` 是**独立仓库**，不在主仓库的版本库里（见 .gitignore）。
-# CI 只 checkout 主仓库，那里根本没有这个文件 —— 第一版直接 open() 就
-# FileNotFoundError，把整条 CI 打红（2026-11-24 实测，py3.11 与 py3.13 都红）。
-#
-# 这里显式跳过，并把话说清楚：**本项在 CI 上从未真正验证过**。
-# 真正跑它的是生产机（`tests/run_all.sh` 本地一轮 74/74 含本项）。
-# 不要把它当成"CI 绿了所以看门狗没问题"——那是跳过≠通过。
+# ⚠️⚠️ `agent/` 源码 2026-12-10 起随主仓库分发（subtree 并入），CI 的
+# checkout 里**有**源码，源码级断言（①②③⑦）照常跑。但 `agent/.venv`
+# 不随仓库（.gitignore）、CI 也不构建 —— 端到端断言（④⑤⑥⑥b，要 import
+# mw_agent → claude_agent_sdk）在 CI 上显式记"未验证"再跳过。
+# （2026-11-24 第一版没有守卫，直接 open() 把整条 CI 打红，py3.11/3.13 都红。）
+# 跳过≠通过：端到端只由生产机（run_all.sh 本地一轮）验证。
 if not os.path.exists(_MAIN):
-    print(f"SKIP（agent/ 不在本 checkout 里 —— 独立仓库、CI 只拿主仓库。"
+    print(f"SKIP（agent/ 不在本 checkout 里 —— 稀疏 checkout。"
           f"本项在**生产机**上验证，CI 上未验证）")
     sys.exit(0)
 
@@ -114,6 +113,21 @@ check(_cap > 600,
       f"硬上界 {_cap}s 太短：正常一轮实测 5~10 分钟，会误杀")
 check("AGENT_HARD_CAP" in _src.split("def _arm_hard_cap")[1][:400],
       "`_arm_hard_cap` 的默认值没有引用 AGENT_HARD_CAP —— 两处会分叉")
+
+# ---------- ⑦ 接线：__main__ 真的调了，且在 asyncio.run 之前 ----------
+# （源码级断言，2026-12-10 起在 CI 也运行；原先整个文件在 CI 跳过所以没跑过。）
+_tail = _src[_src.index('if __name__ == "__main__":'):]
+check("_arm_hard_cap(" in _tail,
+      "`__main__` 里没有调用 `_arm_hard_cap()` —— 写了不用等于没有")
+check(_tail.index("_arm_hard_cap(") < _tail.index("asyncio.run("),
+      "看门狗装在 `asyncio.run()` **之后** —— 卡在 connect/initialize 时"
+      "主线程根本走不到那一行，看门狗永远装不上")
+
+# ---------- ④⑤⑥⑥b 端到端（需要 agent/.venv；CI 没有 → 显式未验证） ----------
+if not os.access(_PY, os.X_OK):
+    print(f"ALL PASS (调研 Agent 硬上界看门狗 {_ok} 个断言；"
+          f"端到端④⑤⑥⑥b 未验证：agent/.venv 未构建，仅生产机验证 —— 跳过≠通过)")
+    sys.exit(0)
 
 # ---------- ④⑤⑥ 端到端：真能退出、真先落盘、真不早退 ----------
 _RUNNER = r'''
@@ -214,12 +228,5 @@ check(not os.path.exists(_markf),
       "dry 模式卡住却写了 last_run_result.json —— "
       "一次人工演练会伪造出一次生产失败")
 
-# ---------- ⑦ 接线：__main__ 真的调了，且在 asyncio.run 之前 ----------
-_tail = _src[_src.index('if __name__ == "__main__":'):]
-check("_arm_hard_cap(" in _tail,
-      "`__main__` 里没有调用 `_arm_hard_cap()` —— 写了不用等于没有")
-check(_tail.index("_arm_hard_cap(") < _tail.index("asyncio.run("),
-      "看门狗装在 `asyncio.run()` **之后** —— 卡在 connect/initialize 时"
-      "主线程根本走不到那一行，看门狗永远装不上")
-
+# （⑦ 接线断言已上移到端到端之前 —— 源码级检查不依赖 venv。）
 print(f"ALL PASS (调研 Agent 硬上界看门狗 {_ok} 个断言)")

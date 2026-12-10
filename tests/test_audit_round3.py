@@ -90,9 +90,9 @@ check(_out in ("ABSENT", "0"),
 	f" tier，80%/90%预警从此永久失效（线上实测残留值9）")
 
 # ══════════⑦进程组：leader退出后仍要杀整组 ══════════
-#⚠️ agent/是**独立子仓库**，CI里不 clone（参照 test_scheduler的同一约定）。
-#缺目录时不能直接 open() ——那会让整个文件 rc=1，把前面12条已经验过的
-#断言一起拖成"失败"。这里显式记一笔跳过，并在末行写明，不装作验过。
+#⚠️ agent/源码 2026-12-10 起随主仓库分发（subtree 并入），CI 里现在**有**
+#这个文件，本项在 CI 也真跑。守卫保留给不含 agent/ 的稀疏 checkout ——缺
+#目录时不能直接 open()，那会让整个文件 rc=1，把前面12条已验断言拖成失败。
 _skipped = []
 _p = os.path.join(ROOT, "agent", "run.py")
 if not os.path.exists(_p):
@@ -110,6 +110,14 @@ else:
 	__import__("time").sleep(0.4)
 	_g = os.getpgid(_pr.pid)
 	_ns["_killpg"](_pr, grace=0.3)
+	#⚠️ 2026-12-10：探针前先 reap。Linux 上**未被 reap 的僵尸**仍算进程组成员，
+	#killpg(pgid,0) 照样成功 → CI 恒红；macOS 上僵尸组已 ESRCH（python:3.12-slim
+	#与本机实测）。_killpg 已发完 SIGKILL，reap 只回收僵尸、不改检查本意 ——
+	#组里若真有忽略信号的存活孙进程，reap leader 后 killpg 仍会成功。
+	try:
+		_pr.wait(timeout=2)
+	except Exception:
+		pass
 	__import__("time").sleep(0.4)
 	try:
 		os.killpg(_g,0)

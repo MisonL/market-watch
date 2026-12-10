@@ -186,8 +186,9 @@ _run_one() {
     esac
     if [ ! -x "$_py" ]; then
         # 解释器缺失是**环境缺失**，不是失败。具体场景：
-        # test_agent_summary_* 需要 agent/.venv，而 agent/ 是独立仓库、
-        # 已在本仓库 .gitignore 里 —— 别人克隆后必然没有。
+        # test_agent_summary_* 需要 agent/.venv；agent/ 源码 2026-12-10 起
+        # 随本仓库分发（subtree 并入），但 .venv 在 .gitignore 里 ——
+        # 别人克隆和 CI 都没有，构建过 venv 的机器（生产机）才有。
         printf 'SKIPNOENV' > "$_TMPDIR/$_base.rc"
         return
     fi

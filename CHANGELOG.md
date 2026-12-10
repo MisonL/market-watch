@@ -35,6 +35,19 @@
   容器内无法收紧），自检 `[状态文件权限]` 记为未验证；该文件不含凭据，
   接受。
 
+### Fixed
+
+- **并入 agent/ 后两个用例的入场条件过期，CI 全红（2026-12-10）**：
+  `test_agent_hard_cap.py` 原先以"agent/ 目录是否存在"决定跳过 —— 并入后
+  目录恒存在，CI 跑到端到端段才 FileNotFoundError（`agent/.venv` 未构建）。
+  改为分层：源码级断言（①②③⑦）在 CI 照常跑，端到端（④⑤⑥⑥b）需要
+  venv、缺失时显式打印"未验证"后跳过。`test_audit_round3.py` 的 killpg
+  检查进场后暴露平台差异：Linux 上未被 reap 的僵尸仍算进程组成员，
+  `killpg(pgid,0)` 照样成功 → 检查恒红（macOS 相反；python:3.12-slim
+  容器与本机分别实测）。探针前先 `_pr.wait()` 回收 leader，检查本意
+  （整组 SIGKILL）不变。验证：本机全量 128/0/0 绿；Linux 容器复现 CI
+  路径双绿。
+
 ## [2026-12-09]
 
 SDK 驱动桥批次（用户指令：所有调用 claude code 的地方都用 SDK）。
