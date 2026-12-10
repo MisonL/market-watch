@@ -28,6 +28,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SANDBOX = tempfile.mkdtemp(prefix="mw_kjump_")
@@ -64,9 +65,18 @@ check("0.30" in _src[_i - 200:_i + 200], "阈值判定上下文异常")
 # 3. 用**真实数据**验证：科创50 在 2026-11-27 确实涨了 15.1%，
 #    修复后必须能取到序列（修复前这里返回 None）。
 #    这条是端到端的 —— 不靠桩，也不靠源码字符串，直接问"它现在能不能取到"。
-_px = alert._kline_closes("1.000688", 130)
+#    ⚠️ 活网取数在 run_all 并行负载下会偶发腾讯 WAF 挑战页（瞬时；实测
+#    2026-12-09 15:45 全量门禁红、单跑立即正常）——有界重试 3 次（共约
+#    6s），仍取不到才判失败；真故障（改坏了/源长期不可用）重试也过不了。
+_px = None
+for _try in range(3):
+    _px = alert._kline_closes("1.000688", 130)
+    if _px is not None and len(_px) >= 100:
+        break
+    if _try < 2:
+        time.sleep(2 + 2 * _try)
 check(_px is not None and len(_px) >= 100,
-      f"科创50 K线仍取不到（返回 {_px!r}）—— "
+      f"科创50 K线仍取不到（返回 {_px!r}，已重试 3 次）—— "
       "2026-11-27 的 +15.1% 是真实行情，不该被判成坏数据")
 
 # 4. 阈值上界仍要有约束：源码里必须是 0.30，不能改成 1.0 之类
