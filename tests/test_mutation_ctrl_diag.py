@@ -133,4 +133,41 @@ assert not _orphan6, (
     f"注入器表里注册了 MUTANTS 名单中不存在的名字: {sorted(_orphan6)}")
 print("PASS 6 injector-tables-consistent")
 
+# 7) ✅ 行不是失败证据；仅毫秒数漂移不得产生「新增未验证」（2026-12-10）
+# 现场：全量 422 条全抓住，但空操作对照被误判 —— 基线「✅ AI 计时口径自洽
+# （桩调用记下 4ms…）」、对照「…0ms…」。该段里先有一条「未验证」行，续行
+# 归并（只判「首字符是空白」）把后面**每条**缩进 ✅ 行都逐行收进命中集合，
+# 数字一漂移就差集成「新增未验证行」→ 整轮判废且不回写基线（另一根因见 8）。
+_out7a = ("[甲]\n ⚠️ 某检查本轮未验证（a）\n ✅ 桩调用记下 0ms，量级正常\n")
+_s7a = SM._fail_lines(_out7a, "未验证")
+assert ("[甲]", "⚠️ 某检查本轮未验证（a）") in _s7a, _s7a
+assert not any(_t.startswith("✅") for _s, _t in _s7a), (
+    f"✅ 结论行被收进失败命中集合（续行归并过宽）：{sorted(_t for _s, _t in _s7a)}")
+_out7b = _out7a.replace("0ms", "4ms")
+assert SM._fail_lines(_out7b, "未验证") == _s7a, (
+    "仅毫秒数漂移（4ms vs 0ms）就产生了「新增未验证」条目 —— "
+    "空操作对照会再次被误判")
+# 对照的基线失控形态：✅ 行紧随 ⚠️ 未验证行，在旧实现里整段被扫入
+assert SM._fail_lines("[甲]\n ⏭️ y 未验证\n ✅ z\n", "未验证") == {
+    ("[甲]", "⏭️ y 未验证")}, "✅ 行仍在续行归并里"
+print("PASS 7 verdict-not-evidence")
+
+# 8) 时长归一化必须覆盖毫秒（2026-12-10 根因二）
+assert SM._DUR_RE.sub("<时长>", "记下 4ms") == "记下 <时长>", (
+    "ms 未归一化 —— 实测毫秒数每轮都不同")
+assert SM._DUR_RE.sub("<时长>", "记下 120 毫秒") == "记下 <时长>", (
+    "毫秒（中文单位）未归一化")
+assert SM._DUR_RE.sub("<时长>", "静默 382 分钟") == "静默 <时长>", (
+    "原有分钟归一化回归")
+print("PASS 8 dur-ms-normalized")
+
+# 9) 反向保护：跨行锚依赖的**明细续行归并**不得被 7 的排除误伤
+# （2026-11-16 修复：must_contain 常驻明细行里，如 [常量一致性] 的
+#  「兜底副本过期 _FALLBACK_MAX_PUSH: analyze=10 vs 兜底=6」）
+_s9 = SM._fail_lines("[甲]\n ❌ 标题（明细见下）：\n     兜底副本过期 X: a=10 vs b=6\n",
+                     "❌")
+assert ("[甲]", "兜底副本过期 X: a=10 vs b=6") in _s9, (
+    f"明细续行没被收进命中集合 —— 2026-11-16 的跨行锚修复被误伤：{_s9}")
+print("PASS 9 continuation-detail-still-merged")
+
 print("\n全部通过")
