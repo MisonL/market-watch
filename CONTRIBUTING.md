@@ -69,6 +69,11 @@ MW_ONLY='关键字1|关键字2' python3 src/selfcheck_mutation.py
 MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 ```
 
+冷备机（不跑生产的机器）跑全量前，先用 `bash tools/sync_snapshot.sh <生产宿主>`
+把基线判据文件（pending.json、history 流水、marketwarm-status.json）从生产
+只读同步回来；否则基线闸门会因数据陈旧带 ❌ 而拒绝出结论（最小集清单与
+设计取舍在脚本头部）。
+
 **看到「锚点未匹配」不要急着改 `must_contain`** —— 先确认是代码真的变了
 （那就同步更新锚点和 `old`），还是并发/环境导致的假漏网。
 
@@ -81,6 +86,12 @@ MW_FULL=1 MW_JOBS=6 python3 src/selfcheck_mutation.py
 - [ ] `pyflakes src/*.py` 无输出
 - [ ] 没有把 webhook key、内网 IP、个人持仓写进代码或配置
 - [ ] 新增的 `must_contain` 在**干净基线输出**里不出现（否则恒真、判别力为零）
+- [ ] **变异回归运行期间禁止 `git add -A` / 全树提交**：变异会短暂改写
+      `src/*.py`（注入→还原），此时全树 add 会把注入的缺陷代码带进提交。
+      只 `git add` 明确列出的文件；不确定时先 `git status` 看有没有异常的
+      `src/` 改动（变异进程存在判据：`ps -Ao command | grep [s]elfcheck_mutation`）。
+      提交前跑 `git diff --cached` 过一遍，确认没有变异注入特征
+      （形如 `# 注入：` 的注释或与本次改动无关的 src 行）。
 
 ## 新增变异体的注意事项
 

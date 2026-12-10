@@ -4,7 +4,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`tools/sync_snapshot.sh`：变异基线前置的快照同步工具入仓（2026-12-10）**：
+  冷备机上 `selfcheck_mutation.py` 的基线闸门会因本机 state 陈旧而带 ❌
+  （[采集新鲜度] 判 pending.json 非当日、[预热任务] 判上次预热超 36h），
+  闸门按设计拒绝出结论。工具把最小文件集（pending.json、
+  history/{pushes,runs}.jsonl、history/beat.json、cache/marketwarm-status.json）
+  从生产宿主只读导出（docker cp + scp）并覆盖本机快照：覆盖前备份现值到
+  临时目录、覆盖后统一 600，宿主与容器名参数化，不内置任何环境信息。
+  CONTRIBUTING 的变异流程同步加了使用指引。
+
 ### Changed
+
+- **CONTRIBUTING 新增提交规则（2026-12-10）**：变异回归运行期间禁止
+  `git add -A` / 全树提交——变异会短暂改写 `src/*.py`（注入→还原），
+  全树 add 会把注入的缺陷代码带进提交。只 add 明确列出的文件，提交前
+  用 `git diff --cached` 确认没有注入特征。
 
 - **agent/ 并入主仓库、整体方案一起发布（2026-12-10）**：调研 Agent 原为
   被 `.gitignore` 排除的独立仓库、无远端、仅存于本机；按用户决定与主系统
