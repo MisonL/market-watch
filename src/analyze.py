@@ -3012,7 +3012,6 @@ def _sector_coverage(hot) -> str:
     # （2026-12-01 实测，见下方 members_unseen 那段）。
     if state == "partial":
         total = meta.get("total") or 0
-        got = hot.get("pool")
         # ⚠️ 2026-12-11（用户实报连续多日「名次不完整」）：主扫残缺，但
         # `sector_rows` 的缺口补扫已按**服务端排序**把涨跌两端各钉了一页
         # （f3 降/升的头 100）—— 「涨幅/跌幅 TOP」不再取自残缺名单，名次
@@ -3020,13 +3019,14 @@ def _sector_coverage(hot) -> str:
         # 但不再写「名次不完整」—— 那会变成反向误报。
         # 成分股未评估的板块依旧不进排序，members_unseen 注记照旧生效。
         if meta.get("extremes_f3_ok"):
-            # 分子优先用 `got`（真实取数行数，2026-12-11）；旧缓存没有这个
-            # 键时退回 `pool` —— 但 `pool` 是过滤后的候选数，语义不同，
-            # 只在兼容旧缓存时用。
+            # 分子只用 `got`（真实取数行数，2026-12-11）。旧缓存没有这个
+            # 键时**不写数字** —— `pool` 是过滤后的候选数，语义不同，
+            # 拿它冒充实取行数正是用户实报「743/1063」的成因
+            # （743=pool，实际取到 1058；2026-12-11 Codex 评审 P2）。
             _got_c = meta.get("got")
             if not (isinstance(_got_c, int) and not isinstance(_got_c, bool)
                     and _got_c > 0):
-                _got_c = got
+                _got_c = None
             _cov_c = (f"板块名单只取到 {_got_c}/{total}；"
                       if isinstance(_got_c, int)
                       and not isinstance(_got_c, bool) and _got_c > 0 and total
@@ -3046,7 +3046,8 @@ def _sector_coverage(hot) -> str:
         _got_n = meta.get("got")
         if not (isinstance(_got_n, int) and not isinstance(_got_n, bool)
                 and _got_n > 0):
-            _got_n = got
+            # 旧缓存缺 `got`：实取行数不可核实，不拿 `pool` 冒充（同上）。
+            _got_n = None
         if isinstance(_got_n, int) and _got_n > 0 and total:
             # 「仅取到」而不是裸的 `N/M`：分母是**回话了的那些源**声明的总数，
             # 完全没回话的源贡献不了分母，所以这只是下限。

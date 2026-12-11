@@ -6,18 +6,30 @@
 # 需要的 agent 源码（pyproject.toml / uv.lock / run.py / CLAUDE.md /
 # memory.example.md / src/）白名单见 `Dockerfile.ai.dockerignore`
 # （只有 agent 源码进上下文，venv/state/memory.md 永不进镜像）。
-# 用法：docker build -f Dockerfile.ai --build-arg BASE=<基础镜像 tag> -t <tag> .
-ARG BASE=market-watch:mw-20261209.1
+# ⚠️ BASE 必填、无默认值（2026-12-11，Codex 评审 P1）：原先的默认值指向
+# 旧批次基础镜像，漏传 --build-arg 时会静默产出「新 AI 层 + 旧 src」的
+# 镜像。现在缺失即构建失败，必须先构建基础层再显式传入：
+#   docker build -f Dockerfile.ai --build-arg BASE=<基础镜像tag> -t <tag> .
+ARG BASE
 FROM ${BASE}
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils ca-certificates \
  && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+# 远程包按固定哈希校验（2026-12-11，Codex 评审 P2）：node 发行包取官方
+# SHASUMS256.txt 的 v22.14.0 值；keenable 安装脚本按 v0.9.0 资产内容钉死，
+# 资产被替换时构建会当场失败而不是静默执行新脚本。
+RUN cd /tmp \
+ && curl -fsSLO https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz \
+ && echo "69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec  node-v22.14.0-linux-x64.tar.xz" | sha256sum -c - \
+ && tar -xJf node-v22.14.0-linux-x64.tar.xz -C /usr/local --strip-components=1 \
+ && rm -f node-v22.14.0-linux-x64.tar.xz
 RUN npm i -g @anthropic-ai/claude-code@2.1.335 firecrawl-cli@1.30.0 \
  && npm cache clean --force
-RUN curl -fsSL https://github.com/keenableai/keenable-cli/releases/download/v0.9.0/keenable-cli-installer.sh | sh \
+RUN curl -fsSL -o /tmp/keenable-installer.sh https://github.com/keenableai/keenable-cli/releases/download/v0.9.0/keenable-cli-installer.sh \
+ && echo "f42315e9913d8096aa2c33382e7c06df9f3bed345704e42c22df9d95bb10fe8c  /tmp/keenable-installer.sh" | sha256sum -c - \
+ && sh /tmp/keenable-installer.sh \
  && install -m 755 /root/.cargo/bin/keenable /usr/local/bin/keenable \
- && rm -rf /root/.cargo
+ && rm -rf /root/.cargo /tmp/keenable-installer.sh
 # Python 侧：SDK（系统解释器，供 src/ai_sdk_run.py 桥）+ uv + 预构建 agent venv。
 # venv 在镜像层里只读：run.py 用 MW_AGENT_PY 直连解释器（不跑 uv run 的写路径）。
 RUN pip install --no-cache-dir claude-agent-sdk==0.2.165

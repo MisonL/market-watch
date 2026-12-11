@@ -58,7 +58,8 @@ _TEXT = """\
 船舶制造 -0.53%"""
 
 _DEG = {"_sector_meta": {"state": "degraded", "total": 48}, "pool": 0}
-_PART = {"_sector_meta": {"state": "partial", "total": 496}, "pool": 2}
+_PART = {"_sector_meta": {"state": "partial", "total": 496, "got": 2},
+         "pool": 2}
 _FULL = {"_sector_meta": {"state": "complete", "total": 496}, "pool": 496,
          "members_unseen": 0}
 

@@ -135,6 +135,18 @@ check(_ext == {"f3_hi": True, "f3_lo": True, "f62_out": True, "f6_hi": True},
       f"端状态应四向全 True，实得 {_ext}")
 check(any("缺口补扫" in s for s in h.logs),
       f"补扫没有留痕：{h.logs}")
+# Codex 评审 P1 的接线：f3 补扫行必须带 `_ext_f3` 窗口标记，否则 hot 的
+# 「过滤后校准判定」永远数不到窗口行，两端会静默退回「名次不完整」。
+_byk = {r.get("f12"): r for r in rows if isinstance(r.get("f12"), str)}
+check(_byk.get("BK9f31", {}).get("_ext_f3") == "f3_hi"
+      and _byk.get("BK9f30", {}).get("_ext_f3") == "f3_lo",
+      "f3 补扫行缺 _ext_f3 标记（或方向打反）")
+check("_ext_f3" not in _byk.get("BK9f620", {})
+      and "_ext_f3" not in _byk.get("BK9f61", {}),
+      "f62/f6 补扫行不该带 _ext_f3 标记（只有 f3 两端参与涨跌榜校准）")
+check(_byk.get("BK1000", {}).get("_ext_f3") == "f3_hi",
+      "主扫已有的行也出现在补扫页时，没给它补上窗口标记 —— "
+      "「本来就没缺」的板块会被校准计数漏掉")
 
 # ---------- ②主扫完整 -> 零补扫请求 ----------
 with _Harness(fail_pn=None) as h:
@@ -153,6 +165,17 @@ _extra3 = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
 check(not _extra3, f"预算耗尽仍发补扫：{_extra3}")
 check(any("补扫止于预算" in s for s in h.logs),
       f"预算止步没有留痕：{h.logs}")
+
+# ---------- ③b富余不足预留 -> 同样不补扫（Codex 评审 P2）----------
+# 补扫之后同一轮里 members 要 40s、量比自算要 80s，共用同一个全局窗口；
+# 只在「剩余 > 60s 预留」时补扫，剩余 50s 必须止步。
+with _Harness(fail_pn=FAIL_PN, budget_left=50.0) as h:
+    M.sector_rows("m:90+t:3", budget_s=180)
+_extra3b = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(not _extra3b,
+      f"剩余 50s 仍补扫 —— 会把 members/量比的预算挤掉：{_extra3b}")
+check(any("补扫止于预算" in s for s in h.logs),
+      f"预留止步没有留痕：{h.logs}")
 
 # ---------- ④补扫失败的方向 -> 端状态 False，但其他方向不受影响 ----------
 def _fill_but_f3hi_dead(fid, po):
@@ -216,9 +239,14 @@ _n1 = _note({"extremes_f3_ok": True})
 check("名次不完整" not in _n1,
       f"两端已锁定时仍报「名次不完整」（反向误报）：{_n1}")
 check("校准" in _n1, f"两端锁定的注记应说明已校准：{_n1}")
-_n2 = _note({"extremes_f3_ok": False})
-check("名次不完整" in _n2,
-      f"两端未锁定却不再提「名次不完整」：{_n2}")
+_n2 = _note({"extremes_f3_ok": False, "got": 1058})
+check("名次不完整" in _n2 and "1058" in _n2,
+      f"两端未锁定却不再提「名次不完整」或丢失实取分子：{_n2}")
+# 旧缓存缺 `got`：实取行数不可核实，**不写数字** —— 拿 pool 冒充实取行数
+# 正是用户实报「743/1063」的成因（Codex 评审 P2）。
+_n6 = _note({"extremes_f3_ok": False}, pool=743)
+check("743" not in _n6 and "个板块" not in _n6,
+      f"缺 got 的旧缓存仍把 pool 冒充分子：{_n6}")
 _n3 = _note({"extremes_f3_ok": True}, unseen=5)
 check("成分股未取全" in _n3,
       f"成分股未评估的板块不进排序，注记必须保留那一层：{_n3}")
@@ -295,5 +323,56 @@ check("_ex is True" in _w_src,
 check("涨跌两端已按全市场排序校准" in _w_src and
       "不代表全市场" in _w_src,
       "webui 卡片缺少 calib/非 calib 两档文案之一")
+
+# ---------- ⑩ 过滤后的校准判定（Codex 评审 P1）----------
+# 补扫页只保证「服务端排序的头 100 原始行」在池里；涨跌榜排的是过滤后的
+# kept_all。窗口内的行被 is_statistical/成交额/成分股过滤掉后若不足展示
+# 名额，第 3 名就可能来自窗口之外 —— 「两端已校准」不再成立，hot.analyze
+# 必须把 extremes_f3_ok 降级，文案回到「名次不完整」。
+
+
+def _gate_rows(n_up=3, up_tag=3, n_dn=3, dn_tag=3):
+    out = []
+    for i in range(n_up):
+        out.append(dict(f12="BKU%d" % i, f14="涨%d" % i, f3=9.0 - i,
+                        f6=5e8, f62=1e8, f184=5.0, f24=-5.0, f10=1.0,
+                        f8=1.0, f104=60, f105=5, f128="", f134=100,
+                        _tag="ind",
+                        _ext_f3=("f3_hi" if i < up_tag else None)))
+    for i in range(n_dn):
+        out.append(dict(f12="BKD%d" % i, f14="跌%d" % i, f3=-9.0 + i,
+                        f6=5e8, f62=1e8, f184=-5.0, f24=-5.0, f10=1.0,
+                        f8=1.0, f104=5, f105=60, f128="", f134=100,
+                        _tag="ind",
+                        _ext_f3=("f3_lo" if i < dn_tag else None)))
+    return out
+
+
+def _gate(**kw):
+    _orig = (H.fetch_sectors, H.members, M.data_cap)
+    H.fetch_sectors = lambda: _gate_rows(**kw)
+    # 成分股集合必须**彼此不重叠**：hot 的去重按成员重叠率判定，全用同一
+    # 个集合会把所有行去成 1 条（dedup=1），窗口计数随之失真。
+    H.members = lambda c: set(range(sum(ord(ch) for ch in c) * 30,
+                                    sum(ord(ch) for ch in c) * 30 + 20))
+    M.data_cap = lambda own, what="": -9        # 量比预算一进门就耗尽
+    H._LAST_SECTOR_META.update({"state": "partial", "total": 1063,
+                                "extremes_f3_ok": True, "got": 6})
+    try:
+        _r = H.analyze(top=8)
+    finally:
+        H.fetch_sectors, H.members, M.data_cap = _orig
+        H._LAST_SECTOR_META.update({"state": "unknown", "total": 0})
+    return _r["_sector_meta"].get("extremes_f3_ok")
+
+
+check(_gate() is True,
+      "窗口内三个涨幅 + 三个跌幅行都存活，校准判定应保持 True")
+check(_gate(up_tag=2) is False,
+      "涨幅窗口只剩 2 行存活仍宣称已校准 —— 第 3 名可能来自窗口之外")
+check(_gate(dn_tag=2) is False,
+      "跌幅窗口同理：存活不足 3 行必须降级")
+check(_gate(n_up=2, up_tag=2) is True,
+      "全市场只有两个涨幅板块时展示名额=2，两行都在窗口内即为完整（min 边界）")
 
 print(f"PASS sector_gap_fill ({_ok} 断言)")

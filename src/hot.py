@@ -876,6 +876,9 @@ def analyze(top=8):
         if len(ms)<(8 if _tag=="ind" else 10): continue
         up=_num(x.get("f104")); dn=_num(x.get("f105"))
         rows.append(dict(tag=_tag,code=_code,name=n,n=len(ms),mem=ms,
+            # 缺口补扫的窗口标记（"f3_hi"/"f3_lo"）：涨跌榜是否「已按全市场
+            # 排序校准」要看这些行过滤后还剩几个，见下方 kept_all 处的判定。
+            _ext_f3=x.get("_ext_f3"),
             chg=chg,f24=f24 if M.isnum(f24) else 0.0,
             pct=_num(x.get("f184")), xlpct=_num(x.get("f69")),
             vr=_num(x.get("f10"), 1.0), turn=_num(x.get("f8")),
@@ -1126,6 +1129,21 @@ def analyze(top=8):
     # 数值守卫：chg 已在 rows 构造时用 M.isnum 过滤，但池里可能混入
     # tail（未自算 f24 的行），chg 仍可信 —— 排序时再兜一次 None。
     top_dn, top_up = _split_boards(kept_all)
+    # ⚠️ 2026-12-11（Codex 评审 P1）：缺口补扫保证的是「服务端排序的头 100
+    # 原始行」在池里；而涨跌榜排的是 kept_all —— 它继承了构造期的
+    # is_statistical / 成交额 / f134 / 成分股数等过滤。极端情况下窗口内的
+    # 行被滤得只剩不到 3 个，榜上第 3 名就可能来自窗口之外、补扫从未覆盖
+    # 的板块 —— 「已按全市场排序校准」的宣称随之失真。
+    # 所以加一道**过滤后判定**：只有窗口内过滤后仍存活的行数 ≥ 展示名额，
+    # 两端名次才是被钉死的；否则把 extremes_f3_ok 降级，让文案如实回到
+    # 「名次不完整」。未取到的板块本来就数不出来，这里只做保守的充分条件
+    # 判定 —— 宁可少宣称，不可过度宣称。
+    _sm = dict(_LAST_SECTOR_META)
+    if _sm.get("extremes_f3_ok"):
+        _win_up = sum(1 for r in kept_all if r.get("_ext_f3") == "f3_hi")
+        _win_dn = sum(1 for r in kept_all if r.get("_ext_f3") == "f3_lo")
+        if _win_up < min(3, len(top_up)) or _win_dn < min(3, len(top_dn)):
+            _sm["extremes_f3_ok"] = False
     return {"strong":kept[:top],"start":start[:top],
             "top_up":top_up, "top_dn":top_dn,
             "pool":len(rows),"dedup":len(kept_all),
@@ -1146,7 +1164,8 @@ def analyze(top=8):
             # `{'state': 'complete', 'total': 1058}`。
             #
             # 放在 `analyze()` 里 = 生产路径必带；手搓夹具仍可缺（语义不变）。
-            "_sector_meta":dict(_LAST_SECTOR_META)}
+            # 用上面按「过滤后窗口存活数」校过的 `_sm`，不是全局原值。
+            "_sector_meta":_sm}
 
 
 def _split_boards(kept_all):

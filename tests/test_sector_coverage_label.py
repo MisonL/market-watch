@@ -17,7 +17,8 @@
 ## 判据
 
   · `complete` -> 不加任何标注（不能每条推送都塞一句废话）
-  · `partial`  -> 必须写出已取/总数
+  · `partial`  -> 有实取行数（meta.got）时写出已取/总数；缺 got 的旧缓存
+                 不写数字（pool 是过滤后候选数，不能冒充实取行数）
   · `unknown`/缺键 -> 必须说"未确认"（否则和"确定完整"长得一样）
   · 形状坏（`_sector_meta` 是 str/None）-> 不抛异常
 """
@@ -43,13 +44,15 @@ def check(cond, msg):
 from analyze import _chg_board, _sector_coverage  # noqa: E402
 
 
-def _hot(state, total, pool):
+def _hot(state, total, pool, got=None):
     d = {"strong": [{"name": "保健品", "chg": 2.24}],
          "top_up": [{"name": "保健品", "chg": 2.24}],
          "top_dn": [{"name": "公交", "chg": -0.07}],
          "pool": pool}
     if state is not _MISSING:
         d["_sector_meta"] = {"state": state, "total": total}
+        if got is not None:
+            d["_sector_meta"]["got"] = got
     return d
 
 
@@ -64,10 +67,18 @@ _MISSING = _MISSING_TYPE()
 check(_sector_coverage(_hot("complete", 496, 496)) == "",
       "complete 时不该加标注（会变成每条推送一句废话）")
 
-# 2. 部分：必须给出两个数字
-_out = _sector_coverage(_hot("partial", 496, 2))
+# 2. 部分：实取行数已知时必须给出两个数字
+_out = _sector_coverage(_hot("partial", 496, 2, got=2))
 check("2" in _out and "496" in _out, f"partial 没写出已取/总数：{_out!r}")
 check("不完整" in _out or "仅供参考" in _out, f"partial 没说明含义：{_out!r}")
+
+# 2b. 旧缓存没有 got：实取行数不可核实，**不写数字** —— 拿 pool（过滤后
+#     候选数）冒充正是「743/1063」口径混用的来源（2026-12-11 Codex 评审 P2）。
+_out2 = _sector_coverage(_hot("partial", 496, 2))
+check("2/496" not in _out2 and "496" not in _out2,
+      f"缺 got 时仍拿 pool 冒充分子：{_out2!r}")
+check("仅供参考" in _out2 or "不完整" in _out2,
+      f"缺 got 时没说清名次不可信：{_out2!r}")
 
 # 3. 键**存在但值未知**：必须说。这是生产方明确表态"我不知道"。
 for _st in ("unknown", None):
@@ -111,7 +122,7 @@ check("return None" in _mtail,
       "members() 空结果没返回 None —— 会被当成『成分股太少』踢出候选池")
 
 # 4. 段头真的带上了
-_lines = _chg_board(_hot("partial", 496, 2), "top_up", "今日涨幅 TOP3")
+_lines = _chg_board(_hot("partial", 496, 2, got=2), "top_up", "今日涨幅 TOP3")
 check(bool(_lines), "涨跌榜没出内容")
 check("496" in _lines[0], f"段头没带完整度：{_lines[0]!r}")
 
