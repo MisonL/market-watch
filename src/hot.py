@@ -201,7 +201,12 @@ def fetch_sectors():
             _seg_state, _seg_total = "complete", _tot
         _segments.append({"tag": tag, "state": _seg_state, "got": len(got),
                           "total": _seg_total,
-                          "source": "sina" if _from_sina else "eastmoney"})
+                          "source": "sina" if _from_sina else "eastmoney",
+                          # 缺口补扫的端状态（2026-12-11）：partial 时名次
+                          # 披露要靠它区分「两端已按服务端排序锁定」与
+                          # 「两端也缺」。degraded 段没有东财补扫可言。
+                          "ext": ({} if _from_sina
+                                  else M.sector_extremes(fs))})
         for x in got:
             # ⚠️ 必须判 dict。clist() 会把 diff 里的元素**原样透传**，而
             # diff 的形状由上游决定（可能是 list 含字符串/None），
@@ -225,15 +230,39 @@ def fetch_sectors():
     _sina_n = _ind.get("got", 0) if _ind.get("state") == "degraded" else 0
     _em_total = sum((s["total"] or 0) for s in _segments
                     if s["state"] != "degraded")
+    # 两端锁定状态（2026-12-11）：某段 complete 天然满足；partial/unknown
+    # 则看缺口补扫是否把 f3 两端（涨跌榜）/ f62 流出端（资金告警）补齐。
+    # 两段都要满足才算「全局锁定」—— 榜单是跨行业+概念一起排的。
+    _ext_f3_ok, _ext_f62_ok = True, True
+    for _s in _segments:
+        if _s["state"] == "degraded":
+            _ext_f3_ok = _ext_f62_ok = False
+            continue
+        if _s["state"] == "complete":
+            continue
+        _e = _s.get("ext") or {}
+        if not (_e.get("f3_hi") and _e.get("f3_lo")):
+            _ext_f3_ok = False
+        if not _e.get("f62_out"):
+            _ext_f62_ok = False
     _sec_meta = {
         "state": _state,
         "total": _em_total + _sina_n,
+        # 实取行数（2026-12-11）：partial 注记原先拿 `pool`（**过滤后的
+        # 候选数**）当分子，和 total（服务端声明的板块总数）拼成
+        # 「仅取到 743/1063」—— 743 其实来自"统计类板块被过滤掉"，
+        # 不是"只取到"。两个口径混排，读者会以为取数缺了 30%。
+        # 这里记下**真实取到的行数**，注记用它；`pool` 留给面板。
+        "got": (sum(s.get("got", 0) for s in _segments
+                    if s["state"] != "degraded") + _sina_n),
         "source": "sina" if _sina_n else "eastmoney",
         "sina_total": _sina_n,
         "concept_rows": (_con.get("got", 0)
                          if _con.get("state") != "degraded" else 0),
         "concept_state": _con.get("state"),
         "ind_state": _ind.get("state"),
+        "extremes_f3_ok": _ext_f3_ok,
+        "extremes_f62_ok": _ext_f62_ok,
     }
     _LAST_SECTOR_META.update(_sec_meta)
     _write_sector_health(_sec_meta)

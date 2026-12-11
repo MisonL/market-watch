@@ -2301,6 +2301,7 @@ def api(path, q):
             _state = None
             _source = None
             _total = None
+            _ext_f3 = False
             if isinstance(_m, dict):
                 _s = _m.get("state")
                 # 第四态 `degraded`（2026-12-02）：东财板块列表不可达、
@@ -2315,6 +2316,14 @@ def api(path, q):
                 _t = _m.get("total")
                 if isinstance(_t, int) and not isinstance(_t, bool) and _t > 0:
                     _total = _t
+                # 缺口补扫是否已按服务端排序锁定涨跌两端（2026-12-11）：
+                # 名单 partial 时，涨跌榜名次仍可能是准的 —— 面板的限定
+                # 措辞要跟着变，不能和推送里「两端已按全市场排序校准」打架。
+                # 只认真值：缺键（旧缓存）/非 bool 一律当「未锁定」，
+                # 宁可保守说「名次仅供参考」，不能反向误报「名次是准的」。
+                _ex = _m.get("extremes_f3_ok")
+                if _ex is True:
+                    _ext_f3 = True
             return {"age_sec": _age,
                     "pool": _d.get("pool") if isinstance(
                         _d.get("pool"), int) else None,
@@ -2323,6 +2332,7 @@ def api(path, q):
                     "sector_state": _state,
                     "sector_source": _source,
                     "total": _total,
+                    "extremes_f3_ok": _ext_f3,
                     "rows": _rows,
                     # 当前板块源状态（与缓存无关）：降级轮不写缓存，
                     # 只有它能说清"现在是不是新浪降级源"。
@@ -2331,6 +2341,7 @@ def api(path, q):
             # 面板端点**永不抛**：读失败一律回空榜，让其余段照常渲染
             return {"age_sec": None, "pool": None, "dedup": None,
                     "sector_state": None, "total": None,
+                    "extremes_f3_ok": False,
                     "live": live_sector_health(),
                     "rows": {"top_up": [], "top_dn": [], "strong": [],
                              "start": []}}
@@ -2695,6 +2706,11 @@ async function render(){
     const inc = boards.sector_state === "partial";
     const unk = boards.sector_state === "unknown";
     const deg = boards.sector_state === "degraded";
+    /* 缺口补扫锁定涨跌两端（2026-12-11）：partial 时网站在残缺名单上排名，
+       但 `sector_rows` 的补扫已按服务端排序把 f3 两端的头 100 钉死 ——
+       榜单名次本身是准的，与推送口径一致。只有明确 true 才算锁定
+       （旧缓存缺键 -> 未锁定 -> 保守措辞）。 */
+    const calib = inc && boards.extremes_f3_ok === true;
     /* 当前板块源状态（2026-12-02）：降级轮不写 hot_cache，缓存里的
        sector_state 可能是几小时前的。`live` 来自每轮都落盘的
        state/sector_health.json —— 只有它能说清"现在"是不是降级源。
@@ -2704,7 +2720,8 @@ async function render(){
        30 分钟内的记录才算当前（盘中每 5 分钟一轮）。 */
     const liveDeg = live.state === "degraded"
         && live.age_s != null && live.age_s <= 1800;
-    const incTag = inc ? "（部分名单，名次仅供参考）"
+    const incTag = calib ? "（部分名单，涨跌两端已按全市场排序校准）"
+        : inc ? "（部分名单，名次仅供参考）"
         : unk ? "（名单完整度未确认）"
         : deg ? "（降级源粗分类，名次仅供参考）" : "";
     h += `<div class="kv">榜单数据

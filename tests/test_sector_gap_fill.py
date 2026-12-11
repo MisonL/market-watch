@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""板块名单缺口补扫：残缺轮用**服务端排序**把榜单两端钉死。
+
+## 为什么值得单测（2026-12-11 用户实报）
+
+连续多日推送出现「仅取到 743/1063 个板块，名次不完整」。根因不是源挂了，
+而是主扫按 f62 降序翻页时**尾页失败**（每页服务端硬上限 100 行，行业 496
++ 概念 567 要 11 页）。被丢的恰好是「流出最猛」「涨/跌两端」—— 榜单真正
+要用的板块。clist 是服务端排序的：一页「按 f3 排好序的头 100」只需一次
+请求就能把任意一端钉死，不依赖翻页运气。
+
+## 本文件锁住什么
+
+- 主扫残缺 -> 四个方向（f3 降/升、f62 升、f6 降）各补一页并并入、去重；
+- 主扫完整 -> **一次补扫都不发**（正常轮零额外请求）；
+- 预算耗尽 -> 不补扫、如实留痕；补扫失败的方向 -> 端状态为 False；
+- 退避：重试之间必须真睡（2s/6s），预算放不下时放弃并留痕；
+- 口径：partial + 两端锁定时，名次注记不再说「名次不完整」。
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "src"))
+
+import marketlib as M
+
+_ok = 0
+
+
+def check(cond, msg):
+    global _ok
+    if cond:
+        _ok += 1
+    else:
+        print(f"  ❌ {msg}")
+        sys.exit(1)
+
+
+TOTAL = 554          # 概念板块真实 total（2026-11-23 实测）
+PAGE = 100           # 服务端硬页大小（pz=500 也被截到 100，2026-12-11 实测）
+FAIL_PN = 6          # 主扫失败的尾页
+
+
+def _mk_page(pn, total=TOTAL, size=PAGE, fid="f62"):
+    start = (pn - 1) * size
+    rows = []
+    for i in range(start, min(start + size, total)):
+        rows.append({"f12": f"BK{1000 + i}", "f14": f"板块{i}",
+                     "f3": -1.0 - i * 0.01, "f6": 1e10 - i,
+                     "f62": -1e9 + i, "f184": -5.0,
+                     "_fid": fid, "_pn": pn})
+    return {"rc": 0, "data": {"total": total, "diff": rows}}
+
+
+class _Harness:
+    """cj / 主机 / 日志 / 预算 / 退避 全桩，完全不离网、不真睡。"""
+
+    def __init__(self, fail_pn=FAIL_PN, fill_rows=None, budget_left=90.0):
+        self.calls = []           # [(fid, po, pn)]
+        self.logs = []
+        self.sleeps = []
+        self.fail_pn = fail_pn    # 主扫该页起全部失败；None = 主扫完整
+        self.fill_rows = fill_rows    # 补扫页内容；None = 默认造 3 行新板块
+        self.budget_left = budget_left
+
+    def __enter__(self):
+        M.sector_round_reset()
+        self.orig = (M.cj, M._https_hosts, M.log, M.data_left,
+                     M._fc_fail_get, M._kc_fail_get, M._retry_sleep)
+        M.cj = self._cj
+        M._https_hosts = lambda: ["https://stub.invalid/api/qt"]
+        M.log = lambda msg, kind=None: self.logs.append(str(msg))
+        M.data_left = lambda: self.budget_left
+        M._fc_fail_get = lambda: 0.0
+        M._kc_fail_get = lambda: 0.0
+        M._retry_sleep = self.sleeps.append
+        return self
+
+    def __exit__(self, *a):
+        (M.cj, M._https_hosts, M.log, M.data_left,
+         M._fc_fail_get, M._kc_fail_get, M._retry_sleep) = self.orig
+        return False
+
+    def _cj(self, url, **kw):
+        fid = url.split("fid=")[1].split("&")[0]
+        po = int(url.split("po=")[1].split("&")[0])
+        pn = int(url.split("pn=")[1].split("&")[0])
+        self.calls.append((fid, po, pn))
+        if fid == "f62" and po == 1:
+            # 主扫
+            if self.fail_pn is not None and pn >= self.fail_pn:
+                return {}          # 尾页瞬时失败（真实形态：空包）
+            if (pn - 1) * PAGE >= TOTAL:
+                return {"rc": 0, "data": {"total": TOTAL, "diff": []}}
+            return _mk_page(pn)
+        # 补扫（max_pn=1，只可能是 pn=1）
+        if self.fill_rows is not None:
+            rows = self.fill_rows(fid, po)
+            if rows is None:
+                return {}
+            return {"rc": 0, "data": {"total": TOTAL, "diff": rows}}
+        return {"rc": 0, "data": {"total": TOTAL, "diff": [
+            {"f12": f"BK9{fid}{po}", "f14": f"补扫{fid}{po}",
+             "f3": 9.9 if po else -9.9, "f6": 5e10, "f62": 1e9,
+             "_fid": fid, "_po": po}]}}
+
+
+# ---------- ①主扫残缺 -> 四方向补扫并入、去重、端状态记录 ----------
+with _Harness(fail_pn=FAIL_PN) as h:
+    rows, total, complete = M.sector_rows("m:90+t:3", budget_s=180)
+check(total == TOTAL, f"total 应 {TOTAL}，实得 {total}")
+check(complete is False, "尾页失败后 complete 不得为 True（静默截断）")
+_fids = {(c[0], c[1]) for c in h.calls if c[0] != "f62" or c[1] != 1}
+check(_fids == {("f3", 1), ("f3", 0), ("f62", 0), ("f6", 1)},
+      f"补扫方向不全：{_fids} —— 缺哪一端都会让对应榜单继续残缺")
+_ids = [r["f12"] for r in rows if isinstance(r, dict)]
+check(len(_ids) == len(set(_ids)), f"并入后 f12 重复：{len(_ids)} vs {len(set(_ids))}")
+check(any(str(r.get("f12", "")).startswith("BK9") for r in rows),
+      "补扫行没有并入 rows —— 榜单仍然只有主扫那部分")
+_ext = M.sector_extremes("m:90+t:3")
+check(_ext == {"f3_hi": True, "f3_lo": True, "f62_out": True, "f6_hi": True},
+      f"端状态应四向全 True，实得 {_ext}")
+check(any("缺口补扫" in s for s in h.logs),
+      f"补扫没有留痕：{h.logs}")
+
+# ---------- ②主扫完整 -> 零补扫请求 ----------
+with _Harness(fail_pn=None) as h:
+    rows2, total2, complete2 = M.sector_rows("m:90+t:3", budget_s=180)
+check(complete2 is True, "主扫完整应 complete=True")
+_extra = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(not _extra, f"完整轮不该发补扫请求，实发 {_extra}")
+check(M.sector_extremes("m:90+t:3") ==
+      {"f3_hi": False, "f3_lo": False, "f62_out": False, "f6_hi": False},
+      "完整轮的端状态应为全 False（从未补扫，不是'锁定'）")
+
+# ---------- ③预算耗尽 -> 不补扫、留痕 ----------
+with _Harness(fail_pn=FAIL_PN, budget_left=0.5) as h:
+    rows3, total3, complete3 = M.sector_rows("m:90+t:3", budget_s=180)
+_extra3 = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(not _extra3, f"预算耗尽仍发补扫：{_extra3}")
+check(any("补扫止于预算" in s for s in h.logs),
+      f"预算止步没有留痕：{h.logs}")
+
+# ---------- ④补扫失败的方向 -> 端状态 False，但其他方向不受影响 ----------
+def _fill_but_f3hi_dead(fid, po):
+    if fid == "f3" and po == 1:
+        return None     # 这一端失败
+    return [{"f12": f"BK9{fid}{po}", "f14": "x", "f3": 1.0,
+             "f6": 1e10, "f62": 1e9, "_fid": fid, "_po": po}]
+
+
+with _Harness(fail_pn=FAIL_PN, fill_rows=_fill_but_f3hi_dead) as h:
+    M.sector_rows("m:90+t:3", budget_s=180)
+_ext4 = M.sector_extremes("m:90+t:3")
+check(_ext4["f3_hi"] is False and _ext4["f3_lo"] is True,
+      f"失败端应单独记 False，实得 {_ext4}")
+
+# ---------- ⑤退避：重试之间真睡 2s/6s ----------
+with _Harness(fail_pn=2) as h:
+    M.clist("m:90+t:3", "f12", pz=500, max_pn=3, fid="f62",
+            budget_s=180)
+check(h.sleeps[:2] == [2.0, 6.0],
+      f"第 2 页两次重试的退避应为 [2.0, 6.0]，实得 {h.sleeps[:2]} —— "
+      "零等待三连击正是「重试 2 次仍失败」的形态")
+
+# ---------- ⑥退避放不下预算 -> 放弃重试并留痕（不得真睡）----------
+with _Harness(fail_pn=1) as h:
+    h.budget_left = 1.2      # 剩 1.2s < 退避 2s + 一次尝试
+    got = M.clist("m:90+t:3", "f12", pz=500, max_pn=3, fid="f62",
+                  budget_s=None)
+check(h.sleeps == [], f"预算放不下仍睡了：{h.sleeps}")
+check(any("退避放不下" in s or "预算已耗尽" in s for s in h.logs),
+      f"预算放弃没有留痕：{h.logs}")
+
+# ---------- ⑦口径：partial + 两端锁定 -> 不再说「名次不完整」 ----------
+import analyze as A
+
+
+def _note(meta_extra, unseen=0, pool=743):
+    hot = {"_sector_meta": dict({"state": "partial", "total": 1063},
+                                **meta_extra),
+           "pool": pool, "members_unseen": unseen}
+    return A._sector_coverage(hot)
+
+
+_n1 = _note({"extremes_f3_ok": True})
+check("名次不完整" not in _n1,
+      f"两端已锁定时仍报「名次不完整」（反向误报）：{_n1}")
+check("校准" in _n1, f"两端锁定的注记应说明已校准：{_n1}")
+_n2 = _note({"extremes_f3_ok": False})
+check("名次不完整" in _n2,
+      f"两端未锁定却不再提「名次不完整」：{_n2}")
+_n3 = _note({"extremes_f3_ok": True}, unseen=5)
+check("成分股未取全" in _n3,
+      f"成分股未评估的板块不进排序，注记必须保留那一层：{_n3}")
+# 分子口径（2026-12-11）：注记要写**实取行数**（meta.got），不能拿 pool
+# （过滤后的候选数）冒充 —— 用户看到的「仅取到 743/1063」正是这两个口径
+# 混排的产物（743=pool，实际取到 1058）。
+_n4 = _note({"extremes_f3_ok": True, "got": 1058}, pool=743)
+check("1058" in _n4 and "743" not in _n4,
+      f"注记分子必须用实取行数而不是池大小：{_n4}")
+_n5 = _note({"extremes_f3_ok": False, "got": 1058}, pool=743)
+check("1058" in _n5 and "743" not in _n5,
+      f"未校准分支同样要用实取行数：{_n5}")
+
+# ---------- ⑧hot.fetch_sectors 把端状态接进 _sector_meta ----------
+import hot as H
+
+
+class _SectorStub:
+    def __init__(self, complete, ext):
+        self.complete = complete
+        self.ext = ext
+
+    def sector_rows(self, fs, max_pn=8):
+        rows = [{"f12": "BK0001", "f14": "半导体", "f3": 1.0, "f6": 1e10,
+                 "f62": 1e9, "f184": 5.0, "f24": 1.0}]
+        return rows, 1, self.complete
+
+    def sector_extremes(self, fs):
+        return dict(self.ext)
+
+
+for _tag, _fs, _complete, _ext, _want in (
+        ("ind", "m:90+t:2", True, {}, None),        # 完整段天然满足
+        ("con", "m:90+t:3", False,
+         {"f3_hi": True, "f3_lo": True, "f62_out": True, "f6_hi": True},
+         True),                                      # 残缺但四向补齐
+        ("con", "m:90+t:3", False,
+         {"f3_hi": True, "f3_lo": False, "f62_out": True, "f6_hi": True},
+         False)):                                    # 缺 f3_lo -> 未锁定
+    _orig_sr, _orig_se = M.sector_rows, M.sector_extremes
+    _orig_de = M.data_expired
+    _orig_ws = H._write_sector_health
+    _stub = _SectorStub(_complete, _ext)
+    M.sector_rows, M.sector_extremes = _stub.sector_rows, _stub.sector_extremes
+    M.data_expired = lambda: True      # 不进新浪降级分支
+    H._write_sector_health = lambda meta: None
+    try:
+        H.fetch_sectors()
+    finally:
+        M.sector_rows, M.sector_extremes = _orig_sr, _orig_se
+        M.data_expired = _orig_de
+        H._write_sector_health = _orig_ws
+    if _want is None:
+        continue
+    _got = H._LAST_SECTOR_META.get("extremes_f3_ok")
+    check(_got is _want,
+          f"fetch_sectors 的 extremes_f3_ok 应 {_want}，实得 {_got}"
+          f"（ext={_ext}）")
+check(H._LAST_SECTOR_META.get("extremes_f3_ok") is False,
+      "两段合计判定：最后一段缺 f3_lo，全局必须未锁定")
+
+print(f"PASS sector_gap_fill ({_ok} 断言)")

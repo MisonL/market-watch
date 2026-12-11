@@ -6675,6 +6675,15 @@ def data_cap(own_s, what=""):
 # 拖成整轮超时，而 budget_s 只挡"慢"挡不住"次数"。
 _PAGE_RETRY = 2
 
+# 重试之间的退避（秒），按下标依次取，用尽后沿用最后一个 —— 2026-12-11
+# （用户实报：连续多日板块名次不完整）。原实现两次重试**零等待**背靠背，
+# 撞上瞬时限流/5xx 窗口时等于把同一页白打三遍，日志里只剩「重试 2 次仍
+# 失败」。2s/6s 给瞬时故障留退去的时间；预算放不下就放弃并如实记账
+# （预算不够 ≠ 源坏了，两者处置不同，不能混报）。
+_RETRY_BACKOFF = (2.0, 6.0)
+# 测试接缝：tests/ 用 `M._retry_sleep = 桩` 记录退避序列，避免真睡。
+_retry_sleep = time.sleep
+
 def _page_short(_inner, _total, _pace, _n_out):
     """这一页是否"比应有的短" —— 服务端漏行的信号。
 
@@ -6700,7 +6709,7 @@ def _page_short(_inner, _total, _pace, _n_out):
         return False
 
 def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
-          with_total=False):
+          with_total=False, quiet=False):
     """板块列表（clist）。该接口收盘后常被限流，失败返回空列表。
     调用方需自行处理空结果。
     注：备用源（腾讯/新浪）无板块列表接口，故此处无降级。
@@ -6804,6 +6813,20 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                         f"（{time.monotonic() - _t0:.1f}s > {budget_s}s），放弃重试"
                         f" —— 这是**预算**不够，不是源坏了", "FEED")
                     break
+                # 退避（2026-12-11）：重试之间必须留时间给瞬时故障退去，
+                # 零等待的三连击只会把同一个限流窗口打成「重试 2 次仍失败」。
+                # 每次**重试前**都要等：第 1 次重试等 2s，第 2 次等 6s。
+                _pause = _RETRY_BACKOFF[min(_tried,
+                                            len(_RETRY_BACKOFF) - 1)]
+                _left_b = (None if budget_s is None
+                           else budget_s - (time.monotonic() - _t0))
+                if _left_b is not None and _left_b < _pause + 0.5:
+                    _gave_up_for_budget = True
+                    log(f"clist({fs}) 第 {pn} 页重试退避放不下"
+                        f"（剩 {_left_b:.1f}s < 退避 {_pause:.0f}s + 一次尝试），"
+                        f"放弃重试 —— 这是**预算**不够，不是源坏了", "FEED")
+                    break
+                _retry_sleep(_pause)
                 _tried += 1
                 _was_empty = not _inner     # 记下这次是空包还是短页，供日志区分
                 d = None
@@ -6876,13 +6899,18 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     # 三种形态的共同后果：**看起来正常地少了一批板块**，日志里没有一行字。
     # 这正是本仓库反复修的那类「静默降级」——所以判据放在出口，
     # 而不是散在各个 break 分支里（漏一个分支就漏一种形态）。
-    if not out:
-        log(f"clist({fs}) **完全取不到**（0 条）—— 本轮板块列表整段缺失，"
-            f"热点榜与板块资金告警都会静默跳过", "FEED")
-    elif _total is not None and len(out) < _total:
-        log(f"clist({fs}) 名单不完整：已取 {len(out)}/{_total} 条"
-            f"（缺 {_total - len(out)} 个）—— 按 fid={fid} 降序时"
-            f"缺失的正是排在最后的那些", "FEED")
+    # ⚠️ `quiet=True`（2026-12-11）：缺口补扫会故意只取一页（服务端排序的
+    # 头部 100 行，total 声明的是全量），那是**设计内的部分取数**，出口的
+    # 「名单不完整」日志会把它误报成故障。补扫的覆盖度由调用方
+    # （sector_rows 的 _SECTOR_EXTREMES）自己记账，这里闭嘴。
+    if not quiet:
+        if not out:
+            log(f"clist({fs}) **完全取不到**（0 条）—— 本轮板块列表整段缺失，"
+                f"热点榜与板块资金告警都会静默跳过", "FEED")
+        elif _total is not None and len(out) < _total:
+            log(f"clist({fs}) 名单不完整：已取 {len(out)}/{_total} 条"
+                f"（缺 {_total - len(out)} 个）—— 按 fid={fid} 降序时"
+                f"缺失的正是排在最后的那些", "FEED")
     # ⚠ 2026-11-10（Codex P2）：可选回传服务端声明的 `total`。
     # 原来 `_total` 只在函数内部用于判终止，调用方**无法知道
     # 自己拿到的是完整名单还是截断的部分** ——
@@ -6924,10 +6952,23 @@ SECTOR_FIELDS = ("f2,f3,f6,f8,f10,f12,f14,f20,f21,f24,f62,f66,f69,"
 # 而本仓库最忌讳的就是"拿几分钟前那份当真值"（见 `--max-age 0` 的注释）。
 _SECTOR_CACHE = {}
 
+# 缺口补扫的「端」状态：`{fs: {"f3_hi","f3_lo","f62_out","f6_hi"}}`。
+# `sector_rows()` 在确认没取全时按**服务端排序**各补一页（见其注释），
+# 这里记录每个方向是否补成功；`hot.fetch_sectors()` 把它带进
+# `_sector_meta.extremes_f3_ok/extremes_f62_ok`，供名次披露判断
+# 「涨跌榜两端是否已被锁定」。与名单缓存同生命周期（轮内）。
+_SECTOR_EXTREMES = {}
+
+
+def sector_extremes(fs):
+    """返回该 fs 本轮缺口补扫的端状态（未补过则为空 dict）。"""
+    return dict(_SECTOR_EXTREMES.get(fs) or {})
+
 
 def sector_round_reset():
     """清空轮内板块名单缓存。**每轮 analyze 开头必须调一次**。"""
     _SECTOR_CACHE.clear()
+    _SECTOR_EXTREMES.clear()
 
 
 def sector_rows(fs, budget_s=None, max_pn=8):
@@ -6972,6 +7013,61 @@ def sector_rows(fs, budget_s=None, max_pn=8):
                         fid="f62", po=1, budget_s=budget_s, with_total=True)
     rows = [r for r in (rows or []) if isinstance(r, dict)]
     complete = bool(rows) and (total is not None and len(rows) >= total)
+    # ⚠️⚠️ 2026-12-11（用户实报：连续多日「仅取到 743/1063 个板块，名次
+    # 不完整」）：主扫按 f62 降序翻页，**失败的几乎总是尾页** —— 被丢的
+    # 恰好是「流出最猛」「涨/跌两端」这些榜单真正要用的板块。而 clist 是
+    # 服务端排序的：一页「按 f3/f62/f6 排好序的头 100」只需**一次请求**
+    # 就能把任意一端钉死，完全不依赖翻页的运气。
+    #
+    # 所以主扫之外加「缺口补扫」：只在**确认没取全**时补，四个方向各自
+    # 独立成败（服务端每页上限 100 行是实测硬约束，pz=500 也一样）：
+    #   f3 降/升 -> 涨跌榜两端（TOP 名次从此不依赖主扫完整性）
+    #   f62 升   -> 资金流出端（alert 的撤离告警靠它）
+    #   f6 降    -> 成交额头部（hot 候选池的成交额门槛靠它）
+    # 成本：每方向 1 次请求，只在残缺轮发生；正常轮零额外请求。
+    _ext = {"f3_hi": False, "f3_lo": False, "f62_out": False,
+            "f6_hi": False}
+    if rows and not complete and total is not None:
+        _seen = {r.get("f12") for r in rows
+                 if isinstance(r.get("f12"), str)}
+        _n_add = 0
+        _stopped_for_budget = False
+        for _fid, _po, _key in (("f3", 1, "f3_hi"), ("f3", 0, "f3_lo"),
+                                ("f62", 0, "f62_out"), ("f6", 1, "f6_hi")):
+            try:
+                _left_e = data_left()
+            except Exception:
+                _left_e = None
+            if _left_e is not None and _left_e <= 1.0:
+                _stopped_for_budget = True
+                break
+            _fill, _ft = clist(fs, SECTOR_FIELDS, pz=100, max_pn=1,
+                               fid=_fid, po=_po,
+                               budget_s=(None if _left_e is None
+                                         else max(1.0, float(_left_e))),
+                               with_total=True, quiet=True)
+            _fill = [r for r in (_fill or []) if isinstance(r, dict)]
+            if not _fill:
+                continue
+            _ext[_key] = True
+            for _r in _fill:
+                _k = _r.get("f12")
+                if isinstance(_k, str) and _k in _seen:
+                    continue
+                if isinstance(_k, str):
+                    _seen.add(_k)
+                rows.append(_r)
+                _n_add += 1
+        if _stopped_for_budget:
+            log(f"sector_rows({fs}) 缺口补扫止于预算（已并入 {_n_add} 行，"
+                f"端状态 {_ext}）—— 缺口保留原样披露", "FEED")
+        if _n_add:
+            # 补扫后可能反而凑满（缺的正好全在补扫页里）—— 重新判定。
+            complete = (total is not None and len(rows) >= total)
+            log(f"sector_rows({fs}) 缺口补扫并入 {_n_add} 行"
+                f"（涨跌端/流出端/成交额头部按服务端排序锁定；"
+                f"主扫 {len(rows)}/{total}，complete={complete}）", "FEED")
+    _SECTOR_EXTREMES[fs] = _ext
     rec = (rows, total, complete)
     if rows:
         _SECTOR_CACHE[fs] = rec

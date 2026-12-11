@@ -3013,11 +3013,40 @@ def _sector_coverage(hot) -> str:
     if state == "partial":
         total = meta.get("total") or 0
         got = hot.get("pool")
-        if isinstance(got, int) and got > 0 and total:
+        # ⚠️ 2026-12-11（用户实报连续多日「名次不完整」）：主扫残缺，但
+        # `sector_rows` 的缺口补扫已按**服务端排序**把涨跌两端各钉了一页
+        # （f3 降/升的头 100）—— 「涨幅/跌幅 TOP」不再取自残缺名单，名次
+        # 本身是准的。仍如实告知名单未取全（它影响热点候选池的覆盖面），
+        # 但不再写「名次不完整」—— 那会变成反向误报。
+        # 成分股未评估的板块依旧不进排序，members_unseen 注记照旧生效。
+        if meta.get("extremes_f3_ok"):
+            unseen = hot.get("members_unseen")
+            if isinstance(unseen, int) and unseen > 0:
+                pool = hot.get("pool")
+                if isinstance(pool, int) and pool > 0:
+                    return (f"（成分股未取全，{unseen} 个板块未参与排序，"
+                            f"名次仅供参考）")
+                return "（成分股未取全，名次仅供参考）"
+            # 分子优先用 `got`（真实取数行数，2026-12-11）；旧缓存没有这个
+            # 键时退回 `pool` —— 但 `pool` 是过滤后的候选数，语义不同，
+            # 只在兼容旧缓存时用。
+            _got_c = meta.get("got")
+            if not (isinstance(_got_c, int) and not isinstance(_got_c, bool)
+                    and _got_c > 0):
+                _got_c = got
+            if isinstance(_got_c, int) and _got_c > 0 and total:
+                return (f"（板块名单只取到 {_got_c}/{total}，"
+                        f"涨跌榜两端已按全市场排序校准）")
+            return "（板块名单未取全，涨跌榜两端已按全市场排序校准）"
+        _got_n = meta.get("got")
+        if not (isinstance(_got_n, int) and not isinstance(_got_n, bool)
+                and _got_n > 0):
+            _got_n = got
+        if isinstance(_got_n, int) and _got_n > 0 and total:
             # 「仅取到」而不是裸的 `N/M`：分母是**回话了的那些源**声明的总数，
             # 完全没回话的源贡献不了分母，所以这只是下限。
             # 写法上让"我们只拿到这么点"成为主语，避免被读成"全市场就这么多"。
-            return f"（仅取到 {got}/{total} 个板块，名次不完整）"
+            return f"（仅取到 {_got_n}/{total} 个板块，名次不完整）"
         return "（板块名单不完整，名次仅供参考）"
 
     # **名单完整，但候选池仍是子集**（2026-12-01，实测）。
