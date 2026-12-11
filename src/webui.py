@@ -2319,11 +2319,16 @@ def api(path, q):
                 # 缺口补扫是否已按服务端排序锁定涨跌两端（2026-12-11）：
                 # 名单 partial 时，涨跌榜名次仍可能是准的 —— 面板的限定
                 # 措辞要跟着变，不能和推送里「两端已按全市场排序校准」打架。
-                # 只认真值：缺键（旧缓存）/非 bool 一律当「未锁定」，
-                # 宁可保守说「名次仅供参考」，不能反向误报「名次是准的」。
+                # 只认真值 + **证据字段** `ext_f3_gate`：本批之前写下的
+                # 缓存带 true 却没有过滤后判定（复审 P2-1），旧缓存缺键
+                # 一律当「未锁定」，宁可保守说「名次仅供参考」。
                 _ex = _m.get("extremes_f3_ok")
-                if _ex is True:
+                if _ex is True and _m.get("ext_f3_gate") is True:
                     _ext_f3 = True
+                _mu = _d.get("members_unseen")
+                _unseen = (_mu if isinstance(_mu, int)
+                           and not isinstance(_mu, bool) and _mu >= 0
+                           else None)
             return {"age_sec": _age,
                     "pool": _d.get("pool") if isinstance(
                         _d.get("pool"), int) else None,
@@ -2333,6 +2338,7 @@ def api(path, q):
                     "sector_source": _source,
                     "total": _total,
                     "extremes_f3_ok": _ext_f3,
+                    "members_unseen": _unseen,
                     "rows": _rows,
                     # 当前板块源状态（与缓存无关）：降级轮不写缓存，
                     # 只有它能说清"现在是不是新浪降级源"。
@@ -2710,7 +2716,12 @@ async function render(){
        但 `sector_rows` 的补扫已按服务端排序把 f3 两端的头 100 钉死 ——
        榜单名次本身是准的，与推送口径一致。只有明确 true 才算锁定
        （旧缓存缺键 -> 未锁定 -> 保守措辞）。 */
-    const calib = inc && boards.extremes_f3_ok === true;
+    /* 成分股没取全时，候选池是子集（与推送 members_unseen 注记同口径）；
+       这时即使两端锁定，名次也不再宣称"校准"（复审 P3-4：面板与推送
+       不能一个说校准、一个说仅供参考）。 */
+    const unseen = Number.isInteger(boards.members_unseen)
+        && boards.members_unseen > 0;
+    const calib = inc && boards.extremes_f3_ok === true && !unseen;
     /* 当前板块源状态（2026-12-02）：降级轮不写 hot_cache，缓存里的
        sector_state 可能是几小时前的。`live` 来自每轮都落盘的
        state/sector_health.json —— 只有它能说清"现在"是不是降级源。
@@ -2733,6 +2744,7 @@ async function render(){
                 ? "涨跌榜两端已按全市场排序校准，算法热点/启动榜仍只在已取到的板块里排序"
                 : "下面的名次只是在已取到的板块里排的，不代表全市场")}${
           unk?" · 板块名单完整度未知（服务端未声明总数），名次可能不覆盖全市场":""}${
+          unseen?` · ⚠ 成分股未取全（${boards.members_unseen} 个板块未参与排序），名次仅供参考`:""}${
           liveDeg?` · ⚠ 当前板块源已降级（${
             live.concept_rows>0
               ? `行业为新浪 ${live.sina_total==null?"?":live.sina_total} 个粗分类、`

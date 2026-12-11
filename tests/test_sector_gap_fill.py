@@ -20,6 +20,11 @@
 """
 import os
 import sys
+import tempfile
+
+# 必须在 import marketlib/hot/analyze 之前定好数据目录：新增的
+# analyze_cached 旧缓存用例要读/写 hot_cache.json，不能碰生产 state。
+os.environ.setdefault("MW_DIR", tempfile.mkdtemp(prefix="mw_gapfill_"))
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "src"))
@@ -62,8 +67,15 @@ class _Harness:
         self.logs = []
         self.sleeps = []
         self.fail_pn = fail_pn    # 主扫该页起全部失败；None = 主扫完整
-        self.fill_rows = fill_rows    # 补扫页内容；None = 默认造 3 行新板块
+        self.fill_rows = fill_rows    # 补扫页内容；None = 默认完整一页
+        # budget_left：常量，或按调用顺序消费的列表（末项会重复返回，
+        # 用来验证「逐方向检查剩余预算」而不是只看起始值）。
         self.budget_left = budget_left
+        self._budget_seq = (list(budget_left)
+                            if isinstance(budget_left, (list, tuple))
+                            else None)
+        # 第一个补扫请求之后把全局剩余打到 41s（验证「逐方向检查」用）。
+        self.drop_budget_after_first_fill = False
 
     def __enter__(self):
         M.sector_round_reset()
@@ -72,7 +84,7 @@ class _Harness:
         M.cj = self._cj
         M._https_hosts = lambda: ["https://stub.invalid/api/qt"]
         M.log = lambda msg, kind=None: self.logs.append(str(msg))
-        M.data_left = lambda: self.budget_left
+        M.data_left = self._data_left
         M._fc_fail_get = lambda: 0.0
         M._kc_fail_get = lambda: 0.0
         M._retry_sleep = self.sleeps.append
@@ -83,11 +95,20 @@ class _Harness:
          M._fc_fail_get, M._kc_fail_get, M._retry_sleep) = self.orig
         return False
 
+    def _data_left(self):
+        if self._budget_seq:
+            return (self._budget_seq.pop(0) if len(self._budget_seq) > 1
+                    else self._budget_seq[0])
+        return self.budget_left
+
     def _cj(self, url, **kw):
         fid = url.split("fid=")[1].split("&")[0]
         po = int(url.split("po=")[1].split("&")[0])
         pn = int(url.split("pn=")[1].split("&")[0])
         self.calls.append((fid, po, pn))
+        if self.drop_budget_after_first_fill and not (fid == "f62" and po == 1):
+            self.drop_budget_after_first_fill = False
+            self.budget_left = 41.0
         if fid == "f62" and po == 1:
             # 主扫
             if self.fail_pn is not None and pn >= self.fail_pn:
@@ -101,15 +122,22 @@ class _Harness:
             if rows is None:
                 return {}
             return {"rc": 0, "data": {"total": TOTAL, "diff": rows}}
-        # ⚠️ 刻意混入一条**主扫已有的 f12**（BK1000，第 1 页首行）：
-        # 去重断言必须能对「生产端 _seen 守卫被删」变红（2026-12-11 评审
-        # P3 实测：fixture 全是新 f12 时，删掉守卫测试依然 PASS）。
-        return {"rc": 0, "data": {"total": TOTAL, "diff": [
-            {"f12": "BK1000", "f14": "主扫已有行", "f3": 0.5, "f6": 1e9,
-             "f62": -1e9, "_fid": fid, "_po": po},
-            {"f12": f"BK9{fid}{po}", "f14": f"补扫{fid}{po}",
-             "f3": 9.9 if po else -9.9, "f6": 5e10, "f62": 1e9,
-             "_fid": fid, "_po": po}]}}
+        # ⚠️ 默认补扫页 = **完整一页 100 行**（服务端排序首页；覆盖度
+        # 校验要求满页才允许记「锁定」）。内容刻意以**主扫已有的行**为主
+        # （BK1000..BK1098，第 1/2 页的板块）再混 1 条新板块：
+        #   · 去重断言必须能对「生产端 _seen 守卫被删」变红（2026-12-11
+        #     评审 P3 实测：fixture 全是新 f12 时，删掉守卫测试依然 PASS）；
+        #   · 服务端 total=554 是**去重后的板块总数**，fixture 不能凭空
+        #     造出比它更多的板块，否则「补扫凑满 -> complete」会被误触发。
+        _pg = []
+        for _i in range(99):
+            _pg.append({"f12": f"BK{1000 + _i}", "f14": f"主扫行{_i}",
+                        "f3": 0.5, "f6": 1e9, "f62": -1e9,
+                        "_fid": fid, "_po": po})
+        _pg.append({"f12": f"BK9{fid}{po}", "f14": f"补扫{fid}{po}",
+                    "f3": 9.9 if po else -9.9, "f6": 5e10, "f62": 1e9,
+                    "_fid": fid, "_po": po})
+        return {"rc": 0, "data": {"total": TOTAL, "diff": _pg}}
 
 
 # ---------- ①主扫残缺 -> 四方向补扫并入、去重、端状态记录 ----------
@@ -135,16 +163,20 @@ check(_ext == {"f3_hi": True, "f3_lo": True, "f62_out": True, "f6_hi": True},
       f"端状态应四向全 True，实得 {_ext}")
 check(any("缺口补扫" in s for s in h.logs),
       f"补扫没有留痕：{h.logs}")
-# Codex 评审 P1 的接线：f3 补扫行必须带 `_ext_f3` 窗口标记，否则 hot 的
-# 「过滤后校准判定」永远数不到窗口行，两端会静默退回「名次不完整」。
+# Codex 评审 P1 的接线：f3 补扫行必须带窗口标记，否则 hot 的「过滤后
+# 校准判定」永远数不到窗口行，两端会静默退回「名次不完整」。
+# 标记是**布尔双键**（复审 P3-3）：同一板块出现在两个方向页时可同时置位。
 _byk = {r.get("f12"): r for r in rows if isinstance(r.get("f12"), str)}
-check(_byk.get("BK9f31", {}).get("_ext_f3") == "f3_hi"
-      and _byk.get("BK9f30", {}).get("_ext_f3") == "f3_lo",
-      "f3 补扫行缺 _ext_f3 标记（或方向打反）")
-check("_ext_f3" not in _byk.get("BK9f620", {})
-      and "_ext_f3" not in _byk.get("BK9f61", {}),
-      "f62/f6 补扫行不该带 _ext_f3 标记（只有 f3 两端参与涨跌榜校准）")
-check(_byk.get("BK1000", {}).get("_ext_f3") == "f3_hi",
+check(_byk.get("BK9f31", {}).get("_ext_f3_hi") is True
+      and not _byk.get("BK9f31", {}).get("_ext_f3_lo"),
+      "f3_hi 补扫行缺 _ext_f3_hi 标记（或方向打反）")
+check(_byk.get("BK9f30", {}).get("_ext_f3_lo") is True
+      and not _byk.get("BK9f30", {}).get("_ext_f3_hi"),
+      "f3_lo 补扫行缺 _ext_f3_lo 标记（或方向打反）")
+check("_ext_f3_hi" not in _byk.get("BK9f620", {})
+      and "_ext_f3_lo" not in _byk.get("BK9f620", {}),
+      "f62/f6 补扫行不该带 f3 窗口标记（只有 f3 两端参与涨跌榜校准）")
+check(_byk.get("BK1000", {}).get("_ext_f3_hi") is True,
       "主扫已有的行也出现在补扫页时，没给它补上窗口标记 —— "
       "「本来就没缺」的板块会被校准计数漏掉")
 
@@ -166,23 +198,51 @@ check(not _extra3, f"预算耗尽仍发补扫：{_extra3}")
 check(any("补扫止于预算" in s for s in h.logs),
       f"预算止步没有留痕：{h.logs}")
 
-# ---------- ③b富余不足预留 -> 同样不补扫（Codex 评审 P2）----------
-# 补扫之后同一轮里 members 要 40s、量比自算要 80s，共用同一个全局窗口；
-# 只在「剩余 > 60s 预留」时补扫，剩余 50s 必须止步。
-with _Harness(fail_pn=FAIL_PN, budget_left=50.0) as h:
+# ---------- ③b富余不足预留 -> 不补扫（复审 P2-3/P2-4）----------
+# 补扫之后同一轮里 members 还要完整的 40s；只在「剩余 > 40s 预留」时补扫。
+# 剩 41s：每方向最多 1s < 2s 最小可用值 -> 必须止步。
+with _Harness(fail_pn=FAIL_PN, budget_left=41.0) as h:
     M.sector_rows("m:90+t:3", budget_s=180)
 _extra3b = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
 check(not _extra3b,
-      f"剩余 50s 仍补扫 —— 会把 members/量比的预算挤掉：{_extra3b}")
+      f"剩余 41s 仍补扫 —— 会把 members 的 40s 挤掉：{_extra3b}")
 check(any("补扫止于预算" in s for s in h.logs),
       f"预留止步没有留痕：{h.logs}")
 
+# ---------- ③c剩余 50s -> 允许补扫（预留已降到 40s，慢轮也能校准）----------
+with _Harness(fail_pn=FAIL_PN, budget_left=50.0) as h:
+    M.sector_rows("m:90+t:3", budget_s=180)
+_extra3c = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(len(_extra3c) == 4,
+      f"剩余 50s 应有富余补扫四方向（预留 40s），实得 {_extra3c}")
+
+# ---------- ③d预算逐方向检查，不是只看起始值 ----------
+# 第一个补扫请求发出后把剩余打到 41s：第二方向必须重新检查并止步。
+with _Harness(fail_pn=FAIL_PN, budget_left=90.0) as h:
+    h.drop_budget_after_first_fill = True
+    M.sector_rows("m:90+t:3", budget_s=180)
+_extra3d = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(len(_extra3d) == 1,
+      f"预算应在第二个方向前重新检查并止步，实发 {_extra3d}")
+
 # ---------- ④补扫失败的方向 -> 端状态 False，但其他方向不受影响 ----------
+def _full_fill(fid, po):
+    # 每个方向都给「足以证明是头部页」的极值（_page_has_extreme）：
+    # f3 降页带全市场最大涨幅、f3 升页带最大跌幅、f62 升页带最小流入、
+    # f6 降页带最大成交额。否则覆盖度/头部校验会拒绝锁定。
+    _f3 = 9.9 if (fid, po) == ("f3", 1) else (
+        -9.9 if (fid, po) == ("f3", 0) else 0.0)
+    _f62 = -1e9 if fid == "f62" else 1e9
+    _f6 = 5e10 if fid == "f6" else 1e9
+    return [{"f12": f"F{fid}{po}_{i}", "f14": "x", "f3": _f3,
+             "f6": _f6, "f62": _f62, "_fid": fid, "_po": po}
+            for i in range(PAGE)]
+
+
 def _fill_but_f3hi_dead(fid, po):
     if fid == "f3" and po == 1:
         return None     # 这一端失败
-    return [{"f12": f"BK9{fid}{po}", "f14": "x", "f3": 1.0,
-             "f6": 1e10, "f62": 1e9, "_fid": fid, "_po": po}]
+    return _full_fill(fid, po)
 
 
 with _Harness(fail_pn=FAIL_PN, fill_rows=_fill_but_f3hi_dead) as h:
@@ -191,13 +251,49 @@ _ext4 = M.sector_extremes("m:90+t:3")
 check(_ext4["f3_hi"] is False and _ext4["f3_lo"] is True,
       f"失败端应单独记 False，实得 {_ext4}")
 
+# ---------- ④c短页 -> 不锁定、不打窗口标记（复审 P2-2）----------
+# 限流/截断返回的不足一页的包可能不是服务端排序头部，不能当「窗口」。
+def _short_fill(fid, po):
+    return [{"f12": f"S{fid}{po}", "f14": "短页", "f3": 1.0,
+             "f6": 1e10, "f62": 1e9, "_fid": fid, "_po": po}]
+
+
+with _Harness(fail_pn=FAIL_PN, fill_rows=_short_fill) as h:
+    rows_s, _tot_s, _c_s = M.sector_rows("m:90+t:3", budget_s=180)
+check(M.sector_extremes("m:90+t:3") ==
+      {"f3_hi": False, "f3_lo": False, "f62_out": False, "f6_hi": False},
+      "短页被当成了服务端排序首页并记为锁定 —— 会再次过度宣称校准")
+check(any(str(r.get("f12", "")).startswith("S") for r in rows_s),
+      "短页的行也应并入名单（它们仍是真实板块）")
+check(any("短页未锁定" in s for s in h.logs),
+      f"短页没有留痕：{h.logs}")
+
+# ---------- ④d满页但不是头部 -> 同样不锁定（复审 P2-2）----------
+# 100 行只是"没被截断"，不代表服务端排序的头部。页内极值低于池内极值
+# 时（这里所有行都是普通值），校准窗口不成立。
+def _nonhead_fill(fid, po):
+    return [{"f12": f"N{fid}{po}_{i}", "f14": "非头部", "f3": -5.0,
+             "f6": 0.0, "f62": 0.0, "_fid": fid, "_po": po}
+            for i in range(PAGE)]
+
+
+with _Harness(fail_pn=FAIL_PN, fill_rows=_nonhead_fill) as h:
+    M.sector_rows("m:90+t:3", budget_s=180)
+check(M.sector_extremes("m:90+t:3") ==
+      {"f3_hi": False, "f3_lo": False, "f62_out": False, "f6_hi": False},
+      "满页但非头部的包被记为锁定 —— 页内极值校验没有生效")
+
 # ---------- ④b 补扫凑满 -> complete 重算为 True（评审 P3：原无覆盖）----------
 # 主扫 5 页 500 条（total 554，缺 54），补扫四方向各返回含新行的页，
 # 只要新增行 ≥54 就应重新判定 complete=True。
 def _fill_big(fid, po):
     base = 5000 + (1 if po else 0) * 200 + {"f3": 0, "f62": 2, "f6": 3}[fid] * 40
-    return [{"f12": f"BK{base + i}", "f14": "x", "f3": 1.0,
-             "f6": 1e10, "f62": 1e9, "_fid": fid, "_po": po}
+    _f3 = 9.9 if (fid, po) == ("f3", 1) else (
+        -9.9 if (fid, po) == ("f3", 0) else 0.0)
+    return [{"f12": f"BK{base + i}", "f14": "x", "f3": _f3,
+             "f6": (5e10 if fid == "f6" else 1e10),
+             "f62": (-1e9 if fid == "f62" else 1e9),
+             "_fid": fid, "_po": po}
             for i in range(60)]
 
 
@@ -259,6 +355,11 @@ check("1058" in _n4 and "743" not in _n4,
 _n5 = _note({"extremes_f3_ok": False, "got": 1058}, pool=743)
 check("1058" in _n5 and "743" not in _n5,
       f"未校准分支同样要用实取行数：{_n5}")
+# 两个子句必须**同时**出现：主扫缺口与成分股缺口是两层独立的不全
+# （复审 P3-5：原夹具 got 与 unseen 从不同时出现，这条没被锁住）。
+_n7 = _note({"extremes_f3_ok": True, "got": 1058}, unseen=5)
+check("1058" in _n7 and "成分股未取全" in _n7 and "名次仅供参考" in _n7,
+      f"名单缺口与成分股缺口必须同时披露：{_n7}")
 
 # ---------- ⑧hot.fetch_sectors 把端状态接进 _sector_meta ----------
 import hot as H
@@ -268,11 +369,18 @@ class _SectorStub:
     def __init__(self, complete, ext):
         self.complete = complete
         self.ext = ext
+        self.fill_flags = []      # fetch_sectors 传给 sector_rows 的 fill
+        self.filled = []          # sector_fill_gaps 被调用的 fs
 
-    def sector_rows(self, fs, max_pn=8):
+    def sector_rows(self, fs, max_pn=8, fill=True):
+        self.fill_flags.append(fill)
         rows = [{"f12": "BK0001", "f14": "半导体", "f3": 1.0, "f6": 1e10,
                  "f62": 1e9, "f184": 5.0, "f24": 1.0}]
         return rows, 1, self.complete
+
+    def sector_fill_gaps(self, fs):
+        self.filled.append(fs)
+        return None
 
     def sector_extremes(self, fs):
         return dict(self.ext)
@@ -287,16 +395,19 @@ for _tag, _fs, _complete, _ext, _want in (
          {"f3_hi": True, "f3_lo": False, "f62_out": True, "f6_hi": True},
          False)):                                    # 缺 f3_lo -> 未锁定
     _orig_sr, _orig_se = M.sector_rows, M.sector_extremes
+    _orig_sf = M.sector_fill_gaps
     _orig_de = M.data_expired
     _orig_ws = H._write_sector_health
     _stub = _SectorStub(_complete, _ext)
     M.sector_rows, M.sector_extremes = _stub.sector_rows, _stub.sector_extremes
+    M.sector_fill_gaps = _stub.sector_fill_gaps
     M.data_expired = lambda: True      # 不进新浪降级分支
     H._write_sector_health = lambda meta: None
     try:
         H.fetch_sectors()
     finally:
         M.sector_rows, M.sector_extremes = _orig_sr, _orig_se
+        M.sector_fill_gaps = _orig_sf
         M.data_expired = _orig_de
         H._write_sector_health = _orig_ws
     if _want is None:
@@ -307,6 +418,14 @@ for _tag, _fs, _complete, _ext, _want in (
           f"（ext={_ext}）")
 check(H._LAST_SECTOR_META.get("extremes_f3_ok") is False,
       "两段合计判定：最后一段缺 f3_lo，全局必须未锁定")
+# 两段主扫与补扫必须分两遍（复审 P2-4）：sector_rows 一律 fill=False，
+# 补扫在 fetch_sectors 里对两个 fs 统一调用 —— 行业段的补扫不能挤占
+# 概念段主扫的预算。
+check(_stub.fill_flags and not any(_stub.fill_flags),
+      "fetch_sectors 仍在 sector_rows 里就地补扫（fill=True）—— "
+      "行业段会挤占概念段主扫预算")
+check(set(_stub.filled) >= {"m:90+t:2", "m:90+t:3"},
+      f"fetch_sectors 没有对两段统一补扫：{_stub.filled}")
 # got 口径（评审 P3）：两段各 1 行 -> meta.got 必须等于 2（实取行数求和），
 # 而不是 pool 或别的什么。
 check(H._LAST_SECTOR_META.get("got") == 2,
@@ -318,46 +437,63 @@ _w_src = pathlib.Path(__file__).resolve().parent.parent.joinpath(
     "src", "webui.py").read_text(encoding="utf-8")
 check("extremes_f3_ok" in _w_src,
       "webui 没有透传 extremes_f3_ok —— 面板与推送口径会分叉")
-check("_ex is True" in _w_src,
-      "webui 对 extremes_f3_ok 必须真值严格判定（旧缓存缺键 -> 保守未锁定）")
+check("ext_f3_gate" in _w_src and
+      '_m.get("ext_f3_gate") is True' in _w_src,
+      "webui 必须要求证据字段 ext_f3_gate（旧缓存缺键 -> 保守未锁定）")
+check("members_unseen" in _w_src and "&& !unseen" in _w_src,
+      "webui 未把 members_unseen 纳入 calib —— 会与推送「名次仅供参考」分叉")
 check("涨跌两端已按全市场排序校准" in _w_src and
       "不代表全市场" in _w_src,
       "webui 卡片缺少 calib/非 calib 两档文案之一")
 
-# ---------- ⑩ 过滤后的校准判定（Codex 评审 P1）----------
+# ---------- ⑩ 过滤后的校准判定（复审 P1/P3-5）----------
 # 补扫页只保证「服务端排序的头 100 原始行」在池里；涨跌榜排的是过滤后的
-# kept_all。窗口内的行被 is_statistical/成交额/成分股过滤掉后若不足展示
-# 名额，第 3 名就可能来自窗口之外 —— 「两端已校准」不再成立，hot.analyze
-# 必须把 extremes_f3_ok 降级，文案回到「名次不完整」。
+# kept_all。窗口行被成交额/成分股/去重过滤掉后若不足展示名额，第 3 名就
+# 可能来自窗口之外 —— 「两端已校准」不再成立，必须降级。
 
 
-def _gate_rows(n_up=3, up_tag=3, n_dn=3, dn_tag=3):
+def _gate_rows(n_up=3, up_tag=3, n_dn=3, dn_tag=3, low_amt=(), extra_up=0):
     out = []
     for i in range(n_up):
         out.append(dict(f12="BKU%d" % i, f14="涨%d" % i, f3=9.0 - i,
-                        f6=5e8, f62=1e8, f184=5.0, f24=-5.0, f10=1.0,
+                        f6=(1e7 if i in low_amt else 5e8),
+                        f62=1e8, f184=5.0, f24=-5.0, f10=1.0,
                         f8=1.0, f104=60, f105=5, f128="", f134=100,
                         _tag="ind",
-                        _ext_f3=("f3_hi" if i < up_tag else None)))
+                        _ext_f3_hi=(True if i < up_tag else None)))
+    # 未标记的「主扫行」：排在窗口行之后、涨幅更低 —— 过滤/去重把窗口行
+    # 挤掉后，它就会顶进 TOP3（这正是必须降级的形态）。
+    for j in range(extra_up):
+        out.append(dict(f12="BKE%d" % j, f14="涨E%d" % j,
+                        f3=9.0 - n_up + 0.5 - 0.1 * j, f6=5e8,
+                        f62=1e8, f184=5.0, f24=-5.0, f10=1.0,
+                        f8=1.0, f104=60, f105=5, f128="", f134=100,
+                        _tag="ind", _ext_f3_hi=None))
     for i in range(n_dn):
         out.append(dict(f12="BKD%d" % i, f14="跌%d" % i, f3=-9.0 + i,
                         f6=5e8, f62=1e8, f184=-5.0, f24=-5.0, f10=1.0,
                         f8=1.0, f104=5, f105=60, f128="", f134=100,
                         _tag="ind",
-                        _ext_f3=("f3_lo" if i < dn_tag else None)))
+                        _ext_f3_lo=(True if i < dn_tag else None)))
     return out
 
 
-def _gate(**kw):
+def _gate(members_shared=(), **kw):
     _orig = (H.fetch_sectors, H.members, M.data_cap)
     H.fetch_sectors = lambda: _gate_rows(**kw)
-    # 成分股集合必须**彼此不重叠**：hot 的去重按成员重叠率判定，全用同一
-    # 个集合会把所有行去成 1 条（dedup=1），窗口计数随之失真。
-    H.members = lambda c: set(range(sum(ord(ch) for ch in c) * 30,
-                                    sum(ord(ch) for ch in c) * 30 + 20))
+
+    # 成分股集合默认彼此不重叠（hot 按成员重叠率去重，全同会被去成 1 条）；
+    # members_shared 里的代码共用同一个集合，用来构造「去重合并窗口行」。
+    def _mem(c):
+        if c in members_shared:
+            return set(range(100, 120))
+        _b = sum(ord(ch) for ch in c) * 30
+        return set(range(_b, _b + 20))
+
+    H.members = _mem
     M.data_cap = lambda own, what="": -9        # 量比预算一进门就耗尽
     H._LAST_SECTOR_META.update({"state": "partial", "total": 1063,
-                                "extremes_f3_ok": True, "got": 6})
+                                "extremes_f3_ok": True, "got": 9})
     try:
         _r = H.analyze(top=8)
     finally:
@@ -372,7 +508,102 @@ check(_gate(up_tag=2) is False,
       "涨幅窗口只剩 2 行存活仍宣称已校准 —— 第 3 名可能来自窗口之外")
 check(_gate(dn_tag=2) is False,
       "跌幅窗口同理：存活不足 3 行必须降级")
-check(_gate(n_up=2, up_tag=2) is True,
-      "全市场只有两个涨幅板块时展示名额=2，两行都在窗口内即为完整（min 边界）")
+check(_gate(n_up=2, up_tag=2) is False,
+      "单边只有两个涨幅板块时不再宣称「两端已校准」—— 固定要求两端各 3 条"
+      "窗口证据（Codex 复审 P1：min(3,len) 在空侧恒真）")
+check(_gate(n_up=0, up_tag=0) is False,
+      "涨幅侧为空仍宣称「两端已校准」—— 单边榜必须降级")
+# 判别力（复审 P3-5）：若判定数的是**构造过滤前**的 rows，下面两条会变红。
+check(_gate(n_up=4, up_tag=4, low_amt=(2, 3), extra_up=1) is False,
+      "窗口行被成交额门槛滤掉、第 3 名由未标记行补位，仍宣称已校准 —— "
+      "判定没看过滤后的池")
+check(_gate(members_shared=("BKU1", "BKU2"), extra_up=1) is False,
+      "窗口行被成分股去重合并后仍宣称已校准 —— 去重没有计入判定")
+
+# ---------- ⑪ 旧缓存证据校验（复审 P2-1）----------
+# 本批之前写下的 hot_cache 带 extremes_f3_ok=true 却没有过滤后判定；
+# 部署后 TTL 窗口内读到旧缓存必须就地降级，不能等 300s 过期。
+import json as _json
+import time as _time
+from pathlib import Path
+
+os.makedirs(os.path.dirname(H.HOT_CACHE), exist_ok=True)
+
+
+def _write_cache(gate):
+    _m = {"state": "partial", "total": 100, "extremes_f3_ok": True,
+          "got": 5}
+    if gate is not None:
+        _m["ext_f3_gate"] = gate
+    Path(H.HOT_CACHE).write_text(_json.dumps({
+        "ts": _time.time(),
+        "data": {"strong": [], "start": [], "top_up": [],
+                 "top_dn": [], "pool": 5, "_sector_meta": _m}}),
+        encoding="utf-8")
+
+
+def _read_cache():
+    _o = H.analyze
+    H.analyze = lambda top=8: (_ for _ in ()).throw(
+        AssertionError("命中缓存却重算了"))
+    try:
+        return H.analyze_cached()
+    finally:
+        H.analyze = _o
+
+
+_write_cache(gate=None)      # 旧缓存：无证据字段
+_c_old = _read_cache()
+check(_c_old["_sector_meta"]["extremes_f3_ok"] is False,
+      "旧缓存缺 ext_f3_gate 仍带着「已校准」—— 部署后首个 TTL 窗口会误报")
+check(_c_old.get("_cached") is not None, "旧缓存应命中并降级，而不是重算")
+_write_cache(gate=True)      # 新缓存：证据字段齐全
+_c_new = _read_cache()
+check(_c_new["_sector_meta"]["extremes_f3_ok"] is True,
+      "带证据字段的新缓存被误降级 —— 正常校准结果会被丢掉")
+
+# ---------- ⑫ 补扫窗口行优先拉成分股（复审 P2-3）----------
+# 窗口行 append 在各段 rows 末尾，原先预算耗尽时最先被丢，校准证据被
+# 自己饿死。analyze 现在优先处理带标记的行。
+
+
+def _prio_rows():
+    out = []
+    for i in range(6):          # 未标记行先出现
+        out.append(dict(f12="U%d" % i, f14="普%d" % i, f3=-1.0 + i * 0.1,
+                        f6=5e8, f62=1e8, f184=1.0, f24=-5.0, f10=1.0,
+                        f8=1.0, f104=40, f105=20, f128="", f134=100,
+                        _tag="ind"))
+    for i in range(3):          # 窗口行在末尾
+        out.append(dict(f12="W%d" % i, f14="窗%d" % i, f3=9.0 - i,
+                        f6=5e8, f62=1e8, f184=5.0, f24=-5.0, f10=1.0,
+                        f8=1.0, f104=60, f105=5, f128="", f134=100,
+                        _tag="ind", _ext_f3_hi=True))
+    return out
+
+
+_calls = {"n": 0}
+
+
+def _mem_short(c):
+    _calls["n"] += 1
+    if _calls["n"] > 6:
+        return None             # 预算只够 6 个板块
+    _b = sum(ord(ch) for ch in c) * 30
+    return set(range(_b, _b + 20))
+
+
+_o = (H.fetch_sectors, H.members, M.data_cap)
+H.fetch_sectors, H.members = _prio_rows, _mem_short
+M.data_cap = lambda own, what="": -9
+H._LAST_SECTOR_META.update({"state": "partial", "total": 9,
+                            "extremes_f3_ok": True, "got": 9})
+try:
+    _rp = H.analyze(top=8)
+finally:
+    H.fetch_sectors, H.members, M.data_cap = _o
+    H._LAST_SECTOR_META.update({"state": "unknown", "total": 0})
+check(any(x.get("_ext_f3_hi") for x in _rp["top_up"]),
+      "成分股预算只够 6 个时窗口行没被优先处理 —— 校准证据被预算饿死")
 
 print(f"PASS sector_gap_fill ({_ok} 断言)")

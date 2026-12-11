@@ -137,24 +137,21 @@ def fetch_sectors():
     # 覆盖行业段的 degraded，total 也把新浪条数与东财声明总数混加 ——
     # 文案会把正常的概念榜说成「新浪 N 个粗分类」。
     _segments = []
-    # pz=500：行业496个/概念504个，一页取全，避免分页把请求数放大11倍
-    for fs,tag in (("m:90+t:2","ind"),("m:90+t:3","con")):
-        # `budget_s`：单次板块列表的总耗时上限（见 marketlib.clist 的说明）。
-        # 取 60s —— 正常情况下一次 clist 实测 0.2~2s，60s 只在"主机能连但慢"
-        # 的黑洞型故障下才会命中，那正是要止损的场景。
-        #
-        # ⚠️ `max_pn` 从 3 提到 8（2026-10-22）：3 是按 **pz=500 不被截断**
-        # 算的（行业 496 / 概念 516，两页足够）。但服务端可能把 pz 截到
-        # 自己的上限（实测明文 HTTP 主机对 pz=500 只返 100 行，且翻页偏移
-        # 也按 100 算）—— 那时 3 页只能拿到 300 个板块，**静默少 40%**。
-        # 提到 8 覆盖 100×8=800 > 516。**代价为零**：clist 现在按服务端
-        # `total` 判终止，正常路径第 2 页就 break，不会真的发 8 次请求。
-        # ⚠️ 2026-11-24（P1）：改走 `M.sector_rows()` —— 与 `alert._sector_rows`
-        # **共用同一份全量名单**。原先两处各拉一遍同一批板块，
-        # 一轮 19 次请求而 firecrawl 额度只有 11/min、DATA_BUDGET 120s，
-        # 19 次需要 127s —— 算术上就不可能取全。
-        # 见 `marketlib.sector_rows` 上方的账。
-        got, _tot, _complete = M.sector_rows(fs, max_pn=8)
+    _pairs = (("m:90+t:2","ind"),("m:90+t:3","con"))
+    # 第一遍：只做主扫（fill=False，2026-12-11 复审 P2-4）。
+    # `budget_s` 走 `sector_rows` 的全局剩余分配（2026-11-24 的 P1 账：
+    # 两个 fs 合计 11 页 ≈ 73s，固定 45s/段会让后跑的连排队都不够）。
+    # `max_pn` 从 3 提到 8（2026-10-22）：服务端可能把 pz 截到自己的上限
+    # （实测明文 HTTP 主机对 pz=500 只返 100 行，翻页偏移也按 100 算）——
+    # 3 页只能拿到 300 个板块，**静默少 40%**；8 页覆盖 100×8=800 > 516。
+    # 代价为零：clist 按服务端 `total` 判终止，正常路径第 2 页就 break。
+    # ⚠️ 2026-11-24（P1）：改走 `M.sector_rows()` —— 与 `alert._sector_rows`
+    # **共用同一份全量名单**。原先两处各拉一遍同一批板块，一轮 19 次请求
+    # 而 firecrawl 额度只有 11/min、DATA_BUDGET 120s，19 次需要 127s ——
+    # 算术上就不可能取全。见 `marketlib.sector_rows` 上方的账。
+    _pre = {}
+    for fs, tag in _pairs:
+        got, _tot, _complete = M.sector_rows(fs, max_pn=8, fill=False)
         # ⚠️ **源级降级**（2026-12-02，竞技场口径）：东财 clist 整段取不到时，
         # 行业板块切新浪「行业」粗分类。只有热点的涨跌榜能消费它 ——
         # `alert` 的板块资金扫描**不能**用（新浪没有 f62/f184，拿价格冒充
@@ -183,6 +180,22 @@ def fetch_sectors():
                     _from_sina = True
                     _log(f"板块列表降级到新浪行业（{_tot} 个粗分类；无主力净流入/"
                          f"涨跌家数/60日涨幅）—— 东财 clist 本轮不可用", "FEED")
+        _pre[fs] = {"got": got, "tot": _tot, "complete": _complete,
+                    "from_sina": _from_sina}
+    # 第二遍：两段主扫都结束后再补扫（2026-12-11 复审 P2-4）——行业段的
+    # 补扫不会再挤占概念段主扫的预算。补扫原地扩展 rows，重取缓存即可
+    # 拿到新的 (rows,total,complete)。
+    for fs, _p in _pre.items():
+        if _p["from_sina"]:
+            continue
+        M.sector_fill_gaps(fs)
+        _p["got"], _p["tot"], _p["complete"] = M.sector_rows(
+            fs, max_pn=8, fill=False)
+    # 第三遍：按补扫后的最终名单组装段状态与输出。
+    for fs, tag in _pairs:
+        _p = _pre[fs]
+        got, _tot, _complete = _p["got"], _p["tot"], _p["complete"]
+        _from_sina = _p["from_sina"]
         if _from_sina:
             _seg_state = "degraded"
             _seg_total = len(got)
@@ -498,6 +511,26 @@ HOT_CACHE = p_state("hot_cache.json")
 # ⚠️ 不能设得比间隔更小：那只是让缓存永不命中、白白多算一次，没有收益。
 HOT_TTL = 300
 
+def _sanitize_cached_meta(d):
+    """旧缓存里的「已校准」若没有 `ext_f3_gate` 证据，一律降级为未校准。
+
+    2026-12-11 复审 P2-1：本批之前的版本写下的 hot_cache 带着
+    `extremes_f3_ok=true`，但没有新的「窗口行过滤后存活」判定；缓存
+    TTL 300s，部署后首个窗口仍可能推送「已校准」。读到缺证据的 True
+    就地降级（不整份重算 —— 重算要重新拉全市场，代价远大于收益）。
+    新版本写的缓存一律带 `ext_f3_gate=True`（`analyze()` 里落）。
+    """
+    if not isinstance(d, dict):
+        return d
+    _m = d.get("_sector_meta")
+    if (isinstance(_m, dict) and _m.get("extremes_f3_ok") is True
+            and _m.get("ext_f3_gate") is not True):
+        _m = dict(_m)
+        _m["extremes_f3_ok"] = False
+        d["_sector_meta"] = _m
+    return d
+
+
 def analyze_cached(top=8, ttl=HOT_TTL, force=False):
     """带缓存的 analyze。避免同一轮内重复拉全市场板块。
 
@@ -538,6 +571,9 @@ def analyze_cached(top=8, ttl=HOT_TTL, force=False):
                     and (c["data"].get("start") is None
                          or isinstance(c["data"].get("start"), list)):
                 d = c["data"]
+                # 旧缓存的「已校准」没有过滤后判定证据 —— 命中时就地降级
+                # （2026-12-11 复审 P2-1，见 _sanitize_cached_meta）。
+                d = _sanitize_cached_meta(d)
                 d["_cached"] = int(age)
                 return d
             if age < ttl and c.get("data"):
@@ -817,15 +853,28 @@ def analyze(top=8):
     # 三个子预算（clist 60s + members 40s + 量比 80s）能叠加到 180s，
     # 而 AI 的预算是「240s − 取数耗时」—— 取数越慢 AI 越没时间，
     # 慢轮必然退模板。见 `marketlib.DATA_BUDGET` 的实测分布。
-    _mem_deadline[0] = time.time() + M.data_cap(MEMBERS_BUDGET, "members")
+    _mem_deadline[0] = 0.0      # 截止时刻在 fetch_sectors 之后再分配
     raw=fetch_sectors()
+    # ⚠️ 2026-12-11（复审 P2-3）：members 的 40s 从**这里**开始算，而不是
+    # analyze 入口 —— 原先把截止时刻定在 fetch_sectors 之前，补扫花掉的
+    # 墙钟直接从 members 的 40s 里扣，「补扫只花富余、members 永远拿得到
+    # 40s」的承诺并不成立。补扫已延后到两段主扫之后（fetch_sectors 内），
+    # 这里再起表，members 才真正拿到完整的 40s（仍被全局剩余钳制）。
+    _mem_deadline[0] = time.time() + M.data_cap(MEMBERS_BUDGET, "members")
     rows=[]
     # 新浪降级行的单独池：只有当日涨跌幅/成交额，缺 f24/f62/f184/家数。
     # **只在正常池为空时启用**（normal rows 非空时忽略），避免东财细分类
     # 与新浪粗分类混在一起排名 —— 那是两套口径，混排比没有名次更误导。
     _deg=[]
     _unseen = 0          # 成分股没拉到（预算用尽）而无法评估的板块数
-    for x in raw:
+    # 补扫窗口行优先拉成分股（2026-12-11 复审 P2-3）：它们 append 在各段
+    # rows 末尾，预算耗尽时最先被丢 —— 而它们正是「涨跌两端已校准」的
+    # 证据行。稳定排序只改处理顺序，不改评分/排名（后面还会按分数重排）。
+    _raw_ordered = sorted(
+        raw, key=lambda _x: 0 if (isinstance(_x, dict) and
+                                  (_x.get("_ext_f3_hi") or
+                                   _x.get("_ext_f3_lo"))) else 1)
+    for x in _raw_ordered:
         # ⚠️ f14/f12 必须用 .get()：clist 偶发返回缺字段的行（接口改版、
         # 限流返回部分字段），裸下标会 KeyError 冒到 analyze() 顶层 ——
         # 整轮热点榜全丢，而不是少一个板块。同类守卫在 collect.py 的快照行
@@ -876,9 +925,9 @@ def analyze(top=8):
         if len(ms)<(8 if _tag=="ind" else 10): continue
         up=_num(x.get("f104")); dn=_num(x.get("f105"))
         rows.append(dict(tag=_tag,code=_code,name=n,n=len(ms),mem=ms,
-            # 缺口补扫的窗口标记（"f3_hi"/"f3_lo"）：涨跌榜是否「已按全市场
-            # 排序校准」要看这些行过滤后还剩几个，见下方 kept_all 处的判定。
-            _ext_f3=x.get("_ext_f3"),
+            # 缺口补扫的窗口标记（布尔双键，见 marketlib.sector_fill_gaps）：
+            # 涨跌榜是否「已按全市场排序校准」要看这些行过滤后还剩几个。
+            _ext_f3_hi=x.get("_ext_f3_hi"), _ext_f3_lo=x.get("_ext_f3_lo"),
             chg=chg,f24=f24 if M.isnum(f24) else 0.0,
             pct=_num(x.get("f184")), xlpct=_num(x.get("f69")),
             vr=_num(x.get("f10"), 1.0), turn=_num(x.get("f8")),
@@ -1139,11 +1188,23 @@ def analyze(top=8):
     # 「名次不完整」。未取到的板块本来就数不出来，这里只做保守的充分条件
     # 判定 —— 宁可少宣称，不可过度宣称。
     _sm = dict(_LAST_SECTOR_META)
-    if _sm.get("extremes_f3_ok"):
-        _win_up = sum(1 for r in kept_all if r.get("_ext_f3") == "f3_hi")
-        _win_dn = sum(1 for r in kept_all if r.get("_ext_f3") == "f3_lo")
-        if _win_up < min(3, len(top_up)) or _win_dn < min(3, len(top_dn)):
+    # 只在 partial 轮做过滤后判定；complete/degraded 不走「校准」文案。
+    # `ext_f3_gate` 是**证据字段**：只有过了这道判定的结果才配写 True。
+    # `analyze_cached` / webui 对没有该字段的旧缓存一律按未校准处理
+    # （2026-12-11 复审 P2-1：否则部署后旧缓存还有最长 300s 的误报窗口）。
+    if _sm.get("state") == "partial":
+        _win_up = sum(1 for r in kept_all if r.get("_ext_f3_hi"))
+        _win_dn = sum(1 for r in kept_all if r.get("_ext_f3_lo"))
+        # 固定要求两端各有 3 条窗口证据（2026-12-11 Codex 复审 P1）：
+        # 原先用 min(3, len(top_*)) —— 某一侧为空时门槛退化成 0，单边榜
+        # 也会宣称「两端已校准」。虽然排序窗口语义下空侧其实可证完整，
+        # 但「两端」的措辞 + 单边数据不足以让读者放心，按本仓库
+        # 「宁可少宣称」的惯例直接降级。
+        if _sm.get("extremes_f3_ok") and (_win_up < 3 or _win_dn < 3):
             _sm["extremes_f3_ok"] = False
+        _sm["ext_f3_gate"] = True
+    elif "extremes_f3_ok" in _sm:
+        _sm["ext_f3_gate"] = True
     return {"strong":kept[:top],"start":start[:top],
             "top_up":top_up, "top_dn":top_dn,
             "pool":len(rows),"dedup":len(kept_all),
