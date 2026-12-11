@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2026-12-11]
+
 ### Added
 
 - **`tools/sync_snapshot.sh`：变异基线前置的快照同步工具入仓（2026-12-10）**：
