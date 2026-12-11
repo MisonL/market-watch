@@ -2302,6 +2302,10 @@ def api(path, q):
             _source = None
             _total = None
             _ext_f3 = False
+            # 必须在这里初始化：缺 `_sector_meta` 的旧缓存不会进下面的
+            # 分支，而返回 dict 无条件引用它（2026-12-11 Codex 复审：
+            # 漏初始化 → UnboundLocalError 被兜底吞掉 → 整块榜单清空）。
+            _unseen = None
             if isinstance(_m, dict):
                 _s = _m.get("state")
                 # 第四态 `degraded`（2026-12-02）：东财板块列表不可达、
@@ -2346,8 +2350,8 @@ def api(path, q):
         except Exception:
             # 面板端点**永不抛**：读失败一律回空榜，让其余段照常渲染
             return {"age_sec": None, "pool": None, "dedup": None,
-                    "sector_state": None, "total": None,
-                    "extremes_f3_ok": False,
+                    "sector_state": None, "sector_source": None, "total": None,
+                    "extremes_f3_ok": False, "members_unseen": None,
                     "live": live_sector_health(),
                     "rows": {"top_up": [], "top_dn": [], "strong": [],
                              "start": []}}

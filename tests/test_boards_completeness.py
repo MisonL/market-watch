@@ -80,9 +80,22 @@ check(webui.api("/api/boards", {})["sector_state"] == "unknown",
       "unknown 被吞掉了")
 
 # 3) 老缓存（没有 _sector_meta）：必须是 None，**不能假装完整**
+#
+# 2026-12-11（Codex 复审发现）：这里原先只断言 `sector_state is None`，
+# 而缺 meta 的路径当时会抛 UnboundLocalError（`_unseen` 只在
+# `isinstance(_m, dict)` 分支里赋值），被兜底 `except` 吞掉后返回的
+# 恰好也是 `sector_state=None` —— 断言绿着，**整块榜单其实被清空了**。
+# 兜底值与被测值撞车，等于没测。必须同时钉住「行还在」。
 _write(_rows())
-check(webui.api("/api/boards", {})["sector_state"] is None,
+r = webui.api("/api/boards", {})
+check(r["sector_state"] is None,
       "缺完整度字段时应为 None（未知），不许当成完整")
+check(r["rows"]["top_up"] and r["rows"]["top_up"][0]["name"] == "公交",
+      "缺 _sector_meta 时榜单被清空了 —— 面板会整块空掉")
+check(r.get("members_unseen") is None,
+      f"缺 meta 时 members_unseen 应为 None：{r.get('members_unseen')!r}")
+check(r.get("extremes_f3_ok") is False,
+      "缺 meta 时 extremes_f3_ok 必须为 False（不许猜已校准）")
 
 # 4) 坏形状：当未知
 _write(_rows({"_sector_meta": {"state": "yes", "total": "496"}}))

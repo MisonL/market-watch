@@ -92,7 +92,13 @@
   退化为 0，已改为**两端各需 3 条窗口证据**才宣称校准；补扫页再加
   「页内极值必须不低于池内极值」的头部校验，堵住满页但非头部的残余
   误锁。新增断言均做过变异验证（删标记、去掉预留/过滤后判定/头部校验/
-  优先排序/缓存降级、恢复 min(3,len) 即变红）。
+  优先排序/缓存降级、恢复 min(3,len) 即变红）。第三路 Codex 复审中途因
+  通道余额中断（不算评审通过，其余结论改由只读复评补齐），中断前报的
+  1 条属实并已修：webui 的 `members_unseen` 只在 `_sector_meta` 为
+  dict 的分支里赋值，**旧缓存缺 meta 时 UnboundLocalError 被兜底吞掉，
+  整块榜单变成空榜**；已提前初始化 `_unseen`、兜底 dict 补齐同形键，
+  `test_boards_completeness` 加 3 条断言（先红后绿），顺带钉住缺 meta
+  时 `extremes_f3_ok=False`、`members_unseen=None`。
 
 - **冷备（cli 驱动）自检 AI 冒烟误传 SDK 专属参数，0.5s 假红（2026-12-10）**：
   P5 回滚演练最后一轮自检报 `AI 空输出（0.5s）stderr="error: unknown
