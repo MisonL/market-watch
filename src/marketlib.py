@@ -6956,19 +6956,29 @@ _SECTOR_CACHE = {}
 # 「涨跌榜两端是否已被锁定」。与名单缓存同生命周期（轮内）。
 _SECTOR_EXTREMES = {}
 
-# 缺口补扫的预算预留（秒）：补扫只花「全局剩余 − 该值」的富余。
-# 与 MEMBERS_BUDGET（40s）对齐：members 的截止时刻在 fetch_sectors 之后
-# 才分配（见 hot.analyze），所以只要补扫后全局剩余仍 ≥40s，members 就能
-# 拿到完整的 40s。量比自算（80s）只能按剩余尽力，本就不在保证范围内。
+# 缺口补扫的预算预留（秒）：补扫只花「全局剩余 − 该值」的富余，即补扫
+# 不得把全局剩余压到 40s 以下 —— 与 MEMBERS_BUDGET（40s）对齐，让 members
+# 在地板之上还能拿到它需要的份额（慢轮全局剩余本身就不足 40s 时，
+# members 只能按 data_cap 拿剩余，这一点补扫不背锅）。量比自算（80s）
+# 只能按剩余尽力，本就不在保证范围内。
 _FILL_RESERVE_S = 40.0
 
-# 补扫的轮级累计上限（秒）：四个方向合计最多花这么多墙钟。补扫延后到
-# 两段主扫之后执行（hot.fetch_sectors），轮级上限进一步防止补扫把
-# members/量比或第二段主扫的预算吃光。
-_FILL_ROUND_CAP_S = 12.0
+# 补扫的轮级累计上限（秒）：**所有调用方**四方向合计最多花这么多墙钟。
+# 2026-12-11 复审 P1 从 12s 提到 24s：云兜底（firecrawl）单页实测 5~8s，
+# 12s 连两个方向都放不稳。分工：alert 抢先补两段的 f62_out（各一次，
+# 共 ≤16s，见 alert._sector_rows），hot 在两段主扫之后用剩余额度补 f3
+# 两端（校准证据）；40s 预留保证补扫不越过 members 的地板。慢轮 8s/页时
+# 6 个方向（30~48s）装不进 24s，f3 可能只锁住一端 —— 此时
+# extremes_f3_ok 保守为 False、文案回到「名次不完整」，宁可少宣称。
+_FILL_ROUND_CAP_S = 24.0
 _FILL_SPENT = [0.0]
 
-# 本轮已补扫过的 fs（每轮每 fs 只补一次；sector_round_reset 清空）。
+# 补扫的墙钟记账时钟（测试可替换成假时钟来验证轮级上限；用 monotonic
+# 避免系统对时让上限失真）。
+_FILL_CLOCK = time.monotonic
+
+# 本轮已补扫过的方向（按 `(fs, 方向)` 记账，不是整个 fs —— alert 用掉
+# f62_out 后，hot 仍可补 f3 两端；sector_round_reset 清空）。
 _SECTOR_FILLED = set()
 
 
@@ -7014,8 +7024,13 @@ def _page_has_extreme(key, fill, rows):
     return _e_f >= _e_r if _fn is max else _e_f <= _e_r
 
 
-def sector_fill_gaps(fs):
-    """对**已缓存**的一类板块名单做缺口补扫（本轮每 fs 只做一次）。
+_DEFAULT_FILL_ORDER = ("f3_hi", "f3_lo", "f62_out", "f6_hi")
+_FILL_DIRECTIONS = {"f3_hi": ("f3", 1), "f3_lo": ("f3", 0),
+                    "f62_out": ("f62", 0), "f6_hi": ("f6", 1)}
+
+
+def sector_fill_gaps(fs, order=None):
+    """对**已缓存**的一类板块名单做缺口补扫（本轮每 fs 每方向只做一次）。
 
     与 `sector_rows(fill=True)` 分离的原因（2026-12-11 复审 P2-4）：
     hot 的两段主扫必须先全部跑完，补扫才能动 —— 否则行业段的补扫会
@@ -7023,22 +7038,32 @@ def sector_fill_gaps(fs):
     `fill=True`（standalone alert 的旧行为不变），只是主扫后调用本函数；
     hot 则显式 `fill=False`，两段都扫完再统一补。
 
-    端状态一律写入 `_SECTOR_EXTREMES[fs]`（不可补/不用补时全 False）——
+    `order` 按调用方指定方向顺序（2026-12-11 复审 P1）：生产里 alert 是
+    本轮**第一个**调用者（早于 hot），它要 `f62_out`（主扫按 f62 降序，
+    被截掉的正是流出尾部）；hot 要 f3 两端（校准证据）。轮级预算有限，
+    先试谁决定谁拿得到名额。已试方向按 `(fs, 方向)` 记账：alert 用掉
+    f62_out 后 hot 仍可补 f3 两端，反过来也一样，互不重复请求。
+
+    端状态一律并入 `_SECTOR_EXTREMES[fs]`（不可补/不用补时全 False）——
     下游 `hot.fetch_sectors` 无条件读它。
     """
-    if fs in _SECTOR_FILLED:
-        return
     rec = _SECTOR_CACHE.get(fs)
-    _ext = {"f3_hi": False, "f3_lo": False, "f62_out": False,
-            "f6_hi": False}
+    _ext = _SECTOR_EXTREMES.setdefault(fs, {
+        "f3_hi": False, "f3_lo": False, "f62_out": False, "f6_hi": False})
+    for _k in _FILL_DIRECTIONS:
+        _ext.setdefault(_k, False)
     if rec is None:
         # 主扫完全失败（没缓存）：没有"缺口"可补，如实记未锁定。
-        _SECTOR_EXTREMES[fs] = _ext
         return
-    _SECTOR_FILLED.add(fs)
     rows, total, complete = rec
-    _SECTOR_EXTREMES[fs] = _ext      # 先落保守值，中途异常也不丢状态
-    if not rows or complete or total is not None and len(rows) >= total:
+    _order = (_DEFAULT_FILL_ORDER if not order
+              else (order,) if isinstance(order, str)
+              else tuple(dict.fromkeys(order)))
+    _pending = [k for k in _order
+                if k in _FILL_DIRECTIONS and (fs, k) not in _SECTOR_FILLED]
+    if not _pending:
+        return
+    if not rows or complete or (total is not None and len(rows) >= total):
         return
     _seen = {r.get("f12") for r in rows
              if isinstance(r.get("f12"), str)}
@@ -7047,18 +7072,19 @@ def sector_fill_gaps(fs):
     _n_add = 0
     _stopped_for_budget = False
     _short = []
-    for _fid, _po, _key in (("f3", 1, "f3_hi"), ("f3", 0, "f3_lo"),
-                            ("f62", 0, "f62_out"), ("f6", 1, "f6_hi")):
+    _tried = []
+    for _key in _pending:
+        _fid, _po = _FILL_DIRECTIONS[_key]
         try:
             _left_e = data_left()
         except Exception:
             _left_e = None
-        # 预留：补扫只花「全局剩余 − 40s」的富余，保证同轮 members 的
-        # 40s 完整可用（members 截止时刻已在 hot 里后移到 fetch 之后）。
+        # 预留：补扫只花「全局剩余 − 40s」的富余，不得把剩余压到地板以下
+        # （members 在慢轮本身只能拿剩余，地板保护的是「补扫不与它抢」）。
         if _left_e is not None and _left_e <= _FILL_RESERVE_S:
             _stopped_for_budget = True
             break
-        # 轮级累计上限：四方向合计墙钟不超过 _FILL_ROUND_CAP_S。
+        # 轮级累计上限：所有调用方、四方向合计墙钟不超过 _FILL_ROUND_CAP_S。
         _cap_left = _FILL_ROUND_CAP_S - _FILL_SPENT[0]
         if _cap_left < 2.0:
             _stopped_for_budget = True
@@ -7072,7 +7098,7 @@ def sector_fill_gaps(fs):
         if _fill_budget < 2.0:
             _stopped_for_budget = True
             break
-        _t0 = time.time()
+        _t0 = _FILL_CLOCK()
         try:
             _fill, _ft = clist(fs, SECTOR_FIELDS, pz=100, max_pn=1,
                                fid=_fid, po=_po,
@@ -7081,7 +7107,13 @@ def sector_fill_gaps(fs):
         except Exception:
             _fill, _ft = [], None
         finally:
-            _FILL_SPENT[0] += time.time() - _t0
+            _FILL_SPENT[0] += _FILL_CLOCK() - _t0
+        # 试过即记账（无论成败）：同一轮同一方向不再重复花预算。「因预算
+        # 中断可续补」只对**调用前**检查成立：如果 clist 是在内部预算耗尽
+        # 后空回的，这里同样记账（保守 —— 宁可另一调用方少补一次，也不让
+        # 同一方向在一轮里被反复重试拖垮预算）。
+        _SECTOR_FILLED.add((fs, _key))
+        _tried.append(_key)
         _fill = [r for r in (_fill or []) if isinstance(r, dict)]
         if not _fill:
             continue
@@ -7132,7 +7164,8 @@ def sector_fill_gaps(fs):
     # extremes_f3_ok 是用户可见文案的直接依据，文案只陈述事实。
     _ok_ends = [k for k in ("f3_hi", "f3_lo", "f62_out", "f6_hi")
                 if _ext.get(k)]
-    log(f"sector_rows({fs}) 缺口补扫完成：锁定端={_ok_ends or '无'}"
+    log(f"sector_rows({fs}) 缺口补扫（本次尝试 {_tried or '无'}）："
+        f"锁定端={_ok_ends or '无'}"
         f"（{len(_ok_ends)}/4 方向"
         + (f"，短页未锁定={_short}" if _short else "")
         + f"），新增 {_n_add} 行，并入后 {len(rows)}/{total}", "FEED")
@@ -7142,7 +7175,7 @@ def sector_fill_gaps(fs):
     _SECTOR_CACHE[fs] = (rows, total, complete)
 
 
-def sector_rows(fs, budget_s=None, max_pn=8, fill=True):
+def sector_rows(fs, budget_s=None, max_pn=8, fill=True, fill_order=None):
     """取一类板块的**全量**名单（同轮内只拉一次，hot 与 alert 共用）。
 
     返回 `(rows, total, complete)`：
@@ -7150,8 +7183,9 @@ def sector_rows(fs, budget_s=None, max_pn=8, fill=True):
       · `total`    —— 服务端声明总数（None = 未声明）
       · `complete` —— 是否确认取全
 
-    `fill=True`（默认）时，主扫之后顺带做缺口补扫；hot 传 `fill=False`
-    并在两段主扫都结束后统一调 `sector_fill_gaps(fs)`。
+    `fill=True`（默认）时，主扫之后顺带做缺口补扫；`fill_order` 原样
+    传给 `sector_fill_gaps` 决定方向的尝试顺序（alert 传 f62_out 优先）。
+    hot 传 `fill=False` 并在两段主扫都结束后统一调 `sector_fill_gaps(fs)`。
 
     ⚠️ 只缓存**成功**的结果（`rows` 非空）。失败也缓存的话，本轮后续
     调用会拿到空名单并当成"真没有板块" —— 那是静默漏报。
@@ -7171,7 +7205,7 @@ def sector_rows(fs, budget_s=None, max_pn=8, fill=True):
     _hit = _SECTOR_CACHE.get(fs)
     if _hit is not None:
         if fill:
-            sector_fill_gaps(fs)
+            sector_fill_gaps(fs, order=fill_order)
             _hit = _SECTOR_CACHE.get(fs) or _hit
         return _hit
     # ⚠️ 预算：**用全局剩余**，而不是各 fs 一个固定值。
@@ -7193,7 +7227,7 @@ def sector_rows(fs, budget_s=None, max_pn=8, fill=True):
     if rows:
         _SECTOR_CACHE[fs] = (rows, total, complete)
     if fill:
-        sector_fill_gaps(fs)
+        sector_fill_gaps(fs, order=fill_order)
         return _SECTOR_CACHE.get(fs) or (rows, total, complete)
     return (rows, total, complete)
 

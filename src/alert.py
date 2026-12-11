@@ -693,7 +693,14 @@ def _sector_rows(fs):
     #
     # 判据不变：`complete=False` 时照旧返回已取部分，并明确标注
     # "本轮结论不是没有异动、而是没看全"。
-    rows, _total, _complete = M.sector_rows(fs, max_pn=8)
+    # 补扫方向（2026-12-11 第三轮复评 P1）：本函数生产上比 hot 先跑，且
+    # 逐 fs 扫描（先行业后概念）。轮级预算 24s 在云兜底 8s/页下只够 3 个
+    # 方向 —— 若这里把 f3 两端也排进来，第一个 fs 就会吃满，第二个 fs 的
+    # f62_out（它主扫被截掉的流出尾部）拿不到名额。所以 alert 只补
+    # f62_out（每 fs 8s，两段共 16s 仍在上限内），f3 两端的锁定留给 hot
+    # 在两段主扫之后统一补。
+    rows, _total, _complete = M.sector_rows(
+        fs, max_pn=8, fill_order=("f62_out",))
     if not _complete:
         _log(f"板块资金扫描({fs}) 未能确认取全"
              f"（已取 {len(rows)}/{_total if _total else '?'}）—— "

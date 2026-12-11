@@ -63,7 +63,7 @@
   每方向一次请求、正常轮零额外开销，并入后按 `f12` 去重；③ 口径同步：
   `hot._sector_meta` 新增 `extremes_f3_ok/f62_ok`，两端锁定时推送与面板
   不再说「名次不完整」，改为「涨跌榜两端已按全市场排序校准」（主扫缺口
-  依然如实披露）。新增 `tests/test_sector_gap_fill.py`（59 断言：补扫
+  依然如实披露）。新增 `tests/test_sector_gap_fill.py`（72 断言：补扫
   触发/不触发、预算止步/预留/逐方向检查、单端失败、短页不锁定、
   complete 重算、退避序列、quiet 语义、口径切换、meta 接线、补扫行
   窗口标记、过滤后校准判定、旧缓存证据校验、窗口行优先拉成分股、
@@ -98,7 +98,29 @@
   dict 的分支里赋值，**旧缓存缺 meta 时 UnboundLocalError 被兜底吞掉，
   整块榜单变成空榜**；已提前初始化 `_unseen`、兜底 dict 补齐同形键，
   `test_boards_completeness` 加 3 条断言（先红后绿），顺带钉住缺 meta
-  时 `extremes_f3_ok=False`、`members_unseen=None`。
+  时 `extremes_f3_ok=False`、`members_unseen=None`。第二路只读复评
+  （针对 0b1e09c）又提出 1 条 P1 与 2 条 P2，均已修并做变异验证：
+  E. 生产里 **alert 比 hot 先跑**（should_alert 在 analyze_cached 前），
+  补扫「f3 优先 + 12s 轮级上限」在云兜底（单页实测 5~8s）下会把
+  `f62_out` 饿死 —— 而 alert 主扫按 f62 降序，被截掉的正是流出尾部；
+  改为方向顺序按调用方指定（alert 传 f62_out 优先、hot 用默认 f3 两端
+  优先），已补方向按 `(fs, 方向)` 记账（两个调用方互不重复请求），
+  轮级上限提到 24s，记账改用 monotonic（假时钟变异：回退 12s 即红）；
+  F. 主扫整段为空时 hot 第二遍「重取缓存」实际会触发**第二次完整主扫**
+  （最多 8 页），源失败轮白烧预算 —— 空段直接跳过；
+  G. `analyze_cached` 重算路径的 setdefault meta 未经证据校验、
+  `analyze` 的 `extremes_f3_ok` 用 truthiness —— 统一严格 bool/过
+  sanitizer；另把 `_slim` 提为模块级并补双键标记的 JSON 往返断言。
+  补扫测试 59→72 断言；四组新变异（12s 回退/去掉方向记账/忽略顺序/
+  去掉空段跳过）各自精确变红，恢复即绿。第三轮复评再提 1 条 P1：
+  alert 逐 fs 扫描且旧顺序把 f3 排在 f62_out 之后，8s/页时第一个 fs
+  吃满 24s、第二个 fs 的 f62_out 仍拿不到名额 —— alert 改为**只补
+  f62_out**（两段共 ≤16s），f3 两端交给 hot 的两段后补扫；同时
+  `fill_order` 补去重/未知键/裸字符串防御，`hot.analyze` 的 extremes
+  判定统一 `is True`。慢轮 8s/页下 6 个方向（30~48s）装不进 24s 的
+  残余按保守文案处理（f3 未双端锁定时「名次不完整」，注释已改成如实
+  口径）。补扫测试 72→78 断言；新增三组变异（alert 方向回退/不去重/
+  裸字符串不特判）各自精确变红。
 
 - **冷备（cli 驱动）自检 AI 冒烟误传 SDK 专属参数，0.5s 假红（2026-12-10）**：
   P5 回滚演练最后一轮自检报 `AI 空输出（0.5s）stderr="error: unknown

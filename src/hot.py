@@ -188,6 +188,12 @@ def fetch_sectors():
     for fs, _p in _pre.items():
         if _p["from_sina"]:
             continue
+        # 主扫整段为空（无缓存、无降级源）时别再"重取缓存"：marketlib 只
+        # 缓存成功结果，这里的重取实际会触发**第二次完整主扫**（最多 8
+        # 页），在源已失败的轮次里白烧预算并推迟 members（2026-12-11 复审
+        # P2）。保留第一遍的保守状态即可。
+        if not _p["got"]:
+            continue
         M.sector_fill_gaps(fs)
         _p["got"], _p["tot"], _p["complete"] = M.sector_rows(
             fs, max_pn=8, fill=False)
@@ -531,6 +537,21 @@ def _sanitize_cached_meta(d):
     return d
 
 
+def _slim_for_cache(d):
+    """hot_cache 落盘前的可序列化投影：`mem` 集合换成排序列表，其余递归原样。
+
+    提到模块级是为了能被测试直接做 JSON round-trip（2026-12-11 复审 P3：
+    双键标记 `_ext_f3_hi/_lo` 必须能在缓存往返后保持，否则下一轮读回时
+    校准证据会丢）。
+    """
+    if isinstance(d, dict):
+        return {k: (sorted(v) if k == "mem" and isinstance(v, set)
+                    else _slim_for_cache(v)) for k, v in d.items()}
+    if isinstance(d, list):
+        return [_slim_for_cache(x) for x in d]
+    return d
+
+
 def analyze_cached(top=8, ttl=HOT_TTL, force=False):
     """带缓存的 analyze。避免同一轮内重复拉全市场板块。
 
@@ -585,16 +606,15 @@ def analyze_cached(top=8, ttl=HOT_TTL, force=False):
     # 这里保留一行**幂等兜底** —— 万一将来 analyze() 的返回值被重组，
     # 缓存与 API 仍然带得到这个键。
     r.setdefault("_sector_meta", dict(_LAST_SECTOR_META))
+    # 重算路径同样过一遍证据校验（2026-12-11 复审 P3）：analyze() 的空池
+    # 早退不带 `_sector_meta`，setdefault 会兜进上一轮的 meta（可能缺
+    # `ext_f3_gate`）；不校验就等于从后门放行「已校准」。
+    r = _sanitize_cached_meta(r)
     if r.get("pool") and PERSIST:
         try:
             # mem 是 set，json 不可序列化 —— 必须剥离后再写，
             # 否则 json.dump 抛 TypeError 被静默吞掉，缓存永不生效。
-            def _slim(d):
-                if isinstance(d, dict):
-                    return {k: (sorted(v) if k == "mem" and isinstance(v, set)
-                                else _slim(v)) for k, v in d.items()}
-                if isinstance(d, list): return [_slim(x) for x in d]
-                return d
+            _slim = _slim_for_cache
             # 原子替换，避免被 kill 时截断
             # ⚠ 2026-11-10（Codex P2）：`_atomic_write_json` 失败时**返回 False 而不报错**，
             # 原写法只 catch 异常 → 写盘失败一点痕迹都没有（实测：
@@ -1200,7 +1220,7 @@ def analyze(top=8):
         # 也会宣称「两端已校准」。虽然排序窗口语义下空侧其实可证完整，
         # 但「两端」的措辞 + 单边数据不足以让读者放心，按本仓库
         # 「宁可少宣称」的惯例直接降级。
-        if _sm.get("extremes_f3_ok") and (_win_up < 3 or _win_dn < 3):
+        if _sm.get("extremes_f3_ok") is True and (_win_up < 3 or _win_dn < 3):
             _sm["extremes_f3_ok"] = False
         _sm["ext_f3_gate"] = True
     elif "extremes_f3_ok" in _sm:

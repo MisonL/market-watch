@@ -64,6 +64,7 @@ class _Harness:
 
     def __init__(self, fail_pn=FAIL_PN, fill_rows=None, budget_left=90.0):
         self.calls = []           # [(fid, po, pn)]
+        self.fill_events = []     # 补扫请求 [(fs, fid, po)]
         self.logs = []
         self.sleeps = []
         self.fail_pn = fail_pn    # 主扫该页起全部失败；None = 主扫完整
@@ -105,7 +106,10 @@ class _Harness:
         fid = url.split("fid=")[1].split("&")[0]
         po = int(url.split("po=")[1].split("&")[0])
         pn = int(url.split("pn=")[1].split("&")[0])
+        fs = url.split("fs=")[1].split("&")[0]
         self.calls.append((fid, po, pn))
+        if not (fid == "f62" and po == 1):
+            self.fill_events.append((fs, fid, po))
         if self.drop_budget_after_first_fill and not (fid == "f62" and po == 1):
             self.drop_budget_after_first_fill = False
             self.budget_left = 41.0
@@ -371,14 +375,17 @@ class _SectorStub:
         self.ext = ext
         self.fill_flags = []      # fetch_sectors 传给 sector_rows 的 fill
         self.filled = []          # sector_fill_gaps 被调用的 fs
+        self.seq = []             # 调用顺序 [("rows"|"fill", fs)]
 
-    def sector_rows(self, fs, max_pn=8, fill=True):
+    def sector_rows(self, fs, max_pn=8, fill=True, fill_order=None):
+        self.seq.append(("rows", fs))
         self.fill_flags.append(fill)
         rows = [{"f12": "BK0001", "f14": "半导体", "f3": 1.0, "f6": 1e10,
                  "f62": 1e9, "f184": 5.0, "f24": 1.0}]
         return rows, 1, self.complete
 
-    def sector_fill_gaps(self, fs):
+    def sector_fill_gaps(self, fs, order=None):
+        self.seq.append(("fill", fs))
         self.filled.append(fs)
         return None
 
@@ -430,6 +437,13 @@ check(set(_stub.filled) >= {"m:90+t:2", "m:90+t:3"},
 # 而不是 pool 或别的什么。
 check(H._LAST_SECTOR_META.get("got") == 2,
       f"meta.got 应为两段实取行数之和 2，实得 {H._LAST_SECTOR_META.get('got')}")
+# 调用顺序（复审 P3）：补扫必须发生在**两段主扫都结束之后** —— 把补扫
+# 挪回第一段循环（旧的 P2-4 形态）时这里立刻变红。
+_first_fill = next(i for i, e in enumerate(_stub.seq) if e[0] == "fill")
+_rim_before = {e[1] for e in _stub.seq[:_first_fill] if e[0] == "rows"}
+check({"m:90+t:2", "m:90+t:3"} <= _rim_before,
+      f"补扫先于两段主扫完成：{_stub.seq[:6]}… —— "
+      f"行业段补扫会挤占概念段主扫")
 
 # ---------- ⑨webui 透传严格性（源码接线断言，评审 P3）----------
 import pathlib
@@ -605,5 +619,171 @@ finally:
     H._LAST_SECTOR_META.update({"state": "unknown", "total": 0})
 check(any(x.get("_ext_f3_hi") for x in _rp["top_up"]),
       "成分股预算只够 6 个时窗口行没被优先处理 —— 校准证据被预算饿死")
+
+# ---------- ⑬ 补扫方向按调用方排序 + 每 (fs,方向) 只补一次（复审 P1）----------
+# 生产里 alert 比 hot 先跑（analyze 的 should_alert 在 analyze_cached 前）：
+# alert 要 f62_out（主扫按 f62 降序，被截掉的正是流出尾部），hot 要 f3
+# 两端（校准证据）。轮级预算有限，先试谁决定谁拿得到名额；两个调用方按
+# (fs,方向) 记账，不重复请求对方已补过的方向。
+with _Harness(fail_pn=FAIL_PN, budget_left=300.0) as h:
+    M.sector_rows("m:90+t:2", budget_s=280,
+                  fill_order=("f62_out", "f3_hi"))
+    _alert_fills = [(c[0], c[1]) for c in h.calls
+                    if not (c[0] == "f62" and c[1] == 1)]
+check(_alert_fills[:2] == [("f62", 0), ("f3", 1)],
+      f"alert 顺序下补扫应恰为 f62_out -> f3_hi，实得 {_alert_fills}")
+check(("f3", 0) not in _alert_fills and ("f6", 1) not in _alert_fills,
+      f"fill_order 之外的方向也被补了：{_alert_fills}")
+check(M.sector_extremes("m:90+t:2").get("f3_hi") is True,
+      "alert 顺序下 f3_hi 页满足覆盖度却没被锁定")
+
+with _Harness(fail_pn=FAIL_PN, budget_left=300.0) as h:
+    M.sector_rows("m:90+t:2", budget_s=280,
+                  fill_order=("f62_out", "f3_hi"))
+    _n_alert = len(h.calls)
+    M.sector_fill_gaps("m:90+t:2")          # hot 的默认顺序
+    _hot_fills = [(c[0], c[1]) for c in h.calls[_n_alert:]]
+check(set(_hot_fills) == {("f3", 0), ("f6", 1)},
+      f"hot 阶段应只补未试过的方向，实得 {_hot_fills} —— "
+      f"重复补扫白花轮级预算，漏补则 f3 两端锁不住")
+
+# ---------- ⑭ 8s/页（云兜底实测）下轮级上限不再饿死 f62_out（复审 P1 回归）----------
+# 旧上限 12s：f3_hi+f3_lo 各 8s 已吃满，f62_out（alert 的流出尾部）永远
+# 轮不到。用假时钟按 8s/请求记账，断言 24s 内第三方向能轮到、第四方向止步。
+with _Harness(fail_pn=FAIL_PN, budget_left=300.0) as h:
+    _now = [0.0]
+    _orig_clock2 = M._FILL_CLOCK
+    _orig_cj2 = M.cj
+
+    def _fake_clock():
+        return _now[0]
+
+    def _slow_cj(url, **kw):
+        _now[0] += 8.0
+        return _orig_cj2(url, **kw)
+
+    M._FILL_CLOCK = _fake_clock
+    M.cj = _slow_cj
+    try:
+        M.sector_rows("m:90+t:3", budget_s=280)
+    finally:
+        M._FILL_CLOCK = _orig_clock2
+        M.cj = _orig_cj2
+    _dirs = [(c[0], c[1]) for c in h.calls
+             if not (c[0] == "f62" and c[1] == 1)]
+check(("f62", 0) in _dirs,
+      f"8s/页下 f62_out 仍被饿死：{_dirs} —— alert 流出尾部会静默缺失")
+check(("f6", 1) not in _dirs,
+      f"轮级上限没起作用（f6_hi 也发了）：{_dirs}")
+check(M._FILL_SPENT[0] <= 24.0,
+      f"轮级记账超出上限：{M._FILL_SPENT[0]}s")
+
+# ---------- ⑮ 主扫整段为空时不做第二次完整重扫（复审 P2）----------
+# marketlib 只缓存成功结果；hot 第二遍若对空段"重取缓存"，实际会再翻最多
+# 8 页 —— 源已失败的轮次里白烧预算并推迟 members。
+_sr_calls = []
+_fill_calls = []
+_orig_all = (M.sector_rows, M.sector_fill_gaps, M.sector_extremes,
+             M.data_expired, H._write_sector_health)
+
+
+def _sr15(fs, budget_s=None, max_pn=8, fill=True, fill_order=None):
+    _sr_calls.append((fs, fill))
+    if fs == "m:90+t:2":
+        return ([{"f12": "BK0001", "f14": "半导体", "f3": 1.0,
+                  "f6": 1e10, "f62": 1e9, "f184": 5.0, "f24": 1.0}],
+                1, True)
+    return ([], None, False)      # 概念段整段空（限流/空包）
+
+
+def _fg15(fs, order=None):
+    _fill_calls.append(fs)
+
+
+M.sector_rows, M.sector_fill_gaps = _sr15, _fg15
+M.sector_extremes = lambda fs: {"f3_hi": False, "f3_lo": False,
+                                "f62_out": False, "f6_hi": False}
+M.data_expired = lambda: True
+H._write_sector_health = lambda meta: None
+try:
+    H.fetch_sectors()
+finally:
+    (M.sector_rows, M.sector_fill_gaps, M.sector_extremes,
+     M.data_expired, H._write_sector_health) = _orig_all
+_con_rows = [c for c in _sr_calls if c[0] == "m:90+t:3"]
+check(len(_con_rows) == 1,
+      f"概念段空结果被重扫了 {len(_con_rows)} 次（只该有第一遍那次）—— "
+      f"源失败轮会白烧一整轮翻页")
+check("m:90+t:3" not in _fill_calls,
+      "空结果段仍进了补扫（没有缓存可补，纯浪费）")
+check(len([c for c in _sr_calls if c[0] == "m:90+t:2"]) == 2,
+      f"正常段的第二遍重取缓存没了：{_sr_calls}")
+
+# ---------- ⑯ 双键标记经 hot_cache 落盘投影/JSON 往返后保持（复审 P3）----------
+import json as _json
+_proj = H._slim_for_cache(
+    {"top_up": [{"f12": "BK1", "_ext_f3_hi": True, "_ext_f3_lo": False,
+                 "mem": {3, 1, 2}}]})
+_rt = _json.loads(_json.dumps(_proj, ensure_ascii=False))
+_r0 = _rt["top_up"][0]
+check(_r0.get("_ext_f3_hi") is True and _r0.get("_ext_f3_lo") is False,
+      f"双键标记经落盘投影/JSON 往返丢了：{_r0}")
+check(_r0.get("mem") == [1, 2, 3],
+      f"mem 集合没有投影成排序列表：{_r0.get('mem')!r}")
+
+# ---------- ⑰ alert 先跑时第二段 fs 的 f62_out 不能被饿死（第三轮复评 P1）----------
+# alert 逐 fs 扫描（先行业后概念），只补 f62_out；8s/页时两段共 16s，
+# 仍在 24s 轮级上限内。旧行为（alert order 含 f3）下第一个 fs 就吃满
+# 24s，概念段的 f62_out 一次都不会发 —— 概念主扫按 f62 降序，被截掉的
+# 正是最大流出尾部。
+with _Harness(fail_pn=FAIL_PN, budget_left=300.0) as h:
+    _now4 = [0.0]
+    _oc4 = M._FILL_CLOCK
+    _ocj4 = M.cj
+
+    def _fc4():
+        return _now4[0]
+
+    def _sc4(url, **kw):
+        _now4[0] += 8.0
+        return _ocj4(url, **kw)
+
+    M._FILL_CLOCK = _fc4
+    M.cj = _sc4
+    try:
+        M.sector_rows("m:90+t:2", budget_s=280, fill_order=("f62_out",))
+        M.sector_rows("m:90+t:3", budget_s=280, fill_order=("f62_out",))
+        M.sector_fill_gaps("m:90+t:2")      # hot 的默认顺序（f3 优先）
+        M.sector_fill_gaps("m:90+t:3")
+    finally:
+        M._FILL_CLOCK = _oc4
+        M.cj = _ocj4
+    _ev = list(h.fill_events)
+check(("m:90+t:2", "f62", 0) in _ev and ("m:90+t:3", "f62", 0) in _ev,
+      f"两段的 f62_out 没有都补到：{_ev} —— 第二段的流出尾部仍会静默缺失")
+check([e for e in _ev if e[0] == "m:90+t:2" and e[1] == "f3"] == [("m:90+t:2", "f3", 1)],
+      f"16s 后应只够 ind 再补一个 f3 方向，实得 {_ev}")
+check(M._FILL_SPENT[0] <= 24.0,
+      f"轮级记账超出上限：{M._FILL_SPENT[0]}s")
+# alert.py 的接线本身（行为用例走的是 sector_rows 直调，管不到调用点）
+_a_src = pathlib.Path(__file__).resolve().parent.parent.joinpath(
+    "src", "alert.py").read_text(encoding="utf-8")
+check('fill_order=("f62_out",)' in _a_src,
+      "alert 的补扫方向不是仅 f62_out —— 8s/页时第二个 fs 会被饿死")
+
+# ---------- ⑱ fill_order 去重/未知键/裸字符串防御（第三轮复评 P3）----------
+with _Harness(fail_pn=FAIL_PN, budget_left=300.0) as h:
+    M.sector_rows("m:90+t:2", budget_s=280,
+                  fill_order=("f62_out", "f62_out", "bogus", "f3_hi"))
+    _fills18 = [(c[0], c[1]) for c in h.calls
+                if not (c[0] == "f62" and c[1] == 1)]
+check(_fills18 == [("f62", 0), ("f3", 1)],
+      f"重复/未知方向键应去重+忽略，实得 {_fills18}")
+with _Harness(fail_pn=FAIL_PN, budget_left=300.0) as h:
+    M.sector_rows("m:90+t:2", budget_s=280, fill_order="f62_out")
+    _fills18b = [(c[0], c[1]) for c in h.calls
+                 if not (c[0] == "f62" and c[1] == 1)]
+check(_fills18b == [("f62", 0)],
+      f"裸字符串 fill_order 被拆成字符吃掉了：{_fills18b}")
 
 print(f"PASS sector_gap_fill ({_ok} 断言)")
