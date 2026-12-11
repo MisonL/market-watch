@@ -96,6 +96,12 @@ class _Harness:
         # 本文件会从"重试后取全"变成"提前放弃"，红得莫名其妙。
         self._orig_kc = M._kc_fail_get
         M._kc_fail_get = lambda: 0.0
+        # ⚠️ 2026-12-11：clist 页重试之间现在有真实退避 sleep（2s/6s）——
+        # 本文件有多个「重试用尽」场景，不桩会让整个用例真睡 20s+。
+        # 桩掉接缝并记录序列，需要断言的用例自行检查。
+        self._orig_sleep = M._retry_sleep
+        self.sleeps = []
+        M._retry_sleep = self.sleeps.append
         return self
 
     def __exit__(self, *a):
@@ -105,6 +111,7 @@ class _Harness:
         M.data_cap = self.orig_budget
         M._fc_fail_get = self._orig_fc
         M._kc_fail_get = self._orig_kc
+        M._retry_sleep = self._orig_sleep
         return False
 
     def _cj(self, url, **kw):

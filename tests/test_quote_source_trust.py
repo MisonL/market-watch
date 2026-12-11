@@ -30,6 +30,10 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import marketlib as M                                  # noqa: E402
 
+# ⚠️ 2026-12-11：clist 页重试之间现在有真实退避 sleep（2s/6s）；本文件
+# 的失败注入场景会触发重试，不桩会让用例真睡 ~8s。这里不需要断言退避序列。
+M._retry_sleep = lambda _s: None
+
 _ok = [0]
 
 

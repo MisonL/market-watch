@@ -101,7 +101,12 @@ class _Harness:
             if rows is None:
                 return {}
             return {"rc": 0, "data": {"total": TOTAL, "diff": rows}}
+        # ⚠️ 刻意混入一条**主扫已有的 f12**（BK1000，第 1 页首行）：
+        # 去重断言必须能对「生产端 _seen 守卫被删」变红（2026-12-11 评审
+        # P3 实测：fixture 全是新 f12 时，删掉守卫测试依然 PASS）。
         return {"rc": 0, "data": {"total": TOTAL, "diff": [
+            {"f12": "BK1000", "f14": "主扫已有行", "f3": 0.5, "f6": 1e9,
+             "f62": -1e9, "_fid": fid, "_po": po},
             {"f12": f"BK9{fid}{po}", "f14": f"补扫{fid}{po}",
              "f3": 9.9 if po else -9.9, "f6": 5e10, "f62": 1e9,
              "_fid": fid, "_po": po}]}}
@@ -119,6 +124,12 @@ _ids = [r["f12"] for r in rows if isinstance(r, dict)]
 check(len(_ids) == len(set(_ids)), f"并入后 f12 重复：{len(_ids)} vs {len(set(_ids))}")
 check(any(str(r.get("f12", "")).startswith("BK9") for r in rows),
       "补扫行没有并入 rows —— 榜单仍然只有主扫那部分")
+# quiet 语义（2026-12-11 评审 P3）：主扫出口的「名单不完整」必须留，
+# 补扫的四页（设计内部分取数）不得各刷一条。
+_gap_logs = [s for s in h.logs if "名单不完整" in s]
+check(len(_gap_logs) == 1,
+      f"名单不完整日志应恰好 1 条（主扫），实得 {len(_gap_logs)} 条 —— "
+      f"quiet 语义坏了：{_gap_logs}")
 _ext = M.sector_extremes("m:90+t:3")
 check(_ext == {"f3_hi": True, "f3_lo": True, "f62_out": True, "f6_hi": True},
       f"端状态应四向全 True，实得 {_ext}")
@@ -156,6 +167,22 @@ with _Harness(fail_pn=FAIL_PN, fill_rows=_fill_but_f3hi_dead) as h:
 _ext4 = M.sector_extremes("m:90+t:3")
 check(_ext4["f3_hi"] is False and _ext4["f3_lo"] is True,
       f"失败端应单独记 False，实得 {_ext4}")
+
+# ---------- ④b 补扫凑满 -> complete 重算为 True（评审 P3：原无覆盖）----------
+# 主扫 5 页 500 条（total 554，缺 54），补扫四方向各返回含新行的页，
+# 只要新增行 ≥54 就应重新判定 complete=True。
+def _fill_big(fid, po):
+    base = 5000 + (1 if po else 0) * 200 + {"f3": 0, "f62": 2, "f6": 3}[fid] * 40
+    return [{"f12": f"BK{base + i}", "f14": "x", "f3": 1.0,
+             "f6": 1e10, "f62": 1e9, "_fid": fid, "_po": po}
+            for i in range(60)]
+
+
+with _Harness(fail_pn=FAIL_PN, fill_rows=_fill_big) as h:
+    _r5, _t5, _c5 = M.sector_rows("m:90+t:3", budget_s=180)
+check(_c5 is True,
+      f"补扫后行数已 ≥total，complete 应重算为 True，实得 {_c5}"
+      f"（rows={len(_r5)} total={_t5}）—— 若重算行被删，本断言应变红")
 
 # ---------- ⑤退避：重试之间真睡 2s/6s ----------
 with _Harness(fail_pn=2) as h:
@@ -252,5 +279,21 @@ for _tag, _fs, _complete, _ext, _want in (
           f"（ext={_ext}）")
 check(H._LAST_SECTOR_META.get("extremes_f3_ok") is False,
       "两段合计判定：最后一段缺 f3_lo，全局必须未锁定")
+# got 口径（评审 P3）：两段各 1 行 -> meta.got 必须等于 2（实取行数求和），
+# 而不是 pool 或别的什么。
+check(H._LAST_SECTOR_META.get("got") == 2,
+      f"meta.got 应为两段实取行数之和 2，实得 {H._LAST_SECTOR_META.get('got')}")
+
+# ---------- ⑨webui 透传严格性（源码接线断言，评审 P3）----------
+import pathlib
+_w_src = pathlib.Path(__file__).resolve().parent.parent.joinpath(
+    "src", "webui.py").read_text(encoding="utf-8")
+check("extremes_f3_ok" in _w_src,
+      "webui 没有透传 extremes_f3_ok —— 面板与推送口径会分叉")
+check("_ex is True" in _w_src,
+      "webui 对 extremes_f3_ok 必须真值严格判定（旧缓存缺键 -> 保守未锁定）")
+check("涨跌两端已按全市场排序校准" in _w_src and
+      "不代表全市场" in _w_src,
+      "webui 卡片缺少 calib/非 calib 两档文案之一")
 
 print(f"PASS sector_gap_fill ({_ok} 断言)")

@@ -3020,13 +3020,6 @@ def _sector_coverage(hot) -> str:
         # 但不再写「名次不完整」—— 那会变成反向误报。
         # 成分股未评估的板块依旧不进排序，members_unseen 注记照旧生效。
         if meta.get("extremes_f3_ok"):
-            unseen = hot.get("members_unseen")
-            if isinstance(unseen, int) and unseen > 0:
-                pool = hot.get("pool")
-                if isinstance(pool, int) and pool > 0:
-                    return (f"（成分股未取全，{unseen} 个板块未参与排序，"
-                            f"名次仅供参考）")
-                return "（成分股未取全，名次仅供参考）"
             # 分子优先用 `got`（真实取数行数，2026-12-11）；旧缓存没有这个
             # 键时退回 `pool` —— 但 `pool` 是过滤后的候选数，语义不同，
             # 只在兼容旧缓存时用。
@@ -3034,9 +3027,21 @@ def _sector_coverage(hot) -> str:
             if not (isinstance(_got_c, int) and not isinstance(_got_c, bool)
                     and _got_c > 0):
                 _got_c = got
-            if isinstance(_got_c, int) and _got_c > 0 and total:
-                return (f"（板块名单只取到 {_got_c}/{total}，"
-                        f"涨跌榜两端已按全市场排序校准）")
+            _cov_c = (f"板块名单只取到 {_got_c}/{total}；"
+                      if isinstance(_got_c, int)
+                      and not isinstance(_got_c, bool) and _got_c > 0 and total
+                      else "")
+            unseen = hot.get("members_unseen")
+            if isinstance(unseen, int) and unseen > 0:
+                # ⚠️ 2026-12-11（评审 P2）：两个子句必须**同时**出现。
+                # 主扫缺口和成分股缺口是两层独立的不全，只报后者等于
+                # 把「名单本身也没取全」悄悄吞掉 —— 而这里是推送里唯一
+                # 的名单缺口披露通道。
+                return (f"（{_cov_c or '板块名单未取全；'}"
+                        f"成分股未取全，{unseen} 个板块未参与排序，"
+                        f"名次仅供参考）")
+            if _cov_c:
+                return (f"（{_cov_c}涨跌榜两端已按全市场排序校准）")
             return "（板块名单未取全，涨跌榜两端已按全市场排序校准）"
         _got_n = meta.get("got")
         if not (isinstance(_got_n, int) and not isinstance(_got_n, bool)

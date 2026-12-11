@@ -6789,7 +6789,6 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
             or (_inner and _page_short(_inner, _total, _pace, len(out)))
         )
         if _need:
-            _gave_up_for_budget = False
             # ⚠️⚠️ 2026-11-23（P1 放大器）：**firecrawl 冷却期内重试毫无意义**。
             # 直连已被 DPI 拦死，代理默认没配，firecrawl 一进冷却，
             # `cj()` 会在 0.0s 内空回（不发任何请求）—— 此时重试 2 次
@@ -6808,7 +6807,6 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                     # ⚠️（2026-11-23 codex P1）这条 `break` 会**跳过 `for...else`**，
                     # 于是"重试用尽"不打印。若不在此处单独记一笔，出口只会看到
                     # `len(out) < _total`，把**预算耗尽**误报成源故障。
-                    _gave_up_for_budget = True
                     log(f"clist({fs}) 第 {pn} 页重试前预算已耗尽"
                         f"（{time.monotonic() - _t0:.1f}s > {budget_s}s），放弃重试"
                         f" —— 这是**预算**不够，不是源坏了", "FEED")
@@ -6821,7 +6819,6 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                 _left_b = (None if budget_s is None
                            else budget_s - (time.monotonic() - _t0))
                 if _left_b is not None and _left_b < _pause + 0.5:
-                    _gave_up_for_budget = True
                     log(f"clist({fs}) 第 {pn} 页重试退避放不下"
                         f"（剩 {_left_b:.1f}s < 退避 {_pause:.0f}s + 一次尝试），"
                         f"放弃重试 —— 这是**预算**不够，不是源坏了", "FEED")
@@ -7041,10 +7038,16 @@ def sector_rows(fs, budget_s=None, max_pn=8):
             if _left_e is not None and _left_e <= 1.0:
                 _stopped_for_budget = True
                 break
+            # ⚠️ 2026-12-11（评审 P2）：`data_left()` 为 None（未设全局
+            # deadline，如手工跑 alert/hot 的 __main__）时**不能**把
+            # `budget_s=None` 传下去 —— 那是无上界（clist 单页最坏
+            # 三链 × 2 主机），正是主扫注释里写死「不能退成 None」的场景。
+            # 与主扫同一回退：退回 60s。
+            _fill_budget = (60.0 if _left_e is None
+                            else max(1.0, float(_left_e)))
             _fill, _ft = clist(fs, SECTOR_FIELDS, pz=100, max_pn=1,
                                fid=_fid, po=_po,
-                               budget_s=(None if _left_e is None
-                                         else max(1.0, float(_left_e))),
+                               budget_s=_fill_budget,
                                with_total=True, quiet=True)
             _fill = [r for r in (_fill or []) if isinstance(r, dict)]
             if not _fill:
@@ -7061,12 +7064,18 @@ def sector_rows(fs, budget_s=None, max_pn=8):
         if _stopped_for_budget:
             log(f"sector_rows({fs}) 缺口补扫止于预算（已并入 {_n_add} 行，"
                 f"端状态 {_ext}）—— 缺口保留原样披露", "FEED")
+        # ⚠️ 2026-12-11（评审 P2）：补扫结果**无条件**留痕 —— 四个方向全
+        # 空回（源故障）时原先一行汇总都没有，页级「重试 2 次仍失败」
+        # 又不带 fid/po，事后无法重建端状态；而 extremes_f3_ok 是用户
+        # 可见文案的直接依据。文案只陈述事实，不宣称未达成的锁定。
+        _ok_ends = [k for k in ("f3_hi", "f3_lo", "f62_out", "f6_hi")
+                    if _ext.get(k)]
+        log(f"sector_rows({fs}) 缺口补扫完成：锁定端={_ok_ends or '无'}"
+            f"（{len(_ok_ends)}/4 方向），新增 {_n_add} 行，"
+            f"并入后 {len(rows)}/{total}", "FEED")
         if _n_add:
             # 补扫后可能反而凑满（缺的正好全在补扫页里）—— 重新判定。
             complete = (total is not None and len(rows) >= total)
-            log(f"sector_rows({fs}) 缺口补扫并入 {_n_add} 行"
-                f"（涨跌端/流出端/成交额头部按服务端排序锁定；"
-                f"主扫 {len(rows)}/{total}，complete={complete}）", "FEED")
     _SECTOR_EXTREMES[fs] = _ext
     rec = (rows, total, complete)
     if rows:

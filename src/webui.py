@@ -2729,7 +2729,9 @@ async function render(){
         <span style="font-size:11px">候选池 ${boards.pool==null?"—":boards.pool} 个板块${
           boards.dedup==null?"":`（去重后 ${boards.dedup}）`}${
           inc?` · ⚠ 板块名单未取全（服务端总数 ${boards.total==null?"?":boards.total}），`+
-              "下面的名次只是在已取到的板块里排的，不代表全市场":""}${
+              (calib
+                ? "涨跌榜两端已按全市场排序校准，算法热点/启动榜仍只在已取到的板块里排序"
+                : "下面的名次只是在已取到的板块里排的，不代表全市场")}${
           unk?" · 板块名单完整度未知（服务端未声明总数），名次可能不覆盖全市场":""}${
           liveDeg?` · ⚠ 当前板块源已降级（${
             live.concept_rows>0
