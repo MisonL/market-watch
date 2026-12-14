@@ -6684,7 +6684,7 @@ _RETRY_BACKOFF = (2.0, 6.0)
 # 测试接缝：tests/ 用 `M._retry_sleep = 桩` 记录退避序列，避免真睡。
 _retry_sleep = time.sleep
 
-def _page_short(_inner, _total, _pace, _n_out):
+def _page_short(_inner, _total, _pace, _n_out, _dup_n=0):
     """这一页是否"比应有的短" —— 服务端漏行的信号。
 
     判据：还没取够 `total`，但本页行数比**已观察到的最大页**还少。
@@ -6704,7 +6704,15 @@ def _page_short(_inner, _total, _pace, _n_out):
             return False
         _rows = _inner["diff"]
         _rows = _rows if isinstance(_rows, list) else list(_rows.values())
-        return (_n_out + len(_rows) < _total) and (len(_rows) < _pace)
+        # ⚠️⚠️ 2026-12-14：**去重丢掉的条数要先加回来再判"短"**。
+        #
+        # 跨页重复（并列排序）会让累计比 total 少 N 条，于是**末页反被误判
+        # 成短页**：实测 495/496 那轮，末页正常返回 96 行（本就只有 96 行），
+        # 但 `399 + 96 = 495 < 496` 且 `96 < _pace(100)` → 判短 → 白重试 2 次。
+        # 重复行是**服务端重复发**的，不是末页少了行 —— 把那 N 条加回来，
+        # 末页就不再"短"，该补的是重复那一页（见 clist 的 _dup_at）。
+        return ((_n_out + len(_rows) + _dup_n < _total)
+                and (len(_rows) < _pace))
     except Exception:
         return False
 
@@ -6741,6 +6749,28 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     # 已观察到的**最大单页行数**。短页判据不能用 `pz` —— 服务端会把它
     # 截到自己的上限（实测 500 -> 100），拿 pz 当基准会把每页都误判成短页。
     _pace = 0
+    # 跨页重复出现在**哪一页**（2026-12-14）。服务端按 `fid` 排序且存在并列值
+    # 时，同一行可能在相邻页各出现一次 —— 去重后名单就永远少一行，而后续页
+    # 已经翻完（按 total 算没有第 6 页），怎么重试都补不回来。
+    _dup_at = None
+    _dup_n = 0          # 去重丢掉多少条（末页"短页"判据要把它加回来）
+
+    def _get_page(pn):
+        """取一页，返回 `_has_data` 结果（可能为空 dict/None）。
+
+        主机轮转留在这一处：原先主扫、重试、补取各抄一份同样的 URL 拼接，
+        三份里改错一份就是"某个分支静默换了端点"（本仓库踩过）。
+        """
+        for host in _https_hosts():
+            d = cj(f"{host}/clist/get?pn={pn}&pz={pz}&po={po}&np=1"
+                   f"&fltt=2&invt=2&fid={fid}&fs={fs}&fields={fields}&ut={UT}")
+            # ⚠️ `_has_data` 只调一次：它会记源分布/标主机死，调两次等于把
+            # 同一次响应记两遍（那会让"来源分布"这类监控失真）。
+            _hd = _has_data(d, "diff")
+            if _hd:
+                return _hd
+        return None
+
     for pn in range(1, max_pn+1):
         # 每页开工前判一次（而不是每次 cj 前）：一页最多 2 次 cj，
         # 判在页边界已足够阻止 70 分钟的累积，且不改变单页的完整语义
@@ -6748,6 +6778,23 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
         if budget_s is not None and time.monotonic() - _t0 > budget_s:
             log(f"clist 总耗时超预算 {budget_s}s（已取 {len(out)} 条，"
                 f"{pn-1} 页）—— 停止翻页，用已拿到的部分", "FEED")
+            break
+        # ⚠️⚠️ 2026-12-14（实盘：每轮都在这里白烧 8s）：**起始偏移已越过
+        # total 的页不存在，别去请求，更别重试**。
+        #
+        # `[实测]` 496 个行业是 5 页（100+100+100+100+96），第 6 页起始偏移
+        # 500 >= 496 —— 服务端必然回空。原实现照发，空包又被判成"这页失败"
+        # 走完 2 次重试（含 2s+6s 退避），每轮每类板块白烧 8s，日志还写成
+        # 「第 6 页重试 2 次仍失败」，读起来像源故障。
+        #
+        # 名单若真缺行，成因是**跨页重复**（并列排序把一行挤了出去），下面
+        # 按 `_dup_at` 定向补取，不是靠打不存在的页。
+        # ⚠️ 页大小要用**实测**的 `_pace`，不是调用方传的 `pz`：服务端会把
+        # pz 截到自己的上限（实测 pz=500 只返 100 行）。拿 pz 算偏移会把
+        # 「还有 554 条没取」误判成"已经翻过去了" —— 直接少取 3 页，
+        # 而且没有任何日志（2026-12-14 自测抓到：pz=500 时停在第 3 页）。
+        _pg = _pace or pz
+        if _total is not None and (pn - 1) * _pg >= _total:
             break
         # ⚠️⚠️ 2026-11-23（P1 静默截断）：**一页失败不等于翻到头了**。
         #
@@ -6770,13 +6817,7 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
         #
         # `total` 未知时无法区分"没有更多页"与"这页失败了"，故只在
         # **一条都没拿到**时重试第一页 —— 拿不到东西没有任何理由不重试。
-        d = None
-        for host in _https_hosts():
-            d = cj(f"{host}/clist/get?pn={pn}&pz={pz}&po={po}&np=1"
-                   f"&fltt=2&invt=2&fid={fid}&fs={fs}&fields={fields}&ut={UT}")
-            if _has_data(d, "diff"):
-                break
-        _inner = _has_data(d, "diff")
+        _inner = _get_page(pn)
         # 何时重试这一页：分三种情况，各有各的理由 ——
         #   ① 空页 + total 已知 + 还没取够 -> 明确是失败，必须重试；
         #   ② 空页 + 一条都没拿到          -> 空手时没有理由不重试；
@@ -6786,7 +6827,8 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
         _need = (
             (not _inner and (not out or (_total is not None
                                          and len(out) < _total)))
-            or (_inner and _page_short(_inner, _total, _pace, len(out)))
+            or (_inner and _page_short(_inner, _total, _pace, len(out),
+                                       _dup_n))
         )
         if _need:
             # ⚠️⚠️ 2026-11-23（P1 放大器）：**firecrawl 冷却期内重试毫无意义**。
@@ -6826,14 +6868,9 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                 _retry_sleep(_pause)
                 _tried += 1
                 _was_empty = not _inner     # 记下这次是空包还是短页，供日志区分
-                d = None
-                for host in _https_hosts():
-                    d = cj(f"{host}/clist/get?pn={pn}&pz={pz}&po={po}&np=1"
-                           f"&fltt=2&invt=2&fid={fid}&fs={fs}&fields={fields}&ut={UT}")
-                    if _has_data(d, "diff"):
-                        break
-                _inner = _has_data(d, "diff")
-                if _inner and not _page_short(_inner, _total, _pace, len(out)):
+                _inner = _get_page(pn)
+                if _inner and not _page_short(_inner, _total, _pace,
+                                              len(out), _dup_n):
                     _what = "空包" if _was_empty else "短页"
                     log(f"clist({fs}) 第 {pn} 页{_what}，重试 "
                         f"{_try+1}/{_PAGE_RETRY} 成功", "FEED")
@@ -6874,6 +6911,10 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
             k = x.get("f12") if isinstance(x, dict) else None
             if isinstance(k, str) and k:
                 if k in _seen:
+                    # 记下重复出现在哪一页：出口靠它定向补取（见下方 _dup_at）
+                    if _dup_at is None:
+                        _dup_at = pn
+                    _dup_n += 1
                     continue
                 _seen.add(k)
             out.append(x)
@@ -6900,6 +6941,47 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     # 头部 100 行，total 声明的是全量），那是**设计内的部分取数**，出口的
     # 「名单不完整」日志会把它误报成故障。补扫的覆盖度由调用方
     # （sector_rows 的 _SECTOR_EXTREMES）自己记账，这里闭嘴。
+    # ⚠️⚠️ 2026-12-14（实盘：495/496 每轮都在）：**跨页重复导致的一行缺口，
+    # 靠重试不存在的下一页永远补不回来** —— 定向补取重复出现的那一页。
+    #
+    # 机制：服务端按 `fid` 排序时存在并列值（大量 f62=0.00 的板块），同一行
+    # 在相邻两次请求里可能落到不同页 —— 于是某页多出一条重复、另一行被挤
+    # 出窗口。去重后 `len(out)` 永远比 `total` 少那几个，而按 total 算又没有
+    # 下一页可翻（496 条 = 5 页），原实现在那里空打 2 次重试。
+    #
+    # 补取同一页通常就命中被挤掉的那行：并列窗口每次请求都可能错开，第二次
+    # 取到的重复集合与第一次不同。只补一次、只补**一页**，且受同一个预算约束
+    # —— 补不出来就照实说缺口，不做更多尝试（这行缺口只影响名次末端）。
+    if (_total is not None and _dup_at is not None and len(out) < _total):
+        _left_d = (None if budget_s is None
+                   else budget_s - (time.monotonic() - _t0))
+        if _left_d is not None and _left_d < 1.5:
+            if not quiet:
+                log(f"clist({fs}) 第 {_dup_at} 页有跨页重复（缺 "
+                    f"{_total - len(out)} 行），但预算只剩 {_left_d:.1f}s，"
+                    f"不补取 —— 缺口按实披露", "FEED")
+        else:
+            _add = 0
+            try:
+                _again = _get_page(_dup_at) or {}
+            except Exception:
+                _again = {}
+            _rows2 = _again.get("diff") if isinstance(_again, dict) else None
+            if isinstance(_rows2, dict):
+                _rows2 = list(_rows2.values())
+            for x in (_rows2 or []):
+                k = x.get("f12") if isinstance(x, dict) else None
+                if isinstance(k, str) and k:
+                    if k in _seen:
+                        continue
+                    _seen.add(k)
+                out.append(x)
+                _add += 1
+            if not quiet:
+                log(f"clist({fs}) 第 {_dup_at} 页跨页重复（并列排序把 "
+                    f"{_total - len(out)} 行挤出窗口），定向补取新增 {_add} 行"
+                    f" —— 现为 {len(out)}/{_total}", "FEED")
+
     if not quiet:
         if not out:
             log(f"clist({fs}) **完全取不到**（0 条）—— 本轮板块列表整段缺失，"

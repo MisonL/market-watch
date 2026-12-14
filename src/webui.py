@@ -86,6 +86,14 @@ while True:
          HIST_DIR, STATE_DIR, LOGS_DIR, MAIN_ROOT) = _p
         break
     time.sleep(30)
+
+# 运行形态判据（launchd 主机 / 容器）—— 与 selfcheck 共用同一份实现，
+# 不在这里再抄一遍（见 paths.in_container 的注释）。`_import_paths()` 已经在
+# 上面证明 paths 可导入，这里直接引用即可。
+from paths import (in_container, scheduler_pid,  # noqa: E402
+                   scheduler_alive)
+_IN_CONTAINER = in_container()
+
 HOST = os.environ.get("MW_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MW_PORT", "8787"))
 
@@ -632,6 +640,9 @@ class LaunchdJob(TypedDict, total=False):
     sched: str | None
     sched_warn: bool
     designed_rc: list[int]
+    # 容器部署里没有 launchd —— 这条是「该字段在此形态下不适用」的显式标记
+    # （2026-12-14：不做标记就会被渲染成"未加载"的红色故障）。
+    applicable: bool
 
 
 class LogRow(TypedDict):
@@ -814,14 +825,34 @@ def _fold(rows):
 
 
 def launchd_info():
-    """读 launchctl print 的权威字段。实测 0.04s，加 15s 缓存稳妥。"""
+    """读 launchctl print 的权威字段。实测 0.04s，加 15s 缓存稳妥。
+
+    ⚠️⚠️ 2026-12-14（实盘）：**容器部署里没有 launchd**。生产已迁到
+    81.4 的容器（调度交给 scheduler.py），7 个 label 一个都 print 不出来，
+    于是本函数返回的全是 `loaded: False` —— 面板「总体状态」把 7 格
+    全画成红色的「未加载 / —」，而生产每 5 分钟准时在跑。
+
+    更糟的是它把**两种完全相反的情况画成同一屏**：
+      · 容器部署（环境不适用，程序健康）
+      · 真的没人调度（一行推送都不会发）
+    这正是 selfcheck 在 2026-11-18 用 `state/scheduler.pid` 修过的同一个坑，
+    面板这边一直没跟上。
+
+    修法：每条带 `applicable`；容器里为 False 且**不探测**（launchctl 本来就
+    不存在，白跑 7 次），调用方据此改走 `scheduler_info()` 的口径。
+    """
     def _get():
         out = {}
         for label in JOBS:
             info: LaunchdJob = {"label": label, "loaded": False, "runs": None,
                                 "last_exit": None, "state": None, "sched": None,
                                 "sched_warn": False,
+                                "applicable": not _IN_CONTAINER,
                                 "designed_rc": sorted(_DESIGNED_RC.get(label, ()))}
+            if _IN_CONTAINER:
+                # 没有 launchd 可问 —— 如实标记"不适用"，不伪装成未加载。
+                out[label] = info
+                continue
             try:
                 r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
                                    capture_output=True, text=True, timeout=10)
@@ -864,6 +895,26 @@ def launchd_info():
             out[label] = info
         return out
     return _cached("launchd", 15, _get)
+
+
+def scheduler_info():
+    """谁在调度 —— 面板「总体状态」该看的那一行。
+
+    两种形态，判据都来自 paths（同一份真值，不在这里抄）：
+      · `launchd`   —— Mac / 冷备机，7 个 plist 由 launchd 拉起
+      · `container` —— 容器里跑 scheduler.py（生产）
+
+    `alive` 为 None 表示该形态下不适用：launchd 模式里本来就没有
+    scheduler 进程，把 None 渲染成"挂了"是同一类读数错。
+
+    容器模式下 `alive` 才是有意义的那个布尔：
+      · True  —— 有人调度，采集/推送会照常触发
+      · False —— **真的没人调度**，一行推送都不会发（这才是红色）
+    """
+    if not _IN_CONTAINER:
+        return {"mode": "launchd", "pid": None, "alive": None}
+    return {"mode": "container", "pid": scheduler_pid(),
+            "alive": scheduler_alive()}
 
 
 def _collect_fresh_limit():
@@ -2095,6 +2146,9 @@ def api(path, q):
             # 从未使用过 `sum.dir` —— 属自相矛盾。要排查时看 `webui.out`
             # 的启动行（那里有「数据目录: …」），不需要对外暴露。
             "launchd": list(lc.values()),
+            # 「谁在调度」：容器里 launchd 段恒为 applicable=False，
+            # 真正该看的是这一项（见 scheduler_info 的注释）。
+            "scheduler": scheduler_info(),
             "health": collect_health(),
             "rate": rate_info(),
             # 当日行情来源分布（2026-12-01）：`_source_bump` 一直在写
@@ -2202,7 +2256,8 @@ def api(path, q):
                 _f["rows_truncated"] = len(_rs) - _CAP
         return _resp
     if path == "/api/launchd":
-        return {"jobs": list(launchd_info().values())}
+        return {"jobs": list(launchd_info().values()),
+                "scheduler": scheduler_info()}
     if path == "/api/analyze_health":
         # analyze 链路健康度：与 collect 心跳分开看。
         # collect 只管采集，analyze 才是推送链路 —— 二者会独立失效
@@ -2584,6 +2639,18 @@ async function render(){
 
   /* ---- 1. 总体状态 ---- */
   h += `<h2>总体状态</h2><div class="card"><div class="grid">`;
+  /* ⚠️⚠️ 2026-12-14：**容器部署里没有 launchd**，先看谁在调度。
+     原先这里无条件遍历 lc.jobs，容器里 7 个 label 一个都 print 不出来，
+     于是生产每 5 分钟准时跑、面板却把 7 格全画成红色的「未加载 / —」。
+     同一个坑 selfcheck 2026-11-18 用 scheduler.pid 修过，面板没跟上。 */
+  const sched = sum.scheduler || {};
+  if(sched.mode === "container"){
+    const alive = sched.alive === true;
+    h += `<div class="kv">容器调度（scheduler.py）
+      <b>${alive? "在跑" : "未在运行"}
+      <span class="badge ${alive?"b-ok":"b-err"}">${alive? "alive" : "dead"}</span></b>
+      <span style="font-size:11px">${sched.pid? "pid "+sched.pid : "无 pid 文件"}${alive? "" : " —— 没有任何东西会触发采集与推送"}</span></div>`;
+  } else {
   for(const j of lc.jobs){
     /* ⚠️ 设计内的非零退出（webui 的 os._exit(3) 自重启、selfcheck 的 rc=1
        结论）原先**一律显示成红色 b-err** —— 面板长期挂着一个"故障"标记，
@@ -2595,6 +2662,7 @@ async function render(){
       <span class="badge ${cls}">${j.loaded? ("exit "+j.last_exit+(designed?"（设计内）":"")) : "—"}</span>
       ${j.sched? `<span class="badge ${j.sched_warn?"b-warn":"b-muted"}">${esc(j.sched)}${j.sched_warn?" ⚠ runs=0":""}</span>`:""}</b>
       <span style="font-size:11px">${esc(j.state||"")}</span></div>`;
+  }
   }
   /* ---- 1b. 数据源完整度（2026-11-27 加）----------------------------
      为什么单独占一张卡、还要变红：

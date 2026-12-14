@@ -262,3 +262,70 @@ def p_hist(name):
 # 定时任务核对全部指向不存在的 label（`launchctl print` 查不到 → 假红）。
 # 新用户按 README 设 `MW_LAUNCHD_PREFIX` 即可。
 LAUNCHD_PREFIX = os.environ.get("MW_LAUNCHD_PREFIX", "com.mison.market")
+
+
+# ---------- 运行形态：这轮到底是谁在调度 ----------
+#
+# 2026-12-14：容器部署（81.4 上的 market-watch）成了**生产**，Mac 退为冷备。
+# 而面板的「总体状态」仍按 launchd 口径渲染：容器里没有 launchd，7 个 label
+# 一个都 print 不出来，于是 7 格全部显示「未加载」+ 红色 b-missed ——
+# 生产明明每 5 分钟准时跑，面板却说全都没加载。这是**读数错**，不是故障。
+#
+# 反过来更要命：如果哪天容器里 scheduler.py 真的没起来，面板上看到的
+# 仍然是同一排「未加载」，没人能从这一屏分辨"环境不适用"和"真的没人调度"。
+#
+# 所以把「谁在调度」收敛成本模块的两个事实，webui 与 selfcheck 共用同一份
+# 判据 —— 同一真值抄三份是本仓库反复踩过的坑（见 LAUNCHD_PREFIX 的注释）。
+def in_container(environ=None):
+    """是否运行在容器里（无 launchd，调度交给 scheduler.py）。
+
+    `MW_CONTAINER=1` 由镜像写死（见 Dockerfile），另外认 docker/podman 的
+    运行时标记文件 —— 派生镜像不设 ENV 时也能认出来。
+    """
+    _env = os.environ if environ is None else environ
+    if _env.get("MW_CONTAINER") == "1":
+        return True
+    return bool(os.path.exists("/.dockerenv")
+                or os.path.exists("/run/.containerenv"))
+
+
+def scheduler_pid():
+    """容器调度器声明的 PID（读 state/scheduler.pid）；读不到返回 None。
+
+    ⚠️ 只读文件，**不探活** —— 探活见 `scheduler_alive()`。分开是因为面板
+    要同时显示「声明了哪个 pid」和「它还活着吗」，这是两条不同的信息。
+    """
+    try:
+        with open(os.path.join(STATE_DIR, "scheduler.pid"),
+                  encoding="utf-8") as f:
+            _pid = int((f.read() or "").strip())
+        return _pid if _pid > 0 else None
+    except Exception:
+        return None
+
+
+def scheduler_alive():
+    """容器调度器是否在跑。
+
+    ⚠️ 不用 `pgrep -f src/scheduler.py`：`python:3.12-slim` **不含 procps**，
+    容器里 `pgrep: not found`，判据会恒假（selfcheck 2026-11-18 踩过）。
+    PID 文件 + `kill(pid, 0)` 不依赖任何外部命令；Linux 上再核一次
+    `/proc/<pid>/cmdline`，防 PID 被无关进程复用后误判成活。
+    """
+    pid = scheduler_pid()
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)               # 只探活，不发信号
+    except PermissionError:
+        return True                   # 存在但属于别人 —— 仍是"有进程"
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as c:
+            return b"scheduler.py" in c.read()
+    except FileNotFoundError:
+        return False                  # Linux 上 PID 不存在
+    except OSError:
+        return True                   # 无 /proc（macOS）→ kill(0) 成功即算活
+
