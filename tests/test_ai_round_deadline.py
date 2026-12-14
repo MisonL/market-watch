@@ -54,9 +54,13 @@ with patch.object(A.M, "claude_bin", return_value=("/bin/true", None)), \
             assert json.load(f).get("until", 0) <= time.time(), "我方预算耗尽被误记为通道熔断"
 
 # 真正运行看门狗：即使不断输出，也必须终止，且保留已读内容。
+# ⚠️ total_limit 从 0.5s 提到 3s（2026-12-14）：宿主机 load≈635（多会话
+# 并发）时，子解释器**启动本身**就超过 0.5s，还没打印就被闸门掐掉，
+# stdout 为空 → 假红（实测 rc=-15、err 只有闸门行）。3s 给启动留余量，
+# 仍远短于子进程自然结束要的 10s，闸门与「保留已读内容」的断言不变。
 code = "import time\nfor i in range(100):\n print('正文'+str(i), flush=True)\n time.sleep(.1)"
 rc, out, err, timed = A.M.run_with_idle_watchdog(
-    [sys.executable, "-u", "-c", code], total_limit=.5, first_byte_limit=5,
+    [sys.executable, "-u", "-c", code], total_limit=3.0, first_byte_limit=5,
     idle_limit=5)
 assert timed and "正文" in out and "[total-limit-gate " in err, (rc, out, err, timed)
 assert _PROD_BUDGET_DEFAULT == 240, f"生产默认预算应为240，实际 {_PROD_BUDGET_DEFAULT!r}"

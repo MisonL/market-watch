@@ -542,6 +542,29 @@ def _empty_cache_verdict(warm_payload):
     return "fresh"
 
 
+def _members_cache_action(verdict, empty_verdict):
+    """[成分股缓存] 段动作：red / info / unverified / warn / ok。
+
+    把两个判据结果（`_members_freshness_verdict` + 空缓存的
+    `_empty_cache_verdict`）到段落严重度的映射单独成函数，供
+    [成分股缓存判据] 用构造值验证 —— **没有这一步，段落分支改坏了
+    也不会变红**：沙箱的缓存快照总是新鲜，「空缓存 + 有预热记录」与
+    「超过 TTL+1 天仍未重拉」两种形态都造不出来（2026-12-14 补齐
+    段级零覆盖，与判据级判别力分开）。
+    """
+    if verdict == "empty":
+        if empty_verdict == "fault":
+            return "red"
+        if empty_verdict == "unprovisioned":
+            return "info"
+        return "unverified"
+    if verdict == "dead":
+        return "red"
+    if verdict == "partial":
+        return "warn"
+    return "ok"
+
+
 def _warm_status_payload():
     """读预热任务状态文件。三种结果可区分：
 
@@ -766,6 +789,23 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
         return ("ok", f"上次运行 {_age / 3600:.1f}h 前在非交易日跳过"
                       f"（缓存仍新鲜）")
     return ("ok", f"上次完整预热 {_age / 3600:.1f}h 前成功")
+
+
+def _warm_status_action(state):
+    """[预热任务] 段动作：ok / info / red / unverified。
+
+    `_warm_status_verdict` 的 state → 段落严重度映射单独成函数，供
+    [预热任务判据] 用构造值验证 —— 沙箱的 warm 状态恒为健康快照，
+    skip（无代理部署形态）与 fail（rc≠0 / 停跑）都造不出来；映射写反
+    （skip→red 假红、fail→ok 静默）只有靠构造值比对才看得见。
+    """
+    if state == "skip":
+        return "info"
+    if state == "fail":
+        return "red"
+    if state == "ok":
+        return "ok"
+    return "unverified"
 
 
 def _proxy_job_verdict(configured, loaded, alive):
@@ -8417,32 +8457,36 @@ def _main(ok_all):
                          if _newest_mtime is not None else None)
         _mfv = _members_freshness_verdict(
             len(_mfs), len(_exp), _newest_age, _mem_ttl, _td_since_mem)
-        if _mfv == "empty":
-            # 空缓存 + 有预热完成记录 = 预热从未成功或目录被清：热点榜只能
-            # 按子集运行。这是**可行动**的维护故障，置红（rc=1 → webhook）。
-            # 无完成记录（容器/全新部署首轮，warm 还没跑完）→ 未验证；
-            # 本部署无代理（warm 只走代理，跑不了）→ ℹ️ 部署形态。
-            # 见 `_empty_cache_verdict`。
-            _ecv = _empty_cache_verdict(_warm_status_payload())
-            if _ecv == "fault":
+        _ecv = (_empty_cache_verdict(_warm_status_payload())
+                if _mfv == "empty" else None)
+        _mact = _members_cache_action(_mfv, _ecv)
+        if _mact == "red":
+            # 两种可行动故障：空缓存（+ 有预热完成记录）与超过
+            # TTL+1 天仍未重拉。文案分开，便于归因。
+            if _mfv == "empty":
                 print("  ❌ 成分股缓存为空 —— 热点榜会以子集运行；"
                       "跑 `python3 tools/warm_members.py` 预热")
-                ok_all = False
-            elif _ecv == "unprovisioned":
-                print("  ℹ️  成分股缓存为空：本部署未配置代理，预热只走代理"
-                      "无法运行 —— 热点榜以子集运行（部署形态，非故障；"
-                      "配好代理后自动预热）")
+            elif _mfv == "dead":
+                print(f"  ❌ 成分股缓存最新一份已是 {_newest_age / 86400:.1f} 天"
+                      f"（> TTL {_mem_ttl / 86400:.0f} 天 + 1 天宽限）—— "
+                      f"连 TTL 到期重拉都没发生，预热任务实际失效；"
+                      f"跑 `python3 tools/warm_members.py`")
             else:
-                _unverified[0] += 1
-                print("  ⚠️  成分股缓存为空，但预热任务尚无完成记录"
-                      "（首次部署/首轮预热尚未跑完）—— 本项未验证")
-        elif _mfv == "dead":
-            print(f"  ❌ 成分股缓存最新一份已是 {_newest_age / 86400:.1f} 天"
-                  f"（> TTL {_mem_ttl / 86400:.0f} 天 + 1 天宽限）—— "
-                  f"连 TTL 到期重拉都没发生，预热任务实际失效；"
-                  f"跑 `python3 tools/warm_members.py`")
+                # 动作映射只对 empty/fault 与 dead 返回 red；走到这里
+                # 说明映射被改出了第三种 red 来源而文案没跟上。
+                print(f"  ❌ 成分股缓存出现未知故障态（verdict="
+                      f"{_mfv!r}）—— 判据/动作映射不一致，按故障处理")
             ok_all = False
-        elif _mfv == "partial":
+        elif _mact == "info":
+            print("  ℹ️  成分股缓存为空：本部署未配置代理，预热只走代理"
+                  "无法运行 —— 热点榜以子集运行（部署形态，非故障；"
+                  "配好代理后自动预热）")
+        elif _mact == "unverified":
+            # 空缓存 + 无完成记录：容器/全新部署首轮（warm 还没跑完）。
+            _unverified[0] += 1
+            print("  ⚠️  成分股缓存为空，但预热任务尚无完成记录"
+                  "（首次部署/首轮预热尚未跑完）—— 本项未验证")
+        elif _mact == "warn":
             _unverified[0] += 1
             print(f"  ⚠️  成分股缓存 {len(_exp)}/{len(_mfs)} 已过期"
                   f"（>{_mem_ttl / 86400:.0f} 天，本项未验证）—— "
@@ -8502,27 +8546,70 @@ def _main(ok_all):
             if _mwgot != _mwexp:
                 _mv_bad.append(
                     f"空缓存归因 {_mwp!r}: 得 {_mwgot!r}，期望 {_mwexp!r}")
+        # 段动作映射（2026-12-14 段级零覆盖补齐）：判据 → 段落严重度
+        # 写反时（空缓存故障不置红、dead 静默成 ✅、无代理部署形态假红）
+        # 必须变红 —— 判据纯函数用例本身看不出这一层。
+        # ⚠️ 标签文字与 selfcheck_mutation.py 的 must_contain 是两处字面量，
+# 改名时两处一起改（否则变异体会被记成「锚点过期/漏网」）。
+        _mav_cases = (
+                ("空缓存+有预热记录未置红", ("empty", "fault"), "red"),
+                ("无代理部署形态未放行", ("empty", "unprovisioned"), "info"),
+                ("首轮空缓存未计未验证", ("empty", "fresh"), "unverified"),
+                ("未知归因回退未计未验证", ("empty", None), "unverified"),
+                ("超过宽限仍重拉未置红", ("dead", None), "red"),
+                ("过半过期未提示", ("partial", None), "warn"),
+                ("健康缓存未报成功", ("ok", None), "ok"),
+                ("未知判据回退未报成功", ("bogus", None), "ok"))
+        for _mav_n, _mav, _mav_exp in _mav_cases:
+            _magot = _members_cache_action(*_mav)
+            if _magot != _mav_exp:
+                _mv_bad.append(
+                    f"成分股缓存段动作错: {_mav_n} —— 得 {_magot!r}，"
+                    f"期望 {_mav_exp!r}")
         # 接线断言：判据必须真的接进 [成分股缓存]（判据在、调用没接上
-        # 的话上面用例全绿而生产仍按老规则报）。AST 找调用点。
+        # 的话上面用例全绿而生产仍按老规则报）。AST 找**段落里的赋值**：
+        # 全局 Call 计数会把自检自己的调用也算进去，段落调用被删仍可能
+        # ≥2（2026-12-14 复评 P3，三处既有检查一并收紧）。
         try:
             import ast as _ast_mv
             _mv_src = open(os.path.abspath(__file__), encoding="utf-8").read()
-            _mv_calls = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
-                         if isinstance(n, _ast_mv.Call)
-                         and isinstance(n.func, _ast_mv.Name)
-                         and n.func.id == "_members_freshness_verdict"]
-            if len(_mv_calls) < 2:
+            _mv_assigns = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
+                           if isinstance(n, _ast_mv.Assign)
+                           and isinstance(n.value, _ast_mv.Call)
+                           and isinstance(n.value.func, _ast_mv.Name)
+                           and n.value.func.id == "_members_freshness_verdict"
+                           and any(isinstance(t, _ast_mv.Name)
+                                   and t.id == "_mfv" for t in n.targets)]
+            if not _mv_assigns:
                 _mv_bad.append(
-                    f"源码里 `_members_freshness_verdict` 的调用点只有 "
-                    f"{len(_mv_calls)} 处 —— 判据没接进 [成分股缓存]")
-            _mw_calls = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
-                         if isinstance(n, _ast_mv.Call)
-                         and isinstance(n.func, _ast_mv.Name)
-                         and n.func.id == "_empty_cache_verdict"]
-            if len(_mw_calls) < 2:
+                    "源码里找不到 `_mfv = _members_freshness_verdict(...)` "
+                    "—— 判据没接进 [成分股缓存]")
+            _ecv_assigns = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
+                            if isinstance(n, _ast_mv.Assign)
+                            and any(isinstance(t, _ast_mv.Name)
+                                    and t.id == "_ecv" for t in n.targets)
+                            and any(isinstance(c, _ast_mv.Call)
+                                    and isinstance(c.func, _ast_mv.Name)
+                                    and c.func.id == "_empty_cache_verdict"
+                                    for c in _ast_mv.walk(n.value))]
+            if not _ecv_assigns:
                 _mv_bad.append(
-                    f"源码里 `_empty_cache_verdict` 的调用点只有 "
-                    f"{len(_mw_calls)} 处 —— 空缓存归因没接进 [成分股缓存]")
+                    "源码里找不到 `_ecv = …_empty_cache_verdict(…)` —— "
+                    "空缓存归因没接进 [成分股缓存]")
+            # 段级接线：找赋值 `_mact = _members_cache_action(...)` —— 全局
+            # Call 计数会把自检自己的调用也算进去，段落调用被删仍可能
+            # ≥2（2026-12-14 复评 P3）。
+            _ma_assigns = [n for n in _ast_mv.walk(_ast_mv.parse(_mv_src))
+                           if isinstance(n, _ast_mv.Assign)
+                           and isinstance(n.value, _ast_mv.Call)
+                           and isinstance(n.value.func, _ast_mv.Name)
+                           and n.value.func.id == "_members_cache_action"
+                           and any(isinstance(t, _ast_mv.Name)
+                                   and t.id == "_mact" for t in n.targets)]
+            if not _ma_assigns:
+                _mv_bad.append(
+                    "源码里找不到 `_mact = _members_cache_action(...)` —— "
+                    "段动作映射没接进 [成分股缓存]")
         except Exception as _emv:
             _mv_bad.append(f"接线断言无法解析自身源码: {_emv}")
         if _mv_bad:
@@ -8532,7 +8619,7 @@ def _main(ok_all):
         else:
             print(f"  ✅ {len(_mv_cases)} 种构造值判定正确"
                   f"（锯齿/TTL 宽限/长假/空/脏数据）+ 空缓存归因 7 例 "
-                  f"+ 接线在位")
+                  f"+ 段动作 {len(_mav_cases)} 例 + 接线在位")
     except Exception as _e_mv:
         _unverified[0] += 1
         print(f"  ❌ 成分股缓存判据自检异常（本项未生效）: "
@@ -8554,12 +8641,13 @@ def _main(ok_all):
         _wst_state, _wst_msg = _warm_status_verdict(
             _wst_payload, trading_days_elapsed=_wst_tde,
             members_present=_members_cache_present())
-        if _wst_state == "ok":
+        _wact = _warm_status_action(_wst_state)
+        if _wact == "ok":
             print(f"  ✅ {_wst_msg}")
-        elif _wst_state == "skip":
+        elif _wact == "info":
             # 部署形态（未配置代理 → warm 必然跑不了）：ℹ️，不计未验证。
             print(f"  ℹ️  {_wst_msg}")
-        elif _wst_state == "fail":
+        elif _wact == "red":
             print(f"  ❌ {_wst_msg}")
             ok_all = False
         else:
@@ -8633,19 +8721,56 @@ def _main(ok_all):
                 members_present=_wmp)
             if _wgot != _wexp:
                 _wv_bad.append(f"{_wn}: 得 {_wgot!r}，期望 {_wexp!r}")
+        # 段动作映射（2026-12-14 段级零覆盖补齐）：state → 段落严重度
+        # 写反时（skip 假红、fail 静默成 ✅、unverified 不计）必须变红。
+        # ⚠️ 标签文字与 selfcheck_mutation.py 的 must_contain 是两处字面量，
+        # 改名时两处一起改（否则变异体会被记成「锚点过期/漏网」）。
+        _wav_cases = (
+                ("健康未报成功", "ok", "ok"),
+                ("无代理部署形态未放行", "skip", "info"),
+                ("rc 失败/停跑未置红", "fail", "red"),
+                ("未验证未计数", "unverified", "unverified"),
+                ("未知状态回退未计未验证", "bogus", "unverified"))
+        for _wav_n, _wav, _wav_exp in _wav_cases:
+            _wagot = _warm_status_action(_wav)
+            if _wagot != _wav_exp:
+                _wv_bad.append(
+                    f"预热任务段动作错: {_wav_n} —— 得 {_wagot!r}，"
+                    f"期望 {_wav_exp!r}")
         # 接线断言：判据必须真的接进 [预热任务]（判据在、调用没接上，
-        # 上面用例全绿而生产仍按老规则报）。AST 找调用点。
+        # 上面用例全绿而生产仍按老规则报）。AST 找**段落里的解包赋值**
+        # `_wst_state, _wst_msg = _warm_status_verdict(...)`，而不是全局
+        # Call 计数（理由同 [成分股缓存]，2026-12-14 复评 P3）。
         try:
             import ast as _ast_wv
             _wv_src = open(os.path.abspath(__file__), encoding="utf-8").read()
-            _wv_calls = [n for n in _ast_wv.walk(_ast_wv.parse(_wv_src))
-                         if isinstance(n, _ast_wv.Call)
-                         and isinstance(n.func, _ast_wv.Name)
-                         and n.func.id == "_warm_status_verdict"]
-            if len(_wv_calls) < 2:
+            _wv_assigns = [n for n in _ast_wv.walk(_ast_wv.parse(_wv_src))
+                           if isinstance(n, _ast_wv.Assign)
+                           and isinstance(n.value, _ast_wv.Call)
+                           and isinstance(n.value.func, _ast_wv.Name)
+                           and n.value.func.id == "_warm_status_verdict"
+                           and any(isinstance(t, _ast_wv.Tuple)
+                                   and any(isinstance(e, _ast_wv.Name)
+                                           and e.id == "_wst_state"
+                                           for e in t.elts)
+                                   for t in n.targets)]
+            if not _wv_assigns:
                 _wv_bad.append(
-                    f"源码里 `_warm_status_verdict` 的调用点只有 "
-                    f"{len(_wv_calls)} 处 —— 判据没接进 [预热任务]")
+                    "源码里找不到 `_wst_state, _wst_msg = "
+                    "_warm_status_verdict(...)` —— 判据没接进 [预热任务]")
+            # 段级接线：找赋值 `_wact = _warm_status_action(...)`（理由同
+            # [成分股缓存] 的段级接线，2026-12-14 复评 P3）。
+            _wa_assigns = [n for n in _ast_wv.walk(_ast_wv.parse(_wv_src))
+                           if isinstance(n, _ast_wv.Assign)
+                           and isinstance(n.value, _ast_wv.Call)
+                           and isinstance(n.value.func, _ast_wv.Name)
+                           and n.value.func.id == "_warm_status_action"
+                           and any(isinstance(t, _ast_wv.Name)
+                                   and t.id == "_wact" for t in n.targets)]
+            if not _wa_assigns:
+                _wv_bad.append(
+                    "源码里找不到 `_wact = _warm_status_action(...)` —— "
+                    "段动作映射没接进 [预热任务]")
         except Exception as _ewv:
             _wv_bad.append(f"接线断言无法解析自身源码: {_ewv}")
         if _wv_bad:
@@ -8654,7 +8779,8 @@ def _main(ok_all):
             ok_all = False
         else:
             print(f"  ✅ {len(_wv_cases)} 种构造值判定正确"
-                  f"（rc/停跑/长假/脏数据/无代理部署形态）+ 接线在位")
+                  f"（rc/停跑/长假/脏数据/无代理部署形态）+ 段动作 "
+                  f"{len(_wav_cases)} 例 + 接线在位")
     except Exception as _e_wv:
         _unverified[0] += 1
         print(f"  ❌ 预热任务判据自检异常（本项未生效）: "

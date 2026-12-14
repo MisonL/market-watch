@@ -5044,6 +5044,55 @@ MUTANTS = [
      "容器首日与每日 rc=1 并推假告警（warm 只走代理，是部署形态不是故障）",
      "预热任务判据错: 未配置代理且从未预热"),
 
+    # --- 段级零覆盖补齐（2026-12-14，P3 遗留）---
+    # 上两条与 [预热任务]/[成分股缓存] 判据块只钉**纯函数**；段落里
+    # 「判据结果 → ❌/⚠️/ℹ️/✅ 与 rc」的映射是另一层，沙箱永远只跑
+    # 健康分支，映射写反不会变红（v6/v8 覆盖报告里两段零覆盖）。
+    # 修法：映射抽成 `_members_cache_action` / `_warm_status_action`，
+    # 自检里加构造值段动作块，本组变异体即有射程。
+    ("members-cache-action-empty-fault-warn",
+     "selfcheck.py",
+     '    if verdict == "empty":\n'
+     '        if empty_verdict == "fault":\n'
+     '            return "red"',
+     '    if verdict == "empty":\n'
+     '        if empty_verdict == "fault":\n'
+     '            return "warn"   # 注入：空缓存+有预热记录也不置红',
+     "[成分股缓存] 段动作映射失效 → 缓存为空且**有预热完成记录**"
+     "（warm 假成功/目录被清）只报 ⚠️，热点榜以子集运行而自检 rc=0，"
+     "每日告警静默",
+     "成分股缓存段动作错: 空缓存+有预热记录未置红"),
+
+    ("members-cache-action-dead-warn",
+     "selfcheck.py",
+     '    if verdict == "dead":\n'
+     '        return "red"',
+     '    if verdict == "dead":\n'
+     '        return "warn"   # 注入：维护失效不再置红',
+     "[成分股缓存] dead 分支降到 ⚠️ → 超过 TTL+1 天仍未重拉（预热真"
+     "失效）时自检 rc=0，缓存吃完 TTL 后热点榜静默退化为子集",
+     "成分股缓存段动作错: 超过宽限仍重拉未置红"),
+
+    ("warm-status-action-skip-red",
+     "selfcheck.py",
+     '    if state == "skip":\n'
+     '        return "info"',
+     '    if state == "skip":\n'
+     '        return "red"   # 注入：无代理部署形态不再放行',
+     "[预热任务] 段动作映射失效 → 容器/无代理部署（warm 只走代理，"
+     "必然 rc=2）被判成故障，首日与每日 rc=1 并推假告警",
+     "预热任务段动作错: 无代理部署形态未放行"),
+
+    ("warm-status-action-fail-ok",
+     "selfcheck.py",
+     '    if state == "fail":\n'
+     '        return "red"',
+     '    if state == "fail":\n'
+     '        return "ok"   # 注入：rc≠0/停跑不再置红',
+     "[预热任务] fail 映射被吞 → 上次预热 rc≠0、或停跑超 48h 且期间"
+     "有交易日，自检仍报 ✅，预热长期失效无人知晓",
+     "预热任务段动作错: rc 失败/停跑未置红"),
+
     # --- 占位剔除余段头（2026-11-20，实推缺陷）---
     # 生产 5 条推送里出现过光秃秃的 `**热点**` 段头、下面空无一字。
     # 判据在 selfcheck 的 [占位剔除余段头]（删得掉 + 不误伤 两头都测）。
