@@ -34,6 +34,10 @@ conf/plan.md
 # 看到的是**上一次本机失败**的内容，我据此误判成 CI 刚红的。
 tests/*.log
 
+# run_all.sh 的互斥锁目录（目录内是 pid 文件）：正常跑完会删，
+# 被中断时残留，不该随 `git add -A` 进公开仓库。
+tests/.run_all.lock/
+
 # CI 产物下载目录（gh run download）—— 上次忘了加，误提交了 py3.13 的失败日志
 test-output-*/
 

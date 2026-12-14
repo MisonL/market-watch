@@ -879,7 +879,11 @@ def analyze(top=8):
     # analyze 入口 —— 原先把截止时刻定在 fetch_sectors 之前，补扫花掉的
     # 墙钟直接从 members 的 40s 里扣，「补扫只花富余、members 永远拿得到
     # 40s」的承诺并不成立。补扫已延后到两段主扫之后（fetch_sectors 内），
-    # 这里再起表，members 才真正拿到完整的 40s（仍被全局剩余钳制）。
+    # 这里再起表（仍被全局剩余钳制）。
+    # ⚠️ 2026-12-14：补扫地板由 40s 降到 `marketlib._FILL_RESERVE_S`(8s)
+    # 后，补扫可以把全局剩余压到 8s 附近再交棒，慢轮 members 实际可能只
+    # 拿到 ~8s —— 这是明知的取舍（补扫是单页、members 最坏仍按
+    # `data_cap` 如实降级披露），不是「members 保证 40s」。
     _mem_deadline[0] = time.time() + M.data_cap(MEMBERS_BUDGET, "members")
     rows=[]
     # 新浪降级行的单独池：只有当日涨跌幅/成交额，缺 f24/f62/f184/家数。

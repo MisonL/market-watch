@@ -75,8 +75,10 @@ class _Harness:
         self._budget_seq = (list(budget_left)
                             if isinstance(budget_left, (list, tuple))
                             else None)
-        # 第一个补扫请求之后把全局剩余打到 41s（验证「逐方向检查」用）。
+        # 第一个补扫请求之后把全局剩余打到 drop_to 秒（验证「逐方向检查」用；
+        # 只有显式打开 drop_budget_after_first_fill 的用例才需要设它）。
         self.drop_budget_after_first_fill = False
+        self.drop_to = 0.0
 
     def __enter__(self):
         M.sector_round_reset()
@@ -112,7 +114,7 @@ class _Harness:
             self.fill_events.append((fs, fid, po))
         if self.drop_budget_after_first_fill and not (fid == "f62" and po == 1):
             self.drop_budget_after_first_fill = False
-            self.budget_left = 41.0
+            self.budget_left = self.drop_to
         if fid == "f62" and po == 1:
             # 主扫
             if self.fail_pn is not None and pn >= self.fail_pn:
@@ -202,32 +204,104 @@ check(not _extra3, f"预算耗尽仍发补扫：{_extra3}")
 check(any("补扫止于预算" in s for s in h.logs),
       f"预算止步没有留痕：{h.logs}")
 
-# ---------- ③b富余不足预留 -> 不补扫（复审 P2-3/P2-4）----------
-# 补扫之后同一轮里 members 还要完整的 40s；只在「剩余 > 40s 预留」时补扫。
-# 剩 41s：每方向最多 1s < 2s 最小可用值 -> 必须止步。
-with _Harness(fail_pn=FAIL_PN, budget_left=41.0) as h:
+# ---------- ③b富余不足地板 -> 不补扫（2026-12-14 地板 40s->8s）----------
+# 补扫只花「剩余 − 8s」的富余；剩 8s 触发地板止步。40s 旧地板在 12-14
+# 生产上把「主扫吃 ~100s、剩 8~19s」的轮次全部挡死 —— 那正是数据已到
+# 1064~1070/1072 却仍报「名次不完整」的原因。
+with _Harness(fail_pn=FAIL_PN, budget_left=8.0) as h:
     M.sector_rows("m:90+t:3", budget_s=180)
 _extra3b = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
-check(not _extra3b,
-      f"剩余 41s 仍补扫 —— 会把 members 的 40s 挤掉：{_extra3b}")
+check(not _extra3b, f"剩余 8s 仍补扫 —— 会吃穿地板：{_extra3b}")
 check(any("补扫止于预算" in s for s in h.logs),
-      f"预留止步没有留痕：{h.logs}")
+      f"地板止步没有留痕：{h.logs}")
 
-# ---------- ③c剩余 50s -> 允许补扫（预留已降到 40s，慢轮也能校准）----------
+# 地板下沿钉死：剩 9s 过地板、富余恰为 `_FILL_MIN_S`(1s) —— 门槛必须放行。
+# 桩侧剩余是常量 9s，所以四方向齐发；生产上 9s 的预算是每个方向 1s、
+# 直连 0.1~0.2s/页，通常只有第一个方向真正发出。本用例钉的是「门槛
+# 允许 9s 起发」，与 8s 用例合起来把地板从两侧钉住（地板回退到 12/15
+# 时这条变红）。
+with _Harness(fail_pn=FAIL_PN, budget_left=9.0) as h:
+    M.sector_rows("m:90+t:3", budget_s=180)
+_extra3b1 = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(len(_extra3b1) == 4,
+      f"剩余 9s（富余恰 1s）应允许补扫四方向，实得 {_extra3b1}")
+
+# 现场回归（12-14 推送轮实测：主扫吃剩 ~19s）：必须允许补扫四方向。
+with _Harness(fail_pn=FAIL_PN, budget_left=19.0) as h:
+    M.sector_rows("m:90+t:3", budget_s=180)
+_extra3b2 = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(len(_extra3b2) == 4,
+      f"剩余 19s 应允许补扫四方向（直连快则几乎零成本），实得 {_extra3b2}")
+
+# 生产调用链形态（第五轮复评 P3）：alert 先逐段补 f62_out、hot 再补
+# f3 两端与成交额头部。19s 下八个方向（2 + 2×3）都要发得出去 ——
+# 10~11s 窄带曾被 2s 最小预算挡掉第二段 f62_out，正是此用例防的形态。
+# 假时钟按 1s/请求推进：轮级记账是真实累加值（不是即时桩下的空断言）；
+# 真正的 24s 截断证据在 ⑰（8s/页）与 ⑭。
+with _Harness(fail_pn=FAIL_PN, budget_left=19.0) as h:
+    _now19 = [0.0]
+    _oc19 = M._FILL_CLOCK
+    _ocj19 = M.cj
+
+    def _fc19():
+        return _now19[0]
+
+    def _sc19(url, **kw):
+        _now19[0] += 1.0
+        return _ocj19(url, **kw)
+
+    M._FILL_CLOCK = _fc19
+    M.cj = _sc19
+    try:
+        M.sector_rows("m:90+t:2", budget_s=180, fill_order=("f62_out",))
+        M.sector_rows("m:90+t:3", budget_s=180, fill_order=("f62_out",))
+        M.sector_fill_gaps("m:90+t:2")
+        M.sector_fill_gaps("m:90+t:3")
+        _ev19 = list(h.fill_events)
+        _spent19 = M._FILL_SPENT[0]
+    finally:
+        M._FILL_CLOCK = _oc19
+        M.cj = _ocj19
+check(_ev19 == [("m:90+t:2", "f62", 0), ("m:90+t:3", "f62", 0),
+                ("m:90+t:2", "f3", 1), ("m:90+t:2", "f3", 0),
+                ("m:90+t:2", "f6", 1),
+                ("m:90+t:3", "f3", 1), ("m:90+t:3", "f3", 0),
+                ("m:90+t:3", "f6", 1)],
+      f"19s 下生产调用链的补扫顺序/数量不符：{_ev19}")
+check(abs(_spent19 - 8.0) < 1e-6,
+      f"八个 1s/请求的补扫应记账 8s，实得 {_spent19}")
+check(_spent19 <= 24.0,
+      f"19s 调用链的轮级记账超出上限：{_spent19}s")
+
+# ---------- ③c剩余 50s -> 允许补扫（预留 8s，单方向封顶 20s）----------
+# 本用例不负责地板判别（8/9/19s 三条已负责），只钉「大富余时四方向齐发」。
 with _Harness(fail_pn=FAIL_PN, budget_left=50.0) as h:
     M.sector_rows("m:90+t:3", budget_s=180)
 _extra3c = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
 check(len(_extra3c) == 4,
-      f"剩余 50s 应有富余补扫四方向（预留 40s），实得 {_extra3c}")
+      f"剩余 50s 应有富余补扫四方向（预留 8s），实得 {_extra3c}")
 
 # ---------- ③d预算逐方向检查，不是只看起始值 ----------
-# 第一个补扫请求发出后把剩余打到 41s：第二方向必须重新检查并止步。
+# 第一个补扫请求发出后把剩余打到 8.5s：仍高于 8s 地板，但富余 0.5s
+# 低于 `_FILL_MIN_S`(1s)，第二方向必须重新检查并止步。
 with _Harness(fail_pn=FAIL_PN, budget_left=90.0) as h:
     h.drop_budget_after_first_fill = True
+    h.drop_to = 8.5
     M.sector_rows("m:90+t:3", budget_s=180)
 _extra3d = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
 check(len(_extra3d) == 1,
       f"预算应在第二个方向前重新检查并止步，实发 {_extra3d}")
+
+# ---------- ③e最小可用值下沿：8.9s -> 停，9s -> 放行 ----------
+# 8.9s（富余 0.9s）必须止步；与 9s 用例的放行合起来把 `_FILL_MIN_S`
+# 收进 (0.9, 1.0]，防 1s 被静默改回 0.9 或其他更小值。
+with _Harness(fail_pn=FAIL_PN, budget_left=90.0) as h:
+    h.drop_budget_after_first_fill = True
+    h.drop_to = 8.9
+    M.sector_rows("m:90+t:3", budget_s=180)
+_extra3e = [c for c in h.calls if c[0] != "f62" or c[1] != 1]
+check(len(_extra3e) == 1,
+      f"剩余 8.9s（富余 0.9s < 1s）应在第二方向前止步，实发 {_extra3e}")
 
 # ---------- ④补扫失败的方向 -> 端状态 False，但其他方向不受影响 ----------
 def _full_fill(fid, po):
