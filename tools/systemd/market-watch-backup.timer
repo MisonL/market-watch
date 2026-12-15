@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily market-watch 数据快照
+
+[Timer]
+# 收盘后（15:00）+ 调研 Agent 窗口（16:05~17:55）都结束后再拍，
+# 这样一天里最后一次状态是全的。Persistent=true 补偿停机错过的那次。
+OnCalendar=*-*-* 20:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
