@@ -222,6 +222,25 @@ def _advance(name, interval, t):
     return t + interval
 
 
+def _held_next(name, interval, t):
+    """到点时**上一轮还在跑**，这一轮的 `next_at` 变成什么（返回 None = 不动）。
+
+    ⚠️ 2026-12-15：日历型必须**保持到期**（返回 None），不要推到明天。
+
+    原实现一律 `_advance(...)`：`warm` 的槽在 08:30，若那一刻 `analyze` 的
+    慢轮还在跑（单轮上限 3000s），槽被消费掉、推到次日 08:30 —— **当天
+    就不预热了**。而 launchd 的 `StartCalendarInterval` 语义是「合并延后跑
+    一次」：槽到点时若上一轮还没结束，它会在结束后补跑，不丢当天。
+    开盘前没预热 = 成分股缓存冷启动，`[成分股缓存]` 随后判 dead 也是这么来的。
+
+    间隔型则相反：必须照常推进。保持到期会让它在上一轮结束后**立刻连跑
+    一轮**，把 300s 节拍打成 0s（紧接着就是"慢轮吞调度"的假信号）。
+    """
+    if name in DAILY_AT:
+        return None
+    return _advance(name, interval, t)
+
+
 def _job_desc(name, interval):
     """启动日志里的一项 job 描述：日历型显示墙钟，其余显示间隔。"""
     _d = DAILY_AT.get(name)
@@ -371,6 +390,7 @@ def main():
     started_at = {}   # name -> 本轮启动时刻（判 MAX_RUNTIME 用）
     next_at = {}      # name -> 下次触发时刻
     _missing_logged = set()   # 运行期才缺的脚本：每个名字只报一次
+    _held_logged = set()      # 日历槽"到点但上一轮未结束"：每槽只记一次
     _now = time.time()
     for name, _script, interval, _persist in _jobs:
         # 三种首轮时刻，对齐 launchd 的三种语义：
@@ -424,9 +444,22 @@ def main():
                             next_at[name] = _advance(name, interval, _t)
                             continue
                         if _t >= next_at[name]:
-                            _log(f"{name} 上一轮未结束（pid={_p.pid}），"
-                                 f"本轮跳过 —— 慢轮吞掉了调度")
-                            next_at[name] = _advance(name, interval, _t)
+                            _hold = _held_next(name, interval, _t)
+                            if _hold is None:
+                                # 日历型：留待这一轮结束后补跑（见 _held_next）。
+                                # 每个槽只记一次，否则每 5 分钟刷一条。
+                                _slot = (name, time.strftime("%Y-%m-%d",
+                                                             time.localtime(_t)))
+                                if _slot not in _held_logged:
+                                    _held_logged.add(_slot)
+                                    _log(f"{name} 到点但上一轮未结束"
+                                         f"（pid={_p.pid}）—— 记下待补，"
+                                         f"本轮结束后立刻跑（对齐 launchd 的"
+                                         f"合并延后语义）")
+                            else:
+                                _log(f"{name} 上一轮未结束（pid={_p.pid}），"
+                                     f"本轮跳过 —— 慢轮吞掉了调度")
+                                next_at[name] = _hold
                         continue
                     # 已结束：记退出码
                     _rc = _p.returncode

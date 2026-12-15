@@ -65,7 +65,7 @@ def _rows(base, n):
 class _Harness:
     """把 cj / _https_hosts / log 换成确定的桩，完全不离网。"""
 
-    def __init__(self, pages, on_dup_page=None):
+    def __init__(self, pages, on_dup_page=None, pages_pz50=None):
         """`pages`：{pn: 行列表}；缺的页返回空。
 
         `on_dup_page`：`{pn: 第二次请求该页时返回的行}` —— 用来模拟
@@ -75,15 +75,21 @@ class _Harness:
         self.logs = []
         self.pages = pages
         self.on_dup_page = on_dup_page or {}
+        # 二级补取用：换页宽（50）时的分页表。None = 服务端忽略 pz（同一批行）
+        self.pages_pz50 = pages_pz50
         self.seen = {}
         self._orig = (M.cj, M._https_hosts, M.log, M.data_cap,
                       M._fc_fail_get, M._kc_fail_get, M._retry_sleep)
 
     def _cj(self, url, *a, **k):
         pn = int(url.split("pn=")[1].split("&")[0])
+        pz = int(url.split("pz=")[1].split("&")[0])
         self.calls.append(pn)
-        self.seen[pn] = self.seen.get(pn, 0) + 1
-        if self.seen[pn] > 1 and pn in self.on_dup_page:
+        self.seen[(pz, pn)] = self.seen.get((pz, pn), 0) + 1
+        if pz != PAGE and self.pages_pz50 is not None:
+            return {"rc": 0, "data": {"total": TOTAL,
+                                      "diff": self.pages_pz50.get(pn, [])}}
+        if self.seen[(pz, pn)] > 1 and pn in self.on_dup_page:
             rows = self.on_dup_page[pn]
         else:
             rows = self.pages.get(pn, [])
@@ -144,8 +150,24 @@ check(6 not in h.calls, f"② 仍不该请求第 6 页，实际 {h.calls}")
 check(any("定向补取新增 1 行" in m for m in h.logs),
       f"② 补到 1 行要如实说，实际 {h.logs}")
 
+# ---------- ②b 同一页重取仍补不回 -> **换页宽**补回 ----------
+# 实测 13:29 那轮就是这一种：第 4 页重复，重取同一页"新增 0 行"。
+# 并列分界由 (页号, 页宽) 共同决定，换 50 行页宽能把边界挪开。
+_flat = []
+for _pn in range(1, 6):
+    _flat.extend(_full_pages()[_pn])
+_pages50 = {k: _flat[(k - 1) * 50: k * 50] for k in range(1, 11)}
+with _Harness(_pages2, pages_pz50=_pages50) as h:   # 不设 on_dup_page
+    out, total = M.clist("m:90+t:2", M.SECTOR_FIELDS, pz=PAGE, max_pn=12,
+                         fid="f62", po=1, with_total=True)
+check(len(out) == TOTAL,
+      f"②b 换页宽补取后应补齐 {TOTAL} 条，实得 {len(out)}")
+check(any("换页宽" in m for m in h.logs),
+      f"②b 换页宽补取的日志没留痕，实际 {h.logs}")
+
 # ---------- ③ 补取也补不回来 -> 如实报缺口，且说明是跨页重复 ----------
-with _Harness(_pages2) as h:                 # 第二次取第 3 页仍是同一份
+# 服务端忽略换页宽（pages_pz50=None → 仍按 100 行那套返回）→ 两路都补不回
+with _Harness(_pages2) as h:
     out, total = M.clist("m:90+t:2", M.SECTOR_FIELDS, pz=PAGE, max_pn=12,
                          fid="f62", po=1, with_total=True)
 check(len(out) == TOTAL - 1, f"③ 应停在 {TOTAL - 1} 条，实得 {len(out)}")

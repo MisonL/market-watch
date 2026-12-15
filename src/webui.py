@@ -19,6 +19,7 @@ return 路径（非交易日 / 时间窗外 / 抢锁失败 / 无触发 / 配额�
   · **不渲染 private-notes.md**（个人持仓）。
 """
 import os
+import hmac
 import re
 import socket
 import sys
@@ -113,11 +114,54 @@ def _is_loopback(h):
 
 
 MW_HOST_ALLOW_REMOTE = os.environ.get("MW_HOST_ALLOW_REMOTE") == "1"
-if not _is_loopback(HOST) and not MW_HOST_ALLOW_REMOTE:
+# 面板令牌（2026-12-15）：设了就在每个请求上校验（查询串 `t=` 或头
+# `X-Panel-Token`），没设就是历史行为（零鉴权，仅回环）。
+PANEL_TOKEN = (os.environ.get("MW_PANEL_TOKEN") or "").strip()
+
+
+def _bind_verdict(host_is_loopback, allow_remote, token):
+    """启动时的绑定判据（纯函数，构造值可直测）：返回 None = 可启动。
+
+    · 回环 + 无 token            → 可以（零鉴权只暴露给本机进程，既定取舍）
+    · 回环 + 有 token            → 可以（并强制校验）
+    · 非回环 + 没 allow_remote   → **拒绝**（原有判据）
+    · 非回环 + allow_remote + 无 token → **拒绝**（2026-12-15 新增）
+
+    最后一条是把"危险的组合"堵死：`MW_HOST_ALLOW_REMOTE=1` 的本意是"我知道
+    风险、我要对外"，可面板会吐出推送正文（含 AI 结论）、持仓口径、
+    `pushes.jsonl` 全部历史与 `/api/log` 里的 prompt 片段 —— 那不该是一个
+    环境变量就能打开的开关。要对外就必须同时给出 token。
+    """
+    if host_is_loopback:
+        return None
+    if not allow_remote:
+        return "HOST 不是回环地址，且没有 MW_HOST_ALLOW_REMOTE=1"
+    if not token:
+        return "MW_HOST_ALLOW_REMOTE=1 但没设 MW_PANEL_TOKEN（零鉴权面板不对外）"
+    return None
+
+
+def _auth_verdict(expected, header_token, query_token):
+    """单个请求是否放行（纯函数）。`expected` 为空 = 未启用鉴权，恒放行。"""
+    if not expected:
+        return True
+    for _c in (header_token, query_token):
+        if _c:
+            try:
+                if hmac.compare_digest(str(_c), expected):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+_bv = _bind_verdict(_is_loopback(HOST), MW_HOST_ALLOW_REMOTE, PANEL_TOKEN)
+if _bv is not None:
     raise SystemExit(
-        f"拒绝启动：MW_HOST={HOST!r} 不是回环地址，而面板无鉴权。\n"
-        f"如确实需对外提供，请同时设 MW_HOST_ALLOW_REMOTE=1，"
-        f"并确认你了解风险（含推送正文与持仓口径）。")
+        f"拒绝启动：{_bv}。\n"
+        f"面板会吐出推送正文、持仓口径与 /api/log 里的 prompt 片段。\n"
+        f"要对外提供：MW_HOST_ALLOW_REMOTE=1 且 **必须**同时设 "
+        f"MW_PANEL_TOKEN=<足够长的随机串>，然后用 `/?t=<token>` 打开。")
 
 HIST = HIST_DIR
 RUNS = os.path.join(HIST, "runs.jsonl")
@@ -2589,8 +2633,14 @@ const RMAP = {no_trigger:"无触发（监控正常运行）",skip_lock:"抢锁�
 
 /* HTTP 非 2xx 时不要假装拿到了数据：直接抛，调用方的 catch 会显示
    「读取失败」而不是把 500 的错误体当成空榜渲染（2026-12-03）。 */
+/* 令牌：设了 MW_PANEL_TOKEN 时，用户用 `/?t=<token>` 打开，
+   这里把它带到每个 /api 请求上（否则 401）。未设 token 时不拼任何东西。 */
+const _tok = (new URLSearchParams(location.search).get("t") || "");
 const get = async (u) => {
-  const r = await fetch(u);
+  const _u = _tok
+    ? u + (u.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(_tok)
+    : u;
+  const r = await fetch(_u);
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 };
@@ -3185,6 +3235,15 @@ class Handler(BaseHTTPRequestHandler):
                              HOST.lower(), "[::1]"):
             return self._send(403, json.dumps(
                 {"error": "bad host", "k": "E403"}))
+        # 令牌鉴权（2026-12-15）：`MW_PANEL_TOKEN` 设了就**每个请求**都校验。
+        # 查询串 `t=` 或头 `X-Panel-Token` 均可（面板 JS 从 location 里取
+        # 并带给每个 /api 请求）。没设 token = 历史行为（零鉴权，仅回环）。
+        if PANEL_TOKEN and not _auth_verdict(
+                PANEL_TOKEN, self.headers.get("X-Panel-Token"),
+                (q.get("t") or [""])[0]):
+            return self._send(401, json.dumps(
+                {"error": "unauthorized", "k": "E401",
+                 "hint": "带 ?t=<MW_PANEL_TOKEN> 或用 X-Panel-Token 头"}))
         try:
             if path == "/":
                 return self._send(200, PAGE, "text/html; charset=utf-8")

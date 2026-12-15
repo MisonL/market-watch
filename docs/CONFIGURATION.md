@@ -21,7 +21,8 @@
 | `MW_FC_PACE_FILE` | `~/.market-watch-firecrawl-pace.json` | firecrawl 配额窗口文件覆盖（测试隔离用） |
 | `MW_NO_LOCK` | — | 跳过 run 锁（仅调试） |
 | `MW_HOST` | `127.0.0.1` | webui 监听地址（容器里需 `0.0.0.0`） |
-| `MW_HOST_ALLOW_REMOTE` | — | 允许 webui 绑非回环地址（它无认证，慎用） |
+| `MW_HOST_ALLOW_REMOTE` | — | 允许 webui 绑非回环地址。**必须同时给 `MW_PANEL_TOKEN`**，否则拒绝启动（2026-12-15 起） |
+| `MW_PANEL_TOKEN` | — | 面板令牌。设了就对**每个请求**校验（`/?t=<token>` 打开，或带 `X-Panel-Token` 头；常量时间比较）。不设 = 历史行为（零鉴权，仅回环） |
 | `MW_PORT` | `8787` | webui 端口 |
 
 `MW_AI_EFFORT` 控制主链 `claude -p` 的思考强度（含生产轮次与自检

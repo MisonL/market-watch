@@ -6755,14 +6755,18 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     _dup_at = None
     _dup_n = 0          # 去重丢掉多少条（末页"短页"判据要把它加回来）
 
-    def _get_page(pn):
+    def _get_page(pn, _page_sz=None):
         """取一页，返回 `_has_data` 结果（可能为空 dict/None）。
 
         主机轮转留在这一处：原先主扫、重试、补取各抄一份同样的 URL 拼接，
         三份里改错一份就是"某个分支静默换了端点"（本仓库踩过）。
+
+        `_page_sz` 只给**二级补取**用（换页宽把并列窗口的边界挪开，
+        见下方 `_dup_at` 那段）；不传时就是本次调用的 `pz`。
         """
+        _ps = pz if _page_sz is None else _page_sz
         for host in _https_hosts():
-            d = cj(f"{host}/clist/get?pn={pn}&pz={pz}&po={po}&np=1"
+            d = cj(f"{host}/clist/get?pn={pn}&pz={_ps}&po={po}&np=1"
                    f"&fltt=2&invt=2&fid={fid}&fs={fs}&fields={fields}&ut={UT}")
             # ⚠️ `_has_data` 只调一次：它会记源分布/标主机死，调两次等于把
             # 同一次响应记两遍（那会让"来源分布"这类监控失真）。
@@ -6977,10 +6981,48 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                     _seen.add(k)
                 out.append(x)
                 _add += 1
+            # ⚠️ 二级补取（2026-12-15）：**同一页重取不一定能补回**。
+            # `[实测]` 13:29 那轮：第 4 页重复，定向补取"新增 0 行"、仍
+            # 495/496 —— 服务端在同一窗口里返回了同一批重复行。并列排序的
+            # 分界由 `(页号, 页宽)` 共同决定，**换页宽就能把边界挪开**：
+            # 100 行的边界在 300/400，50 行的边界在 300/350/…
+            # 做法：把第 `_dup_at` 页覆盖的逻辑区间 [(pn-1)*pz, pn*pz) 用
+            # 半个页宽重取（2 页，单页请求），再并一次。仍然是**有界**的：
+            # 只补一次、只针对出现重复的那一段。
+            _add2 = 0
+            _left2 = (None if budget_s is None
+                      else budget_s - (time.monotonic() - _t0))
+            if _add == 0 and (_left2 is None or _left2 > 2.5):
+                _pz2 = max(20, pz // 2)
+                _lo = (_dup_at - 1) * pz
+                _hi = _dup_at * pz
+                _k0 = _lo // _pz2 + 1
+                _k1 = (_hi - 1) // _pz2 + 1
+                for _k in range(_k0, _k1 + 1):
+                    if len(out) >= _total:
+                        break
+                    try:
+                        _again2 = _get_page(_k, _page_sz=_pz2) or {}
+                    except Exception:
+                        _again2 = {}
+                    _rows3 = (_again2.get("diff")
+                              if isinstance(_again2, dict) else None)
+                    if isinstance(_rows3, dict):
+                        _rows3 = list(_rows3.values())
+                    for x in (_rows3 or []):
+                        k = x.get("f12") if isinstance(x, dict) else None
+                        if isinstance(k, str) and k:
+                            if k in _seen:
+                                continue
+                            _seen.add(k)
+                        out.append(x)
+                        _add2 += 1
             if not quiet:
                 log(f"clist({fs}) 第 {_dup_at} 页跨页重复（并列排序把 "
                     f"{_total - len(out)} 行挤出窗口），定向补取新增 {_add} 行"
-                    f" —— 现为 {len(out)}/{_total}", "FEED")
+                    + (f"、换页宽（{max(20, pz // 2)}）再补 {_add2} 行"
+                       if _add2 else "")
+                    + f" —— 现为 {len(out)}/{_total}", "FEED")
 
     if not quiet:
         if not out:

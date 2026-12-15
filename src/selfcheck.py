@@ -18619,14 +18619,25 @@ def _main(ok_all):
                 _probe_port = _probe_map.get(_wui_port, _wui_port) \
                               if _pf else _wui_port
                 _url15 = f"http://127.0.0.1:{_probe_port}{_ep15}"
+                # 面板若设了 `MW_PANEL_TOKEN`，探针必须带上它 —— 否则
+                # 每个端点都 401，`[WebUI 应答]` 会在"面板好好的"时候报红
+                # （2026-12-15 加鉴权时同步）。
+                _tok15 = (os.environ.get("MW_PANEL_TOKEN") or "").strip()
+
+                def _req15(_u):
+                    _rq = _ur15.Request(_u)
+                    if _tok15:
+                        _rq.add_header("X-Panel-Token", _tok15)
+                    return _rq
+
                 try:
-                    with _ur15.urlopen(_url15, timeout=8) as _r15:
+                    with _ur15.urlopen(_req15(_url15), timeout=8) as _r15:
                         _code15 = _r15.getcode()
                 except TimeoutError:
                     # 第一次超时先重试（宿主瞬时过载是常态），
                     # 仍超时才判失败 —— 判词里带负载，让读者一眼分方向。
                     try:
-                        with _ur15.urlopen(_url15, timeout=12) as _r15:
+                        with _ur15.urlopen(_req15(_url15), timeout=12) as _r15:
                             _code15 = _r15.getcode()
                         _slow15.append(_ep15)
                     except Exception:

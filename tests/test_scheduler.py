@@ -197,8 +197,14 @@ _src_sched = open(os.path.join(os.path.dirname(_HERE), "src", "scheduler.py"),
                   encoding="utf-8").read()
 check("next_at[name] = _t + interval" not in _src_sched,
       "还有写死的 _t + interval —— 日历型任务会被它覆盖")
-check(_src_sched.count("_advance(name, interval, _t)") == 4,
-      "主循环四处下次触发（超时杀/慢轮跳过/缺脚本/启动后）都要走 _advance")
+# 2026-12-15：慢轮跳过那处改走 `_held_next`（日历型不推进、留待补跑），
+# 其余三处仍直接 `_advance`。判据分开钉：三处直调 + 一处经 _held_next，
+# 且 _held_next 内部对间隔型仍回到 _advance（不是自己写 _t + interval）。
+check(_src_sched.count("_advance(name, interval, _t)") == 3,
+      "主循环其余三处下次触发（超时杀/缺脚本/启动后）都要走 _advance")
+_held_body = _src_sched.split("def _held_next")[1].split("\ndef ")[0]
+check("return _advance(name, interval, t)" in _held_body,
+      "_held_next 对间隔型必须回落到 _advance（别自己写 _t + interval）")
 check("if name in RUN_AT_START:" in _src_sched
       and "elif name in DAILY_AT:" in _src_sched,
       "首轮时刻初始化没接 RUN_AT_START / DAILY_AT")
@@ -266,7 +272,7 @@ class _FakeSignal:
         self.handlers[sig] = h
 
 
-def _drive(start_hm, until_hm, run_seconds=90):
+def _drive(start_hm, until_hm, run_seconds=90, jobs=None):
     """在假时钟上从 start_hm 驱动 main() 到 until_hm，返回 warm 的
     触发时刻列表（unix ts）。不触碰生产 state（PID_FILE 重定向）。"""
     _start = _dtm.datetime(2026, 12, 8, *start_hm).timestamp()
@@ -298,7 +304,7 @@ def _drive(start_hm, until_hm, run_seconds=90):
         os.makedirs(os.path.dirname(_pidf), exist_ok=True)
         _patch("time", FT)
         _patch("signal", _sig)
-        _patch("JOBS", [("warm", "tools/warm_members.py", 86400, False)])
+        _patch("JOBS", jobs or [("warm", "tools/warm_members.py", 86400, False)])
         _patch("WEBUI", ("webui", "src/__no_such_webui__.py"))
         _patch("check_timezone", lambda: None)
         _patch("_kill_group", lambda *a, **k: None)
@@ -328,11 +334,27 @@ check(len(_sp_a) == 2,
 check(abs(_sp_a[1] - _hm8(8, 30)) <= 1.5,
       f"第二次触发必须落在 08:30 日历槽（实得偏差 "
       f"{_sp_a[1] - _hm8(8, 30):.1f}s）")
+# ⚠️ 2026-12-15：这条期望**反过来了**，是有意的行为变更。
+#
+# 原判据（2026-12-08 按 Codex 评审的结论写）：日历槽撞上在跑的一轮 → 跳过、
+# 推到次日，同一天不跑第二次。但那是把「重复执行」当成主要威胁 —— 而
+# `warm` 的槽在 08:30，跳过它的代价是**当天开盘前完全不预热**：成分股缓存
+# 冷启动，`[成分股缓存]` 随后判 dead 也是这么来的（慢轮上限 3000s，撞上
+# 的概率不低）。
+#
+# 现在改成「合并延后」：槽到点时上一轮还在跑 → **保持到期**，等它结束立刻
+# 补跑（`_held_next`）。同一天两次执行的价值不对等：一次预热 vs 一次没有。
+# 间隔型 job（collect/analyze）**不受影响** —— 它们照常推进，否则会在慢轮
+# 结束后立刻连跑一轮，把 300s 节拍打成 0s（见下面场景 D）。
 _sp_b = _drive((8, 29), (8, 35))
-check(len(_sp_b) == 1,
-      f"08:29 启动（首轮跨过 08:30）应只跑 1 次、不补跑 —— 实得 "
-      f"{len(_sp_b)} 次：Codex 评审所称「同日双跑」若存在这里会是 2"
-      f"（慢轮跳过分支必须把 next_at 推到次日）")
+check(len(_sp_b) == 2,
+      f"08:29 启动（首轮跨过 08:30）现在应跑 **2** 次 —— RunAtLoad 一轮 + "
+      f"慢轮结束后补的日历槽。实得 {len(_sp_b)} 次：{_sp_b}"
+      f"（若仍为 1，说明补跑逻辑没接上；若为 2 但第二次不在 08:30 之后、"
+      f"在首轮结束之前，说明补跑变成了并发）")
+check(len(_sp_b) == 2 and _sp_b[1] >= _sp_b[0] + 89,
+      f"补跑必须发生在首轮**结束之后**（不能并发起第二个），实得间隔 "
+      f"{(_sp_b[1] - _sp_b[0]) if len(_sp_b) > 1 else 'n/a'}s")
 # 场景 C —— 反例的另一面（第二轮评审复核点）：首轮在 08:30 **槽位之前**
 # （或恰好 tick 时）已结束 → 日历槽**照常触发**。这不是缺陷：launchd 里
 # RunAtLoad 轮 + StartCalendarInterval 轮本就是两次；跳过只发生在「槽位
@@ -342,6 +364,21 @@ check(len(_sp_c) == 2 and abs(_sp_c[1] - _hm8(8, 30)) <= 1.5,
       f"08:29 启动、首轮 60s 在 08:30 前结束 → 应跑 2 次"
       f"（RunAtLoad + 日历槽，与 launchd 一致），实得 {len(_sp_c)}：{_sp_c}")
 
+
+# 场景 D —— 间隔型 job 撞上慢轮：**不连跑**（这是场景 B 的对照组）。
+# 若把同一套"保持到期"用到 interval 上，慢轮一结束就会立刻再起一轮，
+# 300s 节拍打成 0s，日志里立刻出现"慢轮吞掉了调度"的假信号。
+_sp_d = _drive((8, 29), (8, 55), run_seconds=400,
+               jobs=[("collect", "src/collect.py", 300, False)])
+# 每轮 400s > 节拍 300s → 每次到点都在跑，于是自然地"隔一拍跑一次"
+# （08:34→08:44→08:54，间隔 600s）。这里要钉的不是次数，是**没有连跑**。
+check(len(_sp_d) >= 2,
+      f"collect 在 26 分钟窗口里应至少跑 2 次，实得 {len(_sp_d)}：{_sp_d}")
+for _i in range(1, len(_sp_d)):
+    _gap_d = _sp_d[_i] - _sp_d[_i - 1]
+    check(_gap_d >= 299,
+          f"第 {_i} 次与上一次 collect 间隔 {_gap_d:.1f}s < 300s —— "
+          f"慢轮结束后连跑了，节拍被打乱：{_sp_d}")
 
 # ---------------------------------------------------------------- XPC 注入
 #
