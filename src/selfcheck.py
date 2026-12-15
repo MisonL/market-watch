@@ -2102,6 +2102,30 @@ def _safe_eval_arith(expr, names):
                 {"__builtins__": {}}, names)
 
 
+def _result_line(rc, n_err, n_unv, ts=None):
+    """本轮自检的**单行机读结论** —— `grep '^RESULT ' logs/selfcheck.out | tail -1`。
+
+    ⚠️ 为什么要有它（2026-12-15 实盘踩坑）：`selfcheck.out` 是**追加**的累积
+    文件 —— 容器里同一个文件里躺着 12 轮（12-08 → 12-15）。直接
+    `grep ❌ logs/selfcheck.out` 会把**历史轮次**的失败当成本轮的：
+    2026-12-15 10:20 我就这么读错过一次，把 12-09 那轮的
+    「调研 Agent 记录停留在 2026-12-08」当成 10:02:35 那轮的结论去汇报，
+    而 10:02 那轮 [调研 Agent] 实际是 ✅（`记录日 2026-12-14 已跑 rc=0 并已推送`）。
+    本仓库其实早就记过这个坑（见 `[自检新鲜度归因]` 里"去重键命中了上一轮的
+    旧 ❌"那条守卫），坑还在，只是没给人类读者一个**不会读错**的入口。
+
+    结论行 `总体: …` 与轮次头 `=== 盯盘系统自检 · <ts> ===` 之间隔着几百行，
+    肉眼/正则都抓不住归属。这一行把「本轮的 rc / ❌ 数 / 未验证数 / 时刻」
+    绑在一行里：取最后一条 `^RESULT ` 就是当前状态，无需回溯轮次边界。
+
+    格式固定为 `RESULT rc=<0|1|2> fails=<int> unverified=<int> at=<ts>`，
+    字段顺序与名字稳定（有测试钉住）。
+    """
+    if ts is None:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return (f"RESULT rc={rc} fails={n_err} unverified={n_unv} at={ts}")
+
+
 def main():
     # launchd 以 umask 022 重建 StandardOutPath/StandardErrorPath → 644；
     # 每次启动收敛一次（2026-10-08 安全审查 P2）。M 在本文件是**局部
@@ -2365,6 +2389,9 @@ def main():
             print("\n❌ 「有异常」但本次输出里没有任何 ❌ 行 —— "
                   "结论行的「见上」指不到东西。某个检查段只置了 ok_all=False "
                   "却没在触发路径上打印 ❌（缺陷：报了缺陷却无法定位）")
+        # 本轮机读结论（见 `_result_line` 的 ⚠️）：放在所有可能补打 ❌ 的
+        # 分支**之后**，计数才与本轮实际输出一致。
+        print(_result_line(_rc, _cout.n_err, _unverified[0]))
         return _rc
     except BaseException as _e:
         # ⚠️ `_main()` 自己崩了（或被测模块导入时 `sys.exit`）也必须留下
@@ -2383,6 +2410,10 @@ def main():
         _tb2.print_exc()
         print(f"\n{'='*40}")
         print("总体: ❌ 自检自身异常（本次结论无效，需人工排查）")
+        # 崩了也要留机读结论 —— 否则这一轮在 `grep '^RESULT '` 里是空白，
+        # "自检自己坏了"与"这轮没跑"又分不出来了。
+        print(_result_line(2, getattr(locals().get("_cout"), "n_err", 0),
+                           _unverified[0]))
         return 2          # 与"有异常"(1) 区分：2 = 自检自己坏了
     finally:
         if _LOG_BAK is not None:
