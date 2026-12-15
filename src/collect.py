@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # src/
 try:
     from paths import DIR  # noqa: E402  （路径单一真值源，见 src/paths.py）
     from paths import p_state, p_log, p_hist
+    from paths import in_container as _in_container
     from paths import LAUNCHD_PREFIX as _LD_PREFIX  # noqa: E402  （标签前缀可配置）
     # ⚠️2026-11-22：**入口处重算一次**。`paths.DIR`在 import时固化，
     #而本模块可能被先 import过 paths（旧 MW_DIR）——重算保证
@@ -45,6 +46,11 @@ except Exception as _paths_e:      # noqa: BLE001
     # 否则采集停摆而 logs/history 零留痕。回退到本地最小路径推导。
     DIR = os.environ.get("MW_DIR") or os.path.expanduser("~/.market-watch")
     _LD_PREFIX = os.environ.get("MW_LAUNCHD_PREFIX", "com.mison.market")
+
+    # paths 都导入不了时别再依赖它：这里只按 ENV 粗判。判错最多让告警文案
+    # 里的"该查什么"不贴切，**不影响告警本身发出** —— 告警发不出去才是事故。
+    def _in_container():
+        return os.environ.get("MW_CONTAINER") == "1"
 
     def p_state(_n):
         return os.path.join(DIR, "state", _n)
@@ -1241,12 +1247,20 @@ def _maybe_stall_alert():
         return
     if not _hook:
         return
+    # ⚠️ 2026-12-15：查法按**部署形态**给（同 paths.prod_root 那条教训）。
+    # 容器里没有 launchd，让人去 kickstart/print 一个不存在的 label 是把
+    # 读者引到死胡同；那边该看的是 `docker logs` 与容器内的 watch.log。
+    if _in_container():
+        _advice = ("`docker logs --tail 50 market-watch`（scheduler 的启停流水）"
+                   f"与容器内 `/app/logs/watch.log` 末尾")
+    else:
+        _advice = (f"`launchctl print gui/$(id -u)/{_LD_PREFIX}watch` "
+                   f"与 `logs/watch.log` 末尾")
     _txt = (f"> **监控告警 · 主链路疑似停摆**\n\n\u3000\n"
             f"**现象** 行情处理进程已 {_age/60:.0f} 分钟没有过认领"
             f"（阈值 {M.STALL_ALERT_MIN_AGE//60} 分钟）。\n\n"
             f"**影响** 期间不会有盘面推送；采集进程本身仍在运行。\n\n"
-            f"**建议** 查 `launchctl print gui/$(id -u)/{_LD_PREFIX}watch` "
-            f"与 `logs/watch.log` 末尾。\n\n\u3000\n"
+            f"**建议** 查 {_advice}。\n\n\u3000\n"
             f"触发 {now:%H:%M:%S}")
     # ⚠⚠ 2026-11-11（审查，P1）：**配置中的 webhook 地址不得进进程参数**。
     # 主推送（analyze 侧）早在 2026-10-08 就改成「0600 配置文件 + curl -K」，

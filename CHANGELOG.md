@@ -98,6 +98,26 @@
   （仍远短于子进程自然结束的 10s），闸门与「保留已读内容」断言不变；
   高负载下连跑三次稳定绿。
 
+- **停摆告警的「建议」按部署形态给（2026-12-15）**：`collect._maybe_stall_alert`
+  原先写死「查 `launchctl print …/com.mison.marketwatch`」——容器里那 7 个
+  label 全是 disabled 的，照着做是把人引到死胡同。容器形态改成
+  `docker logs --tail 50 market-watch` + 容器内 `/app/logs/watch.log`。
+  `paths` 导入失败时的兜底分支按 `MW_CONTAINER` 粗判（判错只影响"该查什么"
+  这句话，不影响告警本身发出）。`tests/test_stall_alert_advice.py`（7 断言）
+  用桩 curl 抓请求体，两种形态各断言一次；变异（判据写死 False）变红。
+
+### Docs
+
+- **`docs/RELEASE.md` 补上容器部署的发布/回滚/备份口径（2026-12-15）**：
+  迁移到 81.4 之后 runbook 仍是 launchd 口径 —— 照着做会在 Mac 上改工作树、
+  kickstart 一个 disabled 的 label，而生产毫无变化。新增「1b. 生产部署形态：
+  容器」：代码烤进镜像所以**必须重建镜像 + 换 compose 的 `image:`**、两层构建
+  的命令（`Dockerfile.ai` 的 pip/npm 要代理 build-arg）、切换时机（避开推送
+  槽位 / 午间休市）、三条验证、以及换回上一行 tag 的回滚。原第 2 节标注为
+  宿主部署口径并指向 1b；第 3 节备份命令改成容器 bind mount 的路径。同时记下
+  核查结果：81.4 上**没有** market-watch 的定时备份（无 crontab、无 systemd
+  timer、`/home/qdm/backups` 无对应目录），目前只有手工路径。
+
 ## [2026-12-14]
 
 ### Fixed

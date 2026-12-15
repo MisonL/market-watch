@@ -26,7 +26,53 @@
 > 已验证 `ssh -T -p 443 git@ssh.github.com` 可正常认证（退出码与 GitHub
 > 提示无关，看回显 `Hi <user>!`）。
 
-## 2. 代码回滚
+## 1b. 生产部署形态：容器（2026-12-14 起）
+
+生产在 `ubuntu-dev-04`（172.16.81.4）的容器里，Mac 是冷备。代码**烤进镜像**，
+`state/` `conf/` `logs/` `agent-state/` 是 bind mount —— 所以**改代码必须
+重建镜像 + 换 tag**，光 `git pull` 不会生效（这一条是迁移后最容易踩的）。
+
+```bash
+# 1) 本机：全绿 + 打 tag（同第 1 节）
+bash tests/run_all.sh && python3 src/selfcheck.py; echo rc=$?
+# 2) 把源码同步到 81.4 的构建目录（不带 .git/state/logs/密钥类 conf）
+rsync -az --exclude '.git/' --exclude 'state/' --exclude 'logs/' \
+  --exclude '__pycache__/' --exclude 'agent/state/' \
+  --exclude 'conf/config.json' --exclude 'conf/plan.md' \
+  ~/.market-watch/ 172.16.81.4:/home/qdm/mw-build-<sha>/
+# 3) 在 81.4 上分两层构建（Dockerfile.ai 的 pip/npm 需要代理 build-arg）
+cd ~/mw-build-<sha>
+docker build -t market-watch:mw-<YYYYMMDD>.N .
+docker build -t market-watch:mw-sdk-<YYYYMMDD>.N -f Dockerfile.ai \
+  --build-arg BASE=market-watch:mw-<YYYYMMDD>.N \
+  --build-arg HTTP_PROXY=http://10.0.90.200:7890 \
+  --build-arg HTTPS_PROXY=http://10.0.90.200:7890 .
+# 4) 换 tag 并重建容器（compose 只认 compose.override.yaml 里的 image 行）
+cd ~/market-watch
+cp compose.override.yaml compose.override.yaml.bak-$(date +%Y%m%d-%H%M)
+sed -i 's|image: market-watch:mw-sdk-<旧>|image: market-watch:mw-sdk-<新>|' \
+  compose.override.yaml
+docker compose up -d
+# 5) 验证（三条缺一不可）
+docker inspect market-watch --format '{{.State.Health.Status}}'
+curl -s -m 4 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/
+docker exec market-watch grep '^RESULT ' /app/logs/selfcheck.out | tail -1
+```
+
+**切换时机**：避开推送槽位（09:25 / 10:00 / 11:30 / 13:30 / 14:30 / 15:00）
+与正在跑的那一轮。最稳的是**某条推送落地之后、下一个槽位之前**，或午间
+休市（11:30~13:00）。容器重启会掐断在跑的一轮（最多丢掉 5 分钟采集）。
+
+**回滚**：把 `compose.override.yaml` 换回上一行 `image:`（备份文件就在旁边），
+`docker compose up -d`。旧镜像都留着，秒级可回；**不要**去 Mac 上改工作树
++ kickstart launchd —— 那套 label 在生产里是 disabled 的。
+
+## 2. 代码回滚（**宿主部署口径**：Mac / 冷备机的 launchd 主站）
+
+> 容器部署的回滚见上面 1b 末尾三行（换 compose 的 `image:` 再 `up -d`）。
+> 下面这套针对 launchd 主站：工作树直接跑代码，`analyze`/`collect` 下一轮
+> 自动用新代码，常驻的 `webui` 要 kickstart。**在容器是生产时不要走这套**
+> —— 那边 7 个 label 是 disabled 的，kickstart 不起任何作用。
 
 launchd 每次启动新进程，`analyze`/`collect` 下一轮会自动使用工作树里的
 旧代码；常驻的 `webui` 需要重启后才会加载旧代码。`agent` 在下一小时唤醒
@@ -64,15 +110,26 @@ python3 src/selfcheck.py
 - `conf/sectors.json`、`conf/plan.md`：关注板块与计划
 
 备份到**仓库外**的位置（外置盘、NAS 或独立目录），不要放在 `state/`
-里面：
+里面。容器部署下这些目录都在 81.4 的 `/home/qdm/market-watch/`（bind mount），
+**在宿主上直接 rsync 即可**，不用进容器：
 
 ```bash
-BACKUP="$HOME/Backups/market-watch/$(date +%Y%m%d-%H%M%S)"
+# 在 81.4 上
+BACKUP="/home/qdm/backups/market-watch/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BACKUP"
 rsync -a --exclude '*.lock' \
-  ~/.market-watch/state ~/.market-watch/conf "$BACKUP"/
+  /home/qdm/market-watch/state /home/qdm/market-watch/conf \
+  /home/qdm/market-watch/agent-state "$BACKUP"/
 chmod -R go-rwx "$BACKUP"
+
+# 冷备（Mac）那份也要同一句，只是路径是 ~/.market-watch/ —— 但**接管前
+# 必须先反向同步**：冷备 state 若停更数日，pending/rate/去重记账会回退到
+# 那天，接管当轮可能重复推送。配方见 ~/.market-watch-ops/p5-drill.sh。
 ```
+
+⚠️ 2026-12-15 核查：81.4 上**没有** market-watch 的定时备份（`crontab -l`
+与 `systemctl list-timers` 都没有，`/home/qdm/backups` 里也没有对应目录）。
+目前只有手工备份这一条路 —— 别假设"应该有"。
 
 恢复前先确认相关 launchd job 不会同时写这些文件（必要时人工暂停 job，
 这是需要明确授权的操作）；恢复后跑一次自检并核对最近一条推送。
