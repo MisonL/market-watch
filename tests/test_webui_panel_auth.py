@@ -68,6 +68,10 @@ check(webui._auth_verdict("", "随便", "随便") is True,
       "② 没配 token 时给了值也放行")
 check(webui._auth_verdict("s3cr3t", "s3cr3t", None) is True,
       "② 头里给对 token 应放行")
+check(webui._auth_verdict("s3cr3t", None, None, "s3cr3t") is True,
+      "② cookie 里给对 token 应放行（日常访问靠它）")
+check(webui._auth_verdict("s3cr3t", None, "wrong", "s3cr3t") is True,
+      "② 多个候选里只要有一个对就放行")
 check(webui._auth_verdict("s3cr3t", None, "s3cr3t") is True,
       "② 查询串给对 token 应放行")
 check(webui._auth_verdict("s3cr3t", "wrong", None) is False,
@@ -76,6 +80,22 @@ check(webui._auth_verdict("s3cr3t", None, None) is False,
       "② 一个都没带必须拒绝")
 check(webui._auth_verdict("s3cr3t", "", "") is False,
       "② 空串不等于 token（空串必须拒，不能当通配）")
+
+# ---------- ②b cookie 解析 ----------
+class _H:
+    def __init__(self, v):
+        self._v = v
+
+    def get(self, k):
+        return self._v if k == "Cookie" else None
+
+
+check(webui._cookie_token(_H("a=1; mw_panel_tok=abc; b=2")) == "abc",
+      "②b 能从多个 cookie 里取出 mw_panel_tok")
+check(webui._cookie_token(_H("a=1")) == "",
+      "②b 没有该 cookie 时返回空串（不能返回 None 之类的假值）")
+check(webui._cookie_token(_H(None)) == "",
+      "②b 没有 Cookie 头时返回空串")
 
 # ---------- ③ 常量时间比较 ----------
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
@@ -97,6 +117,17 @@ for _n in _ast_a.walk(_tree):
         _doget = _n
 check(_doget is not None, "④ 源码里找不到 do_GET")
 _guarded = False
+# 先找出"把 `_auth_verdict(...)` 的返回值存进变量"的那些名字（新写法是
+# `_known = _auth_verdict(...)`，再由 `if not _known:` 拦 401）。
+_auth_vars = set()
+for _n in _ast_a.walk(_doget):
+    if isinstance(_n, _ast_a.Assign) and isinstance(_n.value, _ast_a.Call) \
+            and isinstance(_n.value.func, _ast_a.Name) \
+            and _n.value.func.id == "_auth_verdict":
+        for _t in _n.targets:
+            if isinstance(_t, _ast_a.Name):
+                _auth_vars.add(_t.id)
+
 for _n in _ast_a.walk(_doget):
     if not isinstance(_n, _ast_a.If):
         continue
@@ -105,7 +136,9 @@ for _n in _ast_a.walk(_doget):
               if isinstance(c, _ast_a.Call)
               and isinstance(c.func, _ast_a.Name)
               and c.func.id == "_auth_verdict"]
-    if not _calls:
+    # 两种接法都算接线：测试里直接调，或测试里引用 `_auth_verdict` 的结果变量
+    if not _calls and not any(isinstance(_c, _ast_a.Name) and _c.id in _auth_vars
+                              for _c in _ast_a.walk(_test)):
         continue
     _body_src = _ast_a.unparse(_n)
     if not ("unauthorized" in _body_src or "E401" in _body_src):
@@ -128,8 +161,8 @@ for _n in _ast_a.walk(_doget):
     _has_const_false = any(not _c.value
                            for _c in _consts_outside_calls(_test))
     _refs_token = any(isinstance(_c, _ast_a.Name) and _c.id == "PANEL_TOKEN"
-                      for _c in _ast_a.walk(_test))
-    _n_args = all(len(_c.args) == 3 for _c in _calls)
+                      for _c in _ast_a.walk(_test)) or bool(_auth_vars)
+    _n_args = all(len(_c.args) >= 2 for _c in _calls)
     if _has_const_false or not _refs_token or not _n_args:
         continue
     _guarded = True

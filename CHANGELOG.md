@@ -60,6 +60,24 @@
   2026-12-08 按 Codex 评审写的"同一天不跑第二次"那条期望 —— 两次执行的
   价值不对等：一次预热 vs 一次没有。测试里的场景 B/D 双向钉住了这个边界。
 
+### Fixed
+
+- **面板令牌上线把生产打挂 4 分钟（2026-12-15 17:23~17:27），三个连带问题
+  一起修**：加鉴权那次部署后 `health=unhealthy`、8787 探不到。三个原因叠在一起：
+  ① 容器 `MW_HOST=0.0.0.0` + `MW_HOST_ALLOW_REMOTE=1`，新判据要求"非回环必须
+  给 token" → webui **拒绝启动**（这是设计意图，但部署侧没给 token）；
+  ② 补上 token 后仍 unhealthy —— 健康检查探针没带令牌，`curl -f` 拿 401 判失败；
+  ③ 更隐蔽：`HEALTHCHECK` 在 `Dockerfile` 和 `docker-compose.yml` **各有一份**，
+  镜像改了但运行中的容器按 compose 的旧定义跑，于是"我改对了却没用"。
+  处置：`.env` 加 `MW_PANEL_TOKEN`（`compose.override.yaml` 用 `${…:?}` 映射，
+  fail-closed）、compose 的探针带令牌、**删掉 Dockerfile 里的 HEALTHCHECK**
+  （健康检查只留 compose 一份真值源）。
+- **令牌的日常使用不增加摩擦**：首次用 `/?t=<token>` 打开，服务端下发
+  `mw_panel_tok` cookie（SameSite=Strict、30 天）并 **302 到不含 token 的地址**
+  —— 随机串不会留在地址栏和浏览器历史里；之后正常访问即可。curl/脚本用
+  `X-Panel-Token` 头。自检的 `[WebUI 应答]` 探针也带令牌（否则设了 token
+  会每端点 401、面板好好的却报红）。
+
 ### Added
 
 - **定时备份（`tools/market-watch-backup` + systemd timer，2026-12-15）**：

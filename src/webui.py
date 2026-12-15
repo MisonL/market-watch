@@ -31,7 +31,7 @@ import threading
 import datetime
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 from typing import Any, NotRequired, TypedDict
 
 
@@ -141,11 +141,17 @@ def _bind_verdict(host_is_loopback, allow_remote, token):
     return None
 
 
-def _auth_verdict(expected, header_token, query_token):
-    """单个请求是否放行（纯函数）。`expected` 为空 = 未启用鉴权，恒放行。"""
+def _auth_verdict(expected, *candidates):
+    """单个请求是否放行（纯函数）。`expected` 为空 = 未启用鉴权，恒放行。
+
+    候选来源（任一命中即放行）：`X-Panel-Token` 头、查询串 `t=`、
+    `mw_panel_tok` cookie。cookie 是给**日常使用**用的 —— 用户只需带
+    `?t=<token>` 打开一次（服务端下发 cookie 并 302 去掉 URL 里的 token），
+    之后正常打开面板即可；否则每次刷新都要粘一串 32 位随机值。
+    """
     if not expected:
         return True
-    for _c in (header_token, query_token):
+    for _c in candidates:
         if _c:
             try:
                 if hmac.compare_digest(str(_c), expected):
@@ -153,6 +159,18 @@ def _auth_verdict(expected, header_token, query_token):
             except Exception:
                 continue
     return False
+
+
+COOKIE_NAME = "mw_panel_tok"
+
+
+def _cookie_token(headers):
+    """从 Cookie 头里取面板令牌（没有则空串）。"""
+    for _ck in (headers.get("Cookie") or "").split(";"):
+        _k, _, _v = _ck.partition("=")
+        if _k.strip() == COOKIE_NAME:
+            return _v.strip()
+    return ""
 
 
 _bv = _bind_verdict(_is_loopback(HOST), MW_HOST_ALLOW_REMOTE, PANEL_TOKEN)
@@ -3238,12 +3256,25 @@ class Handler(BaseHTTPRequestHandler):
         # 令牌鉴权（2026-12-15）：`MW_PANEL_TOKEN` 设了就**每个请求**都校验。
         # 查询串 `t=` 或头 `X-Panel-Token` 均可（面板 JS 从 location 里取
         # 并带给每个 /api 请求）。没设 token = 历史行为（零鉴权，仅回环）。
-        if PANEL_TOKEN and not _auth_verdict(
-                PANEL_TOKEN, self.headers.get("X-Panel-Token"),
-                (q.get("t") or [""])[0]):
-            return self._send(401, json.dumps(
-                {"error": "unauthorized", "k": "E401",
-                 "hint": "带 ?t=<MW_PANEL_TOKEN> 或用 X-Panel-Token 头"}))
+        if PANEL_TOKEN:
+            _qtok = (q.get("t") or [""])[0]
+            _known = _auth_verdict(PANEL_TOKEN, _cookie_token(self.headers),
+                                   self.headers.get("X-Panel-Token"))
+            if not _known:
+                if _auth_verdict(PANEL_TOKEN, _qtok):
+                    # 用 `?t=` 打开过一次 → 下发 cookie，再 302 到**不含 token**
+                    # 的地址（别让随机串留在地址栏与浏览器历史里）。
+                    _keep = [(k, v[0]) for k, v in q.items() if k != "t"]
+                    _loc = u.path + ("?" + urlencode(_keep) if _keep else "")
+                    return self._send(
+                        302, "", "text/plain; charset=utf-8",
+                        {"Location": _loc,
+                         "Set-Cookie": (f"{COOKIE_NAME}={PANEL_TOKEN}; "
+                                        f"Path=/; Max-Age=2592000; "
+                                        f"SameSite=Strict")})
+                return self._send(401, json.dumps(
+                    {"error": "unauthorized", "k": "E401",
+                     "hint": "带 ?t=<MW_PANEL_TOKEN> 打开一次即可（会记住）"}))
         try:
             if path == "/":
                 return self._send(200, PAGE, "text/html; charset=utf-8")

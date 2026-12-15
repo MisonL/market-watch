@@ -55,9 +55,30 @@ sed -i 's|image: market-watch:mw-sdk-<旧>|image: market-watch:mw-sdk-<新>|' \
 docker compose up -d
 # 5) 验证（三条缺一不可）
 docker inspect market-watch --format '{{.State.Health.Status}}'
+# 面板**要带令牌**（容器绑 0.0.0.0，故必须设 MW_PANEL_TOKEN；见下）
+TOK=$(grep '^MW_PANEL_TOKEN=' /home/qdm/market-watch/.env | cut -d= -f2)
+curl -s -m 4 -o /dev/null -w '%{http_code}\n' \
+  -H "X-Panel-Token: $TOK" http://127.0.0.1:8787/
+# 没带令牌必须是 401（不是 200）—— 这条是"鉴权真的生效了"的判据
 curl -s -m 4 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/
 docker exec market-watch grep '^RESULT ' /app/logs/selfcheck.out | tail -1
 ```
+
+**面板令牌**：容器里 `MW_HOST=0.0.0.0`，而新判据要求"非回环绑定必须给
+token"，所以 `.env` 里必须有 `MW_PANEL_TOKEN`（`compose.override.yaml` 用
+`${MW_PANEL_TOKEN:?…}` 映射，缺了直接启动失败 —— fail-closed）。浏览器侧
+只需**第一次**用 `http://127.0.0.1:8787/?t=<token>` 打开：服务端会下发
+`mw_panel_tok` cookie 并 302 到不含 token 的地址，之后正常访问即可。
+令牌只存在宿主 `.env`（600）里，不进镜像层；换令牌 = 改 `.env` 后
+`docker compose up -d`（cookie 会失效，重新用 `?t=` 打开一次）。
+
+⚠️ 两个必踩的坑（2026-12-15 实测，合计让面板挂了 4 分钟）：
+
+- **健康检查探针也要带令牌**，否则 `curl -f` 拿 401 → 容器恒 unhealthy
+  （面板本身 401/200/302 全对，只有 healthcheck 在报失败，很容易看错方向）；
+- **健康检查只许有一份定义**：`Dockerfile` 的 `HEALTHCHECK` 与
+  `docker-compose.yml` 的 `healthcheck` 会互相覆盖 —— 这次是镜像改了、
+  运行中的容器仍按 compose 的旧定义跑。现在 `Dockerfile` 不再自带。
 
 **切换时机**：避开推送槽位（09:25 / 10:00 / 11:30 / 13:30 / 14:30 / 15:00）、
 正在跑的那一轮，**以及调研 Agent 的窗口（16:05~17:55）**。

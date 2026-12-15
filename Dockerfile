@@ -76,8 +76,14 @@ ENV TZ=Asia/Shanghai \
 USER mw
 
 # 健康检查：webui 的 /api/health（只读，不产生副作用）
-HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${MW_PORT:-8787}/api/health" >/dev/null || exit 1
+# ⚠️ 2026-12-15：面板设了 `MW_PANEL_TOKEN` 时，健康检查**也必须带令牌** ——
+# 否则探针拿到 401、`curl -f` 判失败，容器恒 unhealthy（实测：加鉴权那版
+# 一上线就 unhealthy，8787 探不到）。不设 token 时行为完全不变。
+# 健康检查**只在 docker-compose.yml 里定义**（2026-12-15）。
+#
+# ⚠️ 原先这里也有一份，于是"改镜像"和"改 compose"会各自生效 —— 这次就踩了：
+# 镜像里已经改成带令牌的探针，运行中的容器却仍按 compose 的旧定义跑，
+# 结果面板 401/200/302 全对、容器恒 unhealthy。一份真值源比方便重要。
 
 # 暴露 webui 端口（仅容器内部使用时可不映射）
 EXPOSE 8787
