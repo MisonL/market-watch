@@ -56,9 +56,59 @@ try:
 except Exception:
     IS_TEST_PROCESS = False
 
-# 生产根（未被 MW_DIR 覆盖时的那个）。用于判断"这次写是不是在写穿线上"。
-PROD_DIR = os.path.expanduser("~/.market-watch")
-IS_PROD_ROOT = (os.path.normpath(DIR) == os.path.normpath(PROD_DIR))
+def in_container(environ=None):
+    """是否运行在容器里（无 launchd，调度交给 scheduler.py）。
+
+    `MW_CONTAINER=1` 由镜像写死（见 Dockerfile），另外认 docker/podman 的
+    运行时标记文件 —— 派生镜像不设 ENV 时也能认出来。
+
+    ⚠️ 放在文件前部：下面 `prod_root()` 要用它，而 2026-12-15 之前它定义在
+    尾部，于是判断"生产根"的三处只能硬编码 `~/.market-watch` —— 容器部署
+    里那个目录**不存在**，所有"这是不是生产"的判据在容器里恒假：
+      · `[沙箱 webhook 隔离]` 报「读不到生产 config.json」→ 未验证
+      · `[主链路存活]` 判成"沙箱环境"→ 存活检查在生产里**从没真正跑过**
+      · `[调度方式]`/plist 对账一堆项恒"未验证"
+    一次迁移（Mac → 容器）把 9 项判据同时变成瞎的，而面板显示"无异常"。
+    """
+    _env = os.environ if environ is None else environ
+    if _env.get("MW_CONTAINER") == "1":
+        return True
+    return bool(os.path.exists("/.dockerenv")
+                or os.path.exists("/run/.containerenv"))
+
+
+def prod_root():
+    """**本部署**的生产根。
+
+    宿主部署是 `~/.market-watch`；容器部署是镜像里的 `MW_DIR`（`/app`，
+    conf/ state/ logs/ 由 compose 挂进去）。`MW_PROD_DIR` 可显式覆盖
+    （派生镜像换了目录时用）。
+    """
+    _explicit = os.environ.get("MW_PROD_DIR")
+    if _explicit and _explicit.strip():
+        return os.path.abspath(_explicit)
+    if in_container() and os.path.isdir("/app"):
+        return os.path.abspath("/app")
+    return os.path.abspath(os.path.expanduser("~/.market-watch"))
+
+
+def is_prod_root(path=None):
+    """`path`（默认 DIR）是不是生产根。
+
+    ⚠️ 判据只能有一份：`_sandbox_live = MW_DIR and MW_DIR != 生产根` 这类
+    写法一旦各自硬编码生产根，容器里就会把生产自己判成沙箱。
+    """
+    _p = path if path is not None else DIR
+    return os.path.normpath(os.path.abspath(_p)) == os.path.normpath(prod_root())
+
+
+# 生产根判据的**唯一入口**是 `prod_root()` / `is_prod_root()`（2026-12-15）。
+#
+# ⚠️ 原先这里还有一个 `PROD_DIR = expanduser("~/.market-watch")` 常量，被各
+# 模块当成"生产根参照"用 —— 容器迁移后它指向一个不存在的目录，于是 9 项
+# 检查同时变瞎。常量已删（自检的「死常量」守卫当场抓到它没人引用，
+# 说明这次是真的收敛干净了）；要用生产根请调 `prod_root()`，别重新引一个。
+IS_PROD_ROOT = is_prod_root(DIR)
 
 
 def is_writing_through():
@@ -276,19 +326,6 @@ LAUNCHD_PREFIX = os.environ.get("MW_LAUNCHD_PREFIX", "com.mison.market")
 #
 # 所以把「谁在调度」收敛成本模块的两个事实，webui 与 selfcheck 共用同一份
 # 判据 —— 同一真值抄三份是本仓库反复踩过的坑（见 LAUNCHD_PREFIX 的注释）。
-def in_container(environ=None):
-    """是否运行在容器里（无 launchd，调度交给 scheduler.py）。
-
-    `MW_CONTAINER=1` 由镜像写死（见 Dockerfile），另外认 docker/podman 的
-    运行时标记文件 —— 派生镜像不设 ENV 时也能认出来。
-    """
-    _env = os.environ if environ is None else environ
-    if _env.get("MW_CONTAINER") == "1":
-        return True
-    return bool(os.path.exists("/.dockerenv")
-                or os.path.exists("/run/.containerenv"))
-
-
 def scheduler_pid():
     """容器调度器声明的 PID（读 state/scheduler.pid）；读不到返回 None。
 

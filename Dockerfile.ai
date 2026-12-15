@@ -35,9 +35,16 @@ RUN curl -fsSL -o /tmp/keenable-installer.sh https://github.com/keenableai/keena
 RUN pip install --no-cache-dir claude-agent-sdk==0.2.165
 COPY agent/pyproject.toml agent/uv.lock agent/run.py agent/CLAUDE.md agent/memory.example.md /app/agent/
 COPY agent/src/ /app/agent/src/
+# ⚠️ 2026-12-15：`COPY` 落进来的是 **root:root**，而运行用户是 mw（uid 10001）
+# —— 自检的「敏感文件权限」项对 root 属主的文件**没法收紧**，只能报
+# 「宿主侧处理」，而宿主上根本没有这个文件（它在镜像层里）。结果是容器
+# 部署每天固定一条 ⚠️未验证，谁都处理不掉。修法：属主还给 mw，再把 lock
+# 这类敏感文件收到 600（顺序不能反：先 a+rX 再收 600）。
 RUN pip install --no-cache-dir uv \
  && cd /app/agent && uv sync --frozen --no-dev \
- && chmod -R a+rX /app/agent
+ && chown -R mw:mw /app/agent \
+ && chmod -R a+rX /app/agent \
+ && chmod 600 /app/agent/uv.lock
 RUN claude --version && firecrawl --version && keenable --version \
  && python3 -c "import claude_agent_sdk as s; print('bridge-sdk', s.__version__)" \
  && /app/agent/.venv/bin/python -c "import claude_agent_sdk as s; print('agent-sdk', s.__version__)"

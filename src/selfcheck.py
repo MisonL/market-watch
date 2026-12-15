@@ -11,7 +11,11 @@ import subprocess as _subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from paths import DIR  # noqa: E402  （路径单一真值源，见 src/paths.py）
-    from paths import p_log, p_conf, p_hist, p_state, p_cache, CACHE_DIR, LOGS_DIR, MAIN_ROOT
+    from paths import (p_log, p_conf, p_hist, p_state, p_cache,  # noqa: E402
+                       CACHE_DIR, LOGS_DIR, MAIN_ROOT,
+                       # 生产根的单一判据（2026-12-15：容器部署里
+                       # `~/.market-watch` 不存在，硬编码它会把生产判成沙箱）
+                       prod_root, is_prod_root, in_container)
 except Exception as _paths_e:      # noqa: BLE001
     # ⚠️ 2026-11-01 修（P2）：自检原先在**第 7 行**就 import paths，坏掉时
     # 进程直接崩，连「自检失败」的 rc≠0 webhook 告警都发不出去 ——
@@ -1318,6 +1322,22 @@ def _snap_id(obj):
 # 局部变量跨不过去（`[实测]` 第一版写成局部 -> `_main` 里 NameError）。
 _unverified: list = [0]
 
+# ⚠️ 「不适用」与「未验证」是**两件事**，必须分开计数（2026-12-15）。
+#
+#   未验证 = 这项本该能验，但这一轮没验成（配额耗尽、探针被跳过…）→ 值得排查
+#   不适用 = 这个**部署形态里根本没有这个东西**（容器部署没有 launchd/plist）
+#
+# 原先两者混在 `_unverified` 里：容器部署恒定打出「9 项未验证」，
+# 数字一恒定就等于没有信号（告警疲劳），而真正该看的那几项也被它淹掉 ——
+# 2026-12-15 我本人就因为这个数字去翻 selfcheck.out，结果把历史轮次的 ❌
+# 读成了本轮的。宿主部署上这些项照旧算「未验证」（那里确实该验）。
+_na: list = [0]
+
+
+def _na_hit(n=1):
+    """记一项「不适用」（容器部署里没有对应宿主机制时用，见 `_na` 的注释）。"""
+    _na[0] += n
+
 
 def _snap_stubs():
     """记录所有**可被检查项桩掉**的符号的启动快照，供 main() 末尾查桩泄漏。
@@ -2102,7 +2122,25 @@ def _safe_eval_arith(expr, names):
                 {"__builtins__": {}}, names)
 
 
-def _result_line(rc, n_err, n_unv, ts=None):
+def _sched_watch_interval():
+    """容器部署里 `watch` 的调度间隔（秒）；取不到返回 None。
+
+    真值源是 `scheduler.py` 的 `JOBS` 表 —— 与 launchd 主站读 plist 的
+    `StartInterval` 同性质（"谁在调度，就按谁的间隔判"）。原先 HOT_TTL 那段
+    只认 plist，容器里必然 FileNotFoundError → 恒定「未验证」，
+    「缓存会不会跨轮复用」这条判据在容器部署里**从来没跑过**（2026-12-15）。
+    """
+    try:
+        import scheduler as _S
+        for _row in getattr(_S, "JOBS", ()) or ():
+            if len(_row) >= 3 and _row[0] == "watch":
+                return int(_row[2])
+    except Exception:
+        pass
+    return None
+
+
+def _result_line(rc, n_err, n_unv, ts=None, n_na=0):
     """本轮自检的**单行机读结论** —— `grep '^RESULT ' logs/selfcheck.out | tail -1`。
 
     ⚠️ 为什么要有它（2026-12-15 实盘踩坑）：`selfcheck.out` 是**追加**的累积
@@ -2118,12 +2156,17 @@ def _result_line(rc, n_err, n_unv, ts=None):
     肉眼/正则都抓不住归属。这一行把「本轮的 rc / ❌ 数 / 未验证数 / 时刻」
     绑在一行里：取最后一条 `^RESULT ` 就是当前状态，无需回溯轮次边界。
 
-    格式固定为 `RESULT rc=<0|1|2> fails=<int> unverified=<int> at=<ts>`，
+    格式固定为 `RESULT rc=<0|1|2> fails=<int> unverified=<int> na=<int> at=<ts>`，
     字段顺序与名字稳定（有测试钉住）。
+
+    `unverified` 与 `na` 分开：前者是"该验没验成"（配额/探针被跳过），
+    后者是"这个部署形态里根本没有"（容器无 launchd/plist）。混在一起时
+    容器部署恒定 9，数字失去信号（见 `_na` 的注释）。
     """
     if ts is None:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    return (f"RESULT rc={rc} fails={n_err} unverified={n_unv} at={ts}")
+    return (f"RESULT rc={rc} fails={n_err} unverified={n_unv} "
+            f"na={n_na} at={ts}")
 
 
 def main():
@@ -2391,7 +2434,7 @@ def main():
                   "却没在触发路径上打印 ❌（缺陷：报了缺陷却无法定位）")
         # 本轮机读结论（见 `_result_line` 的 ⚠️）：放在所有可能补打 ❌ 的
         # 分支**之后**，计数才与本轮实际输出一致。
-        print(_result_line(_rc, _cout.n_err, _unverified[0]))
+        print(_result_line(_rc, _cout.n_err, _unverified[0], n_na=_na[0]))
         return _rc
     except BaseException as _e:
         # ⚠️ `_main()` 自己崩了（或被测模块导入时 `sys.exit`）也必须留下
@@ -2413,7 +2456,7 @@ def main():
         # 崩了也要留机读结论 —— 否则这一轮在 `grep '^RESULT '` 里是空白，
         # "自检自己坏了"与"这轮没跑"又分不出来了。
         print(_result_line(2, getattr(locals().get("_cout"), "n_err", 0),
-                           _unverified[0]))
+                           _unverified[0], n_na=_na[0]))
         return 2          # 与"有异常"(1) 区分：2 = 自检自己坏了
     finally:
         if _LOG_BAK is not None:
@@ -5958,7 +6001,23 @@ def _main(ok_all):
         _la_e = (os.environ.get("MW_LAUNCHAGENTS")
                  or os.path.expanduser("~/Library/LaunchAgents"))
         _wpl_e = os.path.join(_la_e, f"{_ldp_w}watch.plist")
-        if not os.path.exists(_wpl_e):
+        def _eff_w(_v):
+            """把原始值归一成**生效档位**（与 marketlib 同口径）。"""
+            if _v in ("default", "none"):
+                return ""
+            if _v in ("low", "medium", "high", "xhigh", "max"):
+                return _v
+            return "low"          # 空值/非法值都生效为 low
+
+        if not os.path.exists(_wpl_e) and in_container():
+            # 容器部署：没有 plist，但 watch 子进程的环境由 scheduler 从
+            # **同一份容器 ENV** 继承 —— 这里能真正核对档位，不是"未验证"。
+            _selfraw_c = (os.environ.get("MW_AI_EFFORT")
+                          or "").strip().lower()
+            print(f"  ✅ MW_AI_EFFORT 生效档位 "
+                  f"{_eff_w(_selfraw_c) or 'CLI 默认'}"
+                  f"（容器部署：watch 与自检继承同一份 ENV，无 plist 可对账）")
+        elif not os.path.exists(_wpl_e):
             _unverified[0] += 1
             print(f"  ⚠️  {os.path.basename(_wpl_e)} 不存在 —— "
                   f"MW_AI_EFFORT 对账本轮未验证（全新安装/异机属正常）")
@@ -5972,14 +6031,6 @@ def _main(ok_all):
                               or "").strip().lower()
                 _selfraw_e = (os.environ.get("MW_AI_EFFORT")
                               or "").strip().lower()
-
-                def _eff_w(_v):
-                    """把原始值归一成**生效档位**（与 marketlib 同口径）。"""
-                    if _v in ("default", "none"):
-                        return ""
-                    if _v in ("low", "medium", "high", "xhigh", "max"):
-                        return _v
-                    return "low"          # 空值/非法值都生效为 low
 
                 if _wraw_e and _wraw_e not in (
                         "low", "medium", "high", "xhigh", "max",
@@ -17098,16 +17149,30 @@ def _main(ok_all):
                 # 判据从 plist 现取 StartInterval（与 [调度方式] 同一真值源），
                 # 不硬编码 300 —— 调度改了这里自动跟随。
                 try:
-                    import plistlib as _pl_ht
                     import hot as _Hht
-                    _pl_ht_p = os.path.join(
-                        os.environ.get("MW_LAUNCHAGENTS",
-                                       os.path.expanduser("~/Library/LaunchAgents")),
-                        (os.environ.get("MW_LAUNCHD_PREFIX",
-                                        "com.mison.market") + "watch.plist"))
-                    _si = _pl_ht.load(open(_pl_ht_p, "rb")).get("StartInterval")
+                    # ⚠️ 2026-12-15：间隔的真值源按**部署形态**取 ——
+                    # launchd 主站读 plist 的 StartInterval；容器部署读
+                    # scheduler.py 的 JOBS 表。原先只认 plist，容器里必然
+                    # FileNotFoundError → 恒定「未验证」，于是「缓存会不会
+                    # 跨轮复用」这条判据在容器部署里从没真正跑过。
+                    _si = None
+                    _si_src = ""
+                    if in_container():
+                        _si = _sched_watch_interval()
+                        _si_src = "scheduler.py JOBS 的 watch 间隔"
+                    else:
+                        import plistlib as _pl_ht
+                        _pl_ht_p = os.path.join(
+                            os.environ.get(
+                                "MW_LAUNCHAGENTS",
+                                os.path.expanduser("~/Library/LaunchAgents")),
+                            (os.environ.get("MW_LAUNCHD_PREFIX",
+                                            "com.mison.market") + "watch.plist"))
+                        _si = _pl_ht.load(
+                            open(_pl_ht_p, "rb")).get("StartInterval")
+                        _si_src = "plist StartInterval"
                     if not isinstance(_si, int) or _si <= 0:
-                        print(f"  ⚠️  plist StartInterval={_si!r} 读不到，"
+                        print(f"  ⚠️  {_si_src}={_si!r} 读不到，"
                               f"HOT_TTL 判定本轮未验证")
                         _unverified[0] += 1
                     elif _Hht.HOT_TTL > _si:
@@ -17117,7 +17182,7 @@ def _main(ok_all):
                         ok_all = False
                     else:
                         print(f"  ✅ HOT_TTL={_Hht.HOT_TTL}s ≤ 调度间隔 "
-                              f"{_si}s（缓存不会跨轮复用）")
+                              f"{_si}s（{_si_src}；缓存不会跨轮复用）")
                 except Exception as _e7ht:
                     _unverified[0] += 1
                     print(f"  ⚠️  HOT_TTL 判定无法完成（本轮未验证）: "
@@ -17971,8 +18036,11 @@ def _main(ok_all):
             print("  ⏭️ 不适用：无 launchd（容器部署）—— "
                   "调度由 src/scheduler.py 接管")
             print("     launchd 专有判据（plist 一致性 / StartInterval 对账）"
-                  "在本部署下无意义（本轮未验证）")
-            _unverified[0] += 1
+                  "在本部署下无意义（计入「不适用」）")
+            # ⚠️ 2026-12-15：归「不适用」而不是「未验证」——容器部署里
+            # launchd 根本不存在，这不是"这轮没验成"，是"这里没有这个东西"。
+            # 混进 `_unverified` 会让结论行恒定报 9 项，信号归零。
+            _na_hit()
         else:
             print(f"  ❌ launchctl list 失败且**找不到调度器**：{e}")
             print("     既没有 launchd、也没有 src/scheduler.py 在跑 —— "
@@ -20569,7 +20637,11 @@ def _main(ok_all):
     print("\n[沙箱 webhook 隔离]")
     try:
         import json as _jw
-        _prod_dir = os.path.abspath(os.path.expanduser("~/.market-watch"))
+        # ⚠️ 2026-12-15：生产参照必须走 `paths.prod_root()`。容器部署里
+        # `~/.market-watch` 不存在 → 原先 `_real_w` 恒空 → 本项永远「未验证」，
+        # 而容器里的变异沙箱恰恰是**从 /app/conf 拷的** config —— 最该防的
+        # 那个场景反而成了盲区。
+        _prod_dir = os.path.abspath(prod_root())
         _real_w = ""
         try:
             _real_w = (_jw.load(open(os.path.join(_prod_dir, "conf", "config.json"),
@@ -20619,7 +20691,13 @@ def _main(ok_all):
         # 加环境变量覆盖：默认行为不变，沙箱可显式指定。
         _la = _os.environ.get("MW_LAUNCHAGENTS") or _os.path.expanduser(
             "~/Library/LaunchAgents")
-        if not _os.path.isdir(_la):
+        if not _os.path.isdir(_la) and in_container():
+            # 容器部署：`~/Library/LaunchAgents` 是 macOS 特有的东西，
+            # 这里**没有**它 —— 归「不适用」，不是"没验成"（2026-12-15）。
+            _na_hit()
+            print(f"  ⏭️ 不适用：容器部署无 LaunchAgents（{_la}）"
+                  f" —— launchd 定时任务体检在本部署下不存在")
+        elif not _os.path.isdir(_la):
             # 目录不存在 = **本项什么都没验证成**（下面 for 循环每个都
             # `continue`，整段零覆盖）。原先只打 ⚠️、不计入 `_unverified`，
             # 于是总体仍报「✅ 正常（全部检查项均已验证）」—— 与
@@ -21050,9 +21128,15 @@ def _main(ok_all):
             print(f"  ✅ launchd 日志路径与 harden/rotate 名单交叉一致"
                   f"（{len(_seen3c)} 条对账）")
     except Exception as _e3c:
-        print(f"  ⚠️  无法交叉核对 launchd 日志路径: "
-              f"{type(_e3c).__name__}: {_e3c}（计入未验证）")
-        _unverified[0] += 1
+        if in_container():
+            # 容器部署没有 plist，这条对账**无对象**（2026-12-15）。
+            _na_hit()
+            print(f"  ⏭️ 不适用：容器部署无 launchd plist —— "
+                  f"日志路径交叉核对无对象（{type(_e3c).__name__}，计入不适用）")
+        else:
+            print(f"  ⚠️  无法交叉核对 launchd 日志路径: "
+                  f"{type(_e3c).__name__}: {_e3c}（计入未验证）")
+            _unverified[0] += 1
 
     # 3d) 日志轮转的**行为**正确性 —— 不是"有没有调用"，而是"轮转对不对"。
     #
@@ -22019,7 +22103,10 @@ def _main(ok_all):
         # 按项目纪律用 `MW_DIR=$(mktemp -d)` 手跑时目录名是 /tmp/tmp.XXXX，
         # 盘中会读沙箱的空 beat.json → 误报「主链路停摆」、rc=1。
         # 判据是「MW_DIR 存在且不是生产根」。
-        _prod_live = os.path.abspath(os.path.expanduser("~/.market-watch"))
+        # ⚠️ 2026-12-15：同上。容器里 `MW_DIR=/app` 而生产参照原是
+        # `~/.market-watch`（不存在）→ 生产自己被判成"沙箱环境"，
+        # `[主链路存活]` 在容器部署里**一次都没真正跑过**（恒计入未验证）。
+        _prod_live = os.path.abspath(prod_root())
         _sandbox_live = bool(_mw_live) and _mw_live != _prod_live
         # ⓪ `is_stale` 的**判别力**必须先钉住（与盘中/沙箱无关，永远可测）。
         #
@@ -22824,9 +22911,14 @@ def _main(ok_all):
         # 读者只知道"有异常"，不知道还有多少项压根没跑成。
         # 两者是正交的信息：`ok_all` 说"有没有发现缺陷"，
         # `_unverified` 说"有多少项没验证成" —— 可以同时非零。
-        if _unverified[0]:
+        if _unverified[0] or _na[0]:
+            _tail = []
+            if _unverified[0]:
+                _tail.append(f"{_unverified[0]} 项**本轮未验证**")
+            if _na[0]:
+                _tail.append(f"{_na[0]} 项**不适用**（本部署无对应机制）")
             print(f"总体: ⚠️  有异常，见上"
-                  f"（另有 {_unverified[0]} 项**本轮未验证**）")
+                  f"（另有 {'、'.join(_tail)}）")
         else:
             print("总体: ⚠️  有异常，见上")
         return 1
@@ -22841,8 +22933,12 @@ def _main(ok_all):
         # —— 11-05 生产那轮「另有 2 项」而 grep 只命中 1 行，第二项是
         # AI 冒烟卡死（只打了 ❌、没写「未验证」）。已在那个分支补上，
         # 并由 [检查项可失败性] 的反向不变量守着（见 15y2）。
-        print(f"总体: ⚠️  无异常，但有 {_unverified[0]} 项**本轮未验证**"
-              f" —— 不代表这些项通过（grep「未验证」看是哪几项）")
+        _tail = [f"{_unverified[0]} 项**本轮未验证**"]
+        if _na[0]:
+            _tail.append(f"{_na[0]} 项**不适用**"
+                         f"（本部署无对应机制，不是缺陷）")
+        print(f"总体: ⚠️  无异常，但有 " + "，".join(_tail)
+              + " —— 未验证的不代表通过（grep「未验证」看是哪几项）")
         return 0
     print("总体: ✅ 正常（全部检查项均已验证）")
     return 0

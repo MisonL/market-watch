@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **容器部署的「生产根」判据收敛到 `paths.prod_root()` / `is_prod_root()`
+  （2026-12-15）**：2026-12-14 生产从 Mac 迁到容器的 81.4（`MW_DIR=/app`，
+  conf/state/logs 由 compose 挂进去），而"这是不是生产根"到处硬编码
+  `~/.market-watch` —— 容器里那个目录**不存在**，一次迁移把 9 项检查同时
+  变成瞎的：
+  · `[沙箱 webhook 隔离]` 报「读不到生产 config.json」→ 未验证，而容器里
+    的变异沙箱恰恰**是从 /app/conf 拷的** config，最该防的场景成了盲区；
+  · `[主链路存活]` 把生产自己判成「沙箱环境」→ 存活检查**一次都没真跑过**；
+  · `[调度方式]`/plist 对账/HOT_TTL 间隔/MW_AI_EFFORT 对账 → 恒"未验证"。
+  修法：`prod_root()`（宿主 `~/.market-watch`，容器 `/app`，`MW_PROD_DIR`
+  可覆盖）+ `is_prod_root()`，selfcheck 里两处生产参照改走它；死常量
+  `PROD_DIR` 删除（自检的「死常量」守卫当场抓到它已没人引用）。
+- **「不适用」与「未验证」分开计数**：容器部署恒定打出「9 项未验证」，
+  数字一恒定就没有信号（当天我自己就因为这个数字去翻 selfcheck.out，
+  把历史轮次的 ❌ 读成了本轮的）。新增 `_na` 计数：launchd 专有判据、
+  无 LaunchAgents 目录、plist 日志路径对账在容器里归「不适用」；
+  结论行与 `RESULT` 行都分别报数（`unverified=2 na=2`）。
+- **两项容器形态的判据从"未验证"变成真检查**：`HOT_TTL` 的调度间隔改从
+  `scheduler.py` 的 `JOBS` 表取（与 launchd 主站读 plist `StartInterval`
+  同性质），`MW_AI_EFFORT` 按容器 ENV（watch 与自检继承同一份）核对。
+- **`Dockerfile.ai`：`agent/` 的属主还给 `mw`，`uv.lock` 收到 600**。
+  `COPY` 落进来的是 root:root，而运行用户是 mw —— 自检的敏感文件权限项
+  对 root 属主的文件**没法收紧**，只能报「宿主侧处理」，可宿主上根本没有
+  这个文件（在镜像层里），于是容器部署每天固定一条谁都处理不掉的 ⚠️。
+
 ### Added
 
 - **自检的单行机读结论 `RESULT rc=… fails=… unverified=… at=…`

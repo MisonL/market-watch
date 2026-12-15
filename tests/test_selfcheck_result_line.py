@@ -49,11 +49,11 @@ def check(cond, msg):
 
 
 _FMT = re.compile(r"^RESULT rc=(0|1|2) fails=(\d+) unverified=(\d+) "
-                  r"at=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})$")
+                  r"na=(\d+) at=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})$")
 
 # ---------- ① 纯函数格式 ----------
 for _rc, _err, _unv in ((0, 0, 0), (0, 0, 9), (1, 3, 0), (1, 2, 5), (2, 0, 0)):
-    _line = S._result_line(_rc, _err, _unv, ts="2026-12-15 10:02:35")
+    _line = S._result_line(_rc, _err, _unv, ts="2026-12-15 10:02:35", n_na=2)
     check("\n" not in _line, f"① RESULT 行必须单行，实际 {_line!r}")
     _m = _FMT.match(_line)
     check(_m is not None, f"① 格式不符（字段名/顺序/类型要稳定）：{_line!r}")
@@ -61,7 +61,7 @@ for _rc, _err, _unv in ((0, 0, 0), (0, 0, 9), (1, 3, 0), (1, 2, 5), (2, 0, 0)):
           and _m.group(3) == str(_unv),
           f"① 字段值写错：期望 rc={_rc} fails={_err} unverified={_unv}，"
           f"实际 {_line!r}")
-    check(_m.group(4) == "2026-12-15 10:02:35", f"① 时刻没写对：{_line!r}")
+    check(_m.group(5) == "2026-12-15 10:02:35", f"① 时刻没写对：{_line!r}")
 
 # 默认时刻：不传 ts 时自己取当前时间（格式仍须匹配）
 _m0 = _FMT.match(S._result_line(0, 0, 0))
@@ -73,14 +73,14 @@ check(S._result_line(2, 0, 0, ts="2026-12-15 10:02:35").startswith("RESULT rc=2 
 
 # ---------- ③ 接线守卫：main() 真的打印它了吗 ----------
 _src = inspect.getsource(S.main)
-check("print(_result_line(_rc, _cout.n_err, _unverified[0]))" in _src,
+check("print(_result_line(_rc, _cout.n_err, _unverified[0], n_na=_na[0]))" in _src,
       "③ main() 的正常返回路径没有打印 RESULT 行 —— 机制加了没接线")
 check("_result_line(2," in _src,
       "③ main() 的崩溃路径（rc=2）也要留 RESULT 行，否则那一轮在 grep 里是空白")
 # 位置：必须在 `_main(ok_all)` 之后、在"补打 ❌"分支之后
 _i_main = _src.find("_rc = _main(ok_all)")
 _i_fix = _src.find("if _rc == 1 and _cout.n_err == 0:")
-_i_res = _src.find("print(_result_line(_rc, _cout.n_err, _unverified[0]))")
+_i_res = _src.find("print(_result_line(_rc, _cout.n_err, _unverified[0], n_na=_na[0]))")
 check(_i_main != -1 and _i_fix != -1 and _i_res != -1,
       "③ 找不齐 main() 里的三个锚点（_main 调用 / 补打 ❌ 分支 / RESULT 打印）")
 check(_i_res > _i_fix > _i_main,
