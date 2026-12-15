@@ -141,48 +141,15 @@ python3 src/selfcheck.py
 - `conf/sectors.json`、`conf/plan.md`：关注板块与计划
 
 备份到**仓库外**的位置（外置盘、NAS 或独立目录），不要放在 `state/`
-里面。容器部署下这些目录都在 81.4 的 `/home/qdm/market-watch/`（bind mount），
-**在宿主上直接 rsync 即可**，不用进容器：
+里面：
 
 ```bash
-# 在 81.4 上
-BACKUP="/home/qdm/backups/market-watch/$(date +%Y%m%d-%H%M%S)"
+BACKUP="$HOME/Backups/market-watch/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BACKUP"
 rsync -a --exclude '*.lock' \
-  /home/qdm/market-watch/state /home/qdm/market-watch/conf \
-  /home/qdm/market-watch/agent-state "$BACKUP"/
+  ~/.market-watch/state ~/.market-watch/conf "$BACKUP"/
 chmod -R go-rwx "$BACKUP"
-
-# 冷备（Mac）那份也要同一句，只是路径是 ~/.market-watch/ —— 但**接管前
-# 必须先反向同步**：冷备 state 若停更数日，pending/rate/去重记账会回退到
-# 那天，接管当轮可能重复推送。配方见 ~/.market-watch-ops/p5-drill.sh。
 ```
-
-**定时备份（2026-12-15 起已装）**：`tools/market-watch-backup` +
-`tools/systemd/market-watch-backup.{service,timer}`，每天 20:30（收盘与 agent
-窗口都结束后）拍一份到 `/home/qdm/backups/market-watch/<YYYYmmdd-HHMMSS>/`，
-保留 14 份，`last_status.json` 记最近一次的 ok/字节数/路径。
-
-```bash
-# 安装（已经装好；换机器或改保留份数时用）
-sudo install -m 755 tools/market-watch-backup /usr/local/bin/
-sudo install -m 644 tools/systemd/market-watch-backup.service \
-                 tools/systemd/market-watch-backup.timer /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now market-watch-backup.timer
-systemctl list-timers market-watch-backup.timer
-```
-
-两个细节值得记住：
-
-- **必须以 root 跑**：源目录属主是容器用户（uid 10001、700/600），宿主 qdm
-  读不了（`p5-drill.sh` 里记着同一件事）。快照拷完再 `chown -R qdm:qdm`，
-  于是 qdm 能读能核，可直接当恢复源，权限仍是 600/700。
-- **恢复**：`sudo rsync -a --chown=10001:10001 <快照>/state/ /home/qdm/market-watch/state/`
-  —— 属主必须对齐容器 UID，否则容器里的 mv 进程写不进去。已用
-  `--chown=10001:10001` 拷单文件到 /tmp 演练过。
-
-⚠️ 备份落在**同一台宿主**上：宿主盘坏就一起没了。真正的异地副本（NAS /
-另一台机）还没做 —— 见文末"未做"。
 
 恢复前先确认相关 launchd job 不会同时写这些文件（必要时人工暂停 job，
 这是需要明确授权的操作）；恢复后跑一次自检并核对最近一条推送。
@@ -195,13 +162,3 @@ systemctl list-timers market-watch-backup.timer
 - **数据被写坏**：先停写（人工确认），从备份恢复 `state/`，再启动；
   不要用生产数据直接试迁移。
 - **GitHub Release 说明有误**：编辑 Release 说明；tag 指向不变。
-
-## 5. 还没做的（2026-12-15 核查）
-
-- **异地备份**：现在的快照落在同一台宿主的 `/home/qdm/backups/`，宿主盘坏
-  就一起没了。要真保命得同步到 NAS 或另一台机（`rsync` 一行的事，但目标
-  地址没定）。
-- **冷备（Mac）state 停更**：冷备机上的 `state/` 停在 2026-12-10。真要接管
-  必须先反向同步，否则 `pending`/`rate`/去重记账回退数日，接管当轮可能
-  重复推送。配方见 `~/.market-watch-ops/p5-drill.sh`，但**没有常规化**
-  （没有"每周同步一次冷备"的定时任务）。

@@ -26,8 +26,7 @@
 - **`docs/RELEASE.md` 的切换时机补上 agent 窗口**（`[实测]` 2026-12-15 16:13：
   在 16:05~17:55 的调研 Agent 窗口里重建容器，SIGTERM 掐掉正在跑的一轮，
   `last_run_result` 记成 `rc=1 push=sigterm`，自检随即报「当日调研失败」——
-  这是**真告警**、机制正常，但白丢一个窗口）。另补「5. 还没做的」：
-  异地备份、冷备 state 停更。
+  这是**真告警**、机制正常，但白丢一个窗口）。
 - **两项容器形态的判据从"未验证"变成真检查**：`HOT_TTL` 的调度间隔改从
   `scheduler.py` 的 `JOBS` 表取（与 launchd 主站读 plist `StartInterval`
   同性质），`MW_AI_EFFORT` 按容器 ENV（watch 与自检继承同一份）核对。
@@ -80,20 +79,6 @@
 
 ### Added
 
-- **定时备份（`tools/market-watch-backup` + systemd timer，2026-12-15）**：
-  核查发现 81.4 上**没有任何** market-watch 的备份（无 crontab、无 systemd
-  timer、`/home/qdm/backups` 无对应目录）—— 宿主盘坏了，推送历史
-  （`pushes.jsonl` 含 AI 全文）、去重记账、`config.json` 一起没。现在每天
-  20:30（收盘与 agent 窗口都结束后）把 `state/` `conf/` `agent-state/`
-  `agent-memory.md` 拍到 `/home/qdm/backups/market-watch/<ts>/`，保留 14 份，
-  `last_status.json` 记最近一次的 ok/字节数/路径。
-  · 必须 **root** 跑：源目录属主是容器 UID（10001、700/600），qdm 读不了；
-    拷完 `chown -R qdm:qdm`，qdm 可读可核、可直接当恢复源，权限仍 600/700
-  · 校验是**真校验**：`state.json`/`config.json` 必须能 `json.load`、
-    `state/history` 非空，否则退出码非 0（systemd 标 failed）
-  · 保留策略只删本目录下形如 `20261215-203001` 的子目录，其他一律不碰
-  · 恢复需 `--chown=10001:10001`（已用单文件拷到 /tmp 演练过）
-  · 已知不足：副本与生产同盘，异地副本还没做（写进 RELEASE.md 第 5 节）
 - **自检的单行机读结论 `RESULT rc=… fails=… unverified=… at=…`
   （2026-12-15）**：`selfcheck.out` 是**追加**的累积文件（容器里同一个文件
   躺着 12 轮：12-08 → 12-15），直接 `grep ❌` 会把历史轮次的失败当成本轮的
@@ -169,15 +154,13 @@
 
 ### Docs
 
-- **`docs/RELEASE.md` 补上容器部署的发布/回滚/备份口径（2026-12-15）**：
+- **`docs/RELEASE.md` 补上容器部署的发布/回滚口径（2026-12-15）**：
   迁移到 81.4 之后 runbook 仍是 launchd 口径 —— 照着做会在 Mac 上改工作树、
   kickstart 一个 disabled 的 label，而生产毫无变化。新增「1b. 生产部署形态：
   容器」：代码烤进镜像所以**必须重建镜像 + 换 compose 的 `image:`**、两层构建
   的命令（`Dockerfile.ai` 的 pip/npm 要代理 build-arg）、切换时机（避开推送
   槽位 / 午间休市）、三条验证、以及换回上一行 tag 的回滚。原第 2 节标注为
-  宿主部署口径并指向 1b；第 3 节备份命令改成容器 bind mount 的路径。同时记下
-  核查结果：81.4 上**没有** market-watch 的定时备份（无 crontab、无 systemd
-  timer、`/home/qdm/backups` 无对应目录），目前只有手工路径。
+  宿主部署口径并指向 1b。
 
 ## [2026-12-14]
 
