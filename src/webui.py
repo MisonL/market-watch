@@ -95,6 +95,19 @@ from paths import (in_container, scheduler_pid,  # noqa: E402
                    scheduler_alive)
 _IN_CONTAINER = in_container()
 
+# 401 时给浏览器看的提示页（2026-12-15）。只讲该干什么，不含任何秘密
+# —— 令牌本身不写进页面，否则等于把令牌发给没带令牌的人。
+UNAUTH_PAGE = ("<!doctype html><meta charset=\"utf-8\">"
+               "<title>需要令牌</title>"
+               "<body style=\"font:15px/1.7 -apple-system,sans-serif;"
+               "max-width:34em;margin:12vh auto;padding:0 1.2em;color:#222\">"
+               "<h1 style=\"font-size:1.1em\">需要面板令牌</h1>"
+               "<p>在地址后面加 <code>?t=&lt;token&gt;</code> 打开一次即可，"
+               "服务端会记住（cookie 30 天），之后正常访问。</p>"
+               "<p style=\"color:#666\">令牌在部署的 <code>.env</code> 里，"
+               "变量名 <code>MW_PANEL_TOKEN</code>；脚本调用请带 "
+               "<code>X-Panel-Token</code> 头。</p></body>")
+
 HOST = os.environ.get("MW_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MW_PORT", "8787"))
 
@@ -3272,9 +3285,15 @@ class Handler(BaseHTTPRequestHandler):
                          "Set-Cookie": (f"{COOKIE_NAME}={PANEL_TOKEN}; "
                                         f"Path=/; Max-Age=2592000; "
                                         f"SameSite=Strict")})
-                return self._send(401, json.dumps(
-                    {"error": "unauthorized", "k": "E401",
-                     "hint": "带 ?t=<MW_PANEL_TOKEN> 打开一次即可（会记住）"}))
+                # 页面给人看、API 给脚本看：两个 401 的**载体**不同。
+                # 2026-12-15：原先一律回 JSON —— 用户在地址栏打开面板时
+                # 只看到一行 `{"error":"unauthorized"}`，不知道该干什么。
+                if path.startswith("/api/"):
+                    return self._send(401, json.dumps(
+                        {"error": "unauthorized", "k": "E401",
+                         "hint": "带 ?t=<MW_PANEL_TOKEN> 或用 "
+                                 "X-Panel-Token 头"}))
+                return self._send(401, UNAUTH_PAGE, "text/html; charset=utf-8")
         try:
             if path == "/":
                 return self._send(200, PAGE, "text/html; charset=utf-8")

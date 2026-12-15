@@ -70,7 +70,10 @@ check(_sector_coverage(_hot("complete", 496, 496)) == "",
 # 2. 部分：实取行数已知时必须给出两个数字
 _out = _sector_coverage(_hot("partial", 496, 2, got=2))
 check("2" in _out and "496" in _out, f"partial 没写出已取/总数：{_out!r}")
-check("不完整" in _out or "仅供参考" in _out, f"partial 没说明含义：{_out!r}")
+# ⚠️ 2026-12-15：缺口过一成时措辞升级为「名次不可用」（见
+# `_sector_gap_severe`）—— 那比"不完整"更强，同样满足"必须说明含义"。
+check("不完整" in _out or "仅供参考" in _out or "不可用" in _out,
+      f"partial 没说明含义：{_out!r}")
 
 # 2b. 旧缓存没有 got：实取行数不可核实，**不写数字** —— 拿 pool（过滤后
 #     候选数）冒充正是「743/1063」口径混用的来源（2026-12-11 Codex 评审 P2）。

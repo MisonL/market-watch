@@ -78,10 +78,20 @@ try:
           "补标注时改动了条目行")
 
     # ---------- ② 部分名单 ----------
+    # ⚠️ 2026-12-15：2/496 是 99.6% 缺口，属于「名次不可用」那一档
+    # （见 `_sector_gap_severe`）—— 本条的意图是「两个段头都要补上
+    # 同口径标注」，不锁定具体措辞，所以这里按严重档断言。
     _t2 = A._ensure_rank_cov(_TEXT, _PART)
-    check("（仅取到 2/496 个板块，名次不完整）" in _t2
-          and _t2.count("名次不完整") == 2,
-          f"部分名单标注没补对: {_t2!r}")
+    check("不可用" in _t2 and _t2.count("不可用") == 2,
+          f"部分名单（严重档）标注没补到两个段头: {_t2!r}")
+    check("2/496" in _t2, f"部分名单标注要带已取/总数: {_t2!r}")
+    # 小缺口仍走原措辞（这条把两档的分界钉住）
+    _PART2 = {"_sector_meta": {"state": "partial", "total": 496, "got": 495},
+              "pool": 495}
+    _t2b = A._ensure_rank_cov(_TEXT, _PART2)
+    check("名次不完整" in _t2b and _t2b.count("名次不完整") == 2,
+          f"小缺口（495/496）应仍是「名次不完整」: {_t2b!r}")
+    check("不可用" not in _t2b, f"小缺口不该升级成不可用: {_t2b!r}")
 
     # ---------- ③ 名单完整 -> 逐字不变 ----------
     check(A._ensure_rank_cov(_TEXT, _FULL) == _TEXT,

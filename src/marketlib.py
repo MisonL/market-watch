@@ -6965,34 +6965,18 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                     f"{_total - len(out)} 行），但预算只剩 {_left_d:.1f}s，"
                     f"不补取 —— 缺口按实披露", "FEED")
         else:
-            _add = 0
-            try:
-                _again = _get_page(_dup_at) or {}
-            except Exception:
-                _again = {}
-            _rows2 = _again.get("diff") if isinstance(_again, dict) else None
-            if isinstance(_rows2, dict):
-                _rows2 = list(_rows2.values())
-            for x in (_rows2 or []):
-                k = x.get("f12") if isinstance(x, dict) else None
-                if isinstance(k, str) and k:
-                    if k in _seen:
-                        continue
-                    _seen.add(k)
-                out.append(x)
-                _add += 1
-            # ⚠️ 二级补取（2026-12-15）：**同一页重取不一定能补回**。
-            # `[实测]` 13:29 那轮：第 4 页重复，定向补取"新增 0 行"、仍
-            # 495/496 —— 服务端在同一窗口里返回了同一批重复行。并列排序的
-            # 分界由 `(页号, 页宽)` 共同决定，**换页宽就能把边界挪开**：
-            # 100 行的边界在 300/400，50 行的边界在 300/350/…
-            # 做法：把第 `_dup_at` 页覆盖的逻辑区间 [(pn-1)*pz, pn*pz) 用
-            # 半个页宽重取（2 页，单页请求），再并一次。仍然是**有界**的：
-            # 只补一次、只针对出现重复的那一段。
+            # ⚠️ 顺序（2026-12-15 实测调整）：**先换页宽，再退回原页重取**。
+            # 依据：当天 20 次定向补取里 **18 次"新增 0 行"** —— 同一 URL
+            # 重取基本拿到同一批重复行（服务端排序是确定的），而换页宽会
+            # **挪动并列边界**，才可能把被挤掉的那行换进来。原顺序（先原页、
+            # 再换宽）在九成情况下先白花一次请求，然后才做有效的那件事。
             _add2 = 0
             _left2 = (None if budget_s is None
                       else budget_s - (time.monotonic() - _t0))
-            if _add == 0 and (_left2 is None or _left2 > 2.5):
+            if _left2 is None or _left2 > 2.5:
+                # 把第 `_dup_at` 页覆盖的逻辑区间 [(pn-1)*pz, pn*pz) 用
+                # 半个页宽重取（2 页，单页请求）：100 行的边界在 300/400，
+                # 50 行的边界在 300/350/…，边界挪开就可能把丢的那行带出来。
                 _pz2 = max(20, pz // 2)
                 _lo = (_dup_at - 1) * pz
                 _hi = _dup_at * pz
@@ -7017,11 +7001,38 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                             _seen.add(k)
                         out.append(x)
                         _add2 += 1
+            # 一级（换页宽）没补出来，才退回**原页重取**：它偶尔也能撞上
+            # "这次排列刚好不同"（20 次里 2 次），但期望值明显低于换宽。
+            _add = 0
+            if _add2 == 0 and len(out) < _total:
+                _left3 = (None if budget_s is None
+                          else budget_s - (time.monotonic() - _t0))
+                if _left3 is None or _left3 > 1.5:
+                    try:
+                        _again = _get_page(_dup_at) or {}
+                    except Exception:
+                        _again = {}
+                    _rows2 = (_again.get("diff")
+                              if isinstance(_again, dict) else None)
+                    if isinstance(_rows2, dict):
+                        _rows2 = list(_rows2.values())
+                    for x in (_rows2 or []):
+                        k = x.get("f12") if isinstance(x, dict) else None
+                        if isinstance(k, str) and k:
+                            if k in _seen:
+                                continue
+                            _seen.add(k)
+                        out.append(x)
+                        _add += 1
             if not quiet:
+                _bits = []
+                if _add2:
+                    _bits.append(f"换页宽（{max(20, pz // 2)}）补 {_add2} 行")
+                if _add:
+                    _bits.append(f"原页重取补 {_add} 行")
                 log(f"clist({fs}) 第 {_dup_at} 页跨页重复（并列排序把 "
-                    f"{_total - len(out)} 行挤出窗口），定向补取新增 {_add} 行"
-                    + (f"、换页宽（{max(20, pz // 2)}）再补 {_add2} 行"
-                       if _add2 else "")
+                    f"{_total - len(out)} 行挤出窗口）"
+                    + ("，" + "、".join(_bits) if _bits else "，两种补取都没补到")
                     + f" —— 现为 {len(out)}/{_total}", "FEED")
 
     if not quiet:

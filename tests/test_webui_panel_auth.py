@@ -172,6 +172,13 @@ check(_guarded,
       "判据加了没接线（或接线被包进恒假分支）")
 check("const _tok = (new URLSearchParams(location.search).get(\"t\")" in _src,
       "④ 前端 get() 没从 location 取 token（设了 token 面板会全 401）")
+# 401 的载体区分：页面给人看（HTML 提示），API 给脚本看（JSON）
+check("UNAUTH_PAGE" in _src, "④ 缺少 401 提示页常量")
+check('return self._send(401, UNAUTH_PAGE, "text/html; charset=utf-8")' in _src,
+      "④ 页面请求 401 应回 HTML 提示页，而不是一行 JSON")
+check("MW_PANEL_TOKEN" in _src.split("UNAUTH_PAGE = ")[1][:600],
+      "④ 提示页要告诉用户去 .env 找 MW_PANEL_TOKEN")
+
 # 自检探针带 token（在 selfcheck.py 里）
 _sc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                         "src", "selfcheck.py"), encoding="utf-8").read()

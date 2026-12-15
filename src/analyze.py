@@ -2946,6 +2946,46 @@ def premarket_tags(slot, now):
     return "（盘中价）", "（盘中价）"
 
 
+# 板块名单缺口的「严重」线（2026-12-15）。超过它，名次就不再是"略不完整"，
+# 而是**整段不可用** —— `[实测]` 当天 10:33 那轮概念板块只取到 300/576（缺
+# 276，48%），因为 firecrawl/keenable 同时不可用、连重试都无意义。那种轮次
+# 里 TOP3 就是"已取到的 300 个里的前三"，把它读成"全市场前三"是错的。
+_SECTOR_GAP_SEVERE = 0.10
+
+
+def _sector_gap(hot):
+    """本轮板块名单的缺口：返回 `(got, total, ratio)`；算不出返回 None。
+
+    ⚠️ 只在 `state == "partial"` 的语境里用（`complete` 没有缺口）。
+    `got` 缺失时返回 None 而不是拿 `pool` 冒充 —— 那是 2026-12-11 用户实报
+    「743/1063」的成因（pool 是过滤后的候选数，不是实取行数）。
+    """
+    meta = hot.get("_sector_meta") if isinstance(hot, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    got, total = meta.get("got"), meta.get("total")
+    for v in (got, total):
+        if not (isinstance(v, int) and not isinstance(v, bool) and v > 0):
+            return None
+    if got >= total:
+        return (got, total, 0.0)
+    return (got, total, (total - got) / float(total))
+
+
+def _sector_gap_severe(hot) -> bool:
+    """名次是否已经"整段不可用"（缺口超过严重线，且两端没被校准）。
+
+    `extremes_f3_ok` 为 True 时不判严重：那时候涨跌两端已按**全市场排序**
+    各钉了一页（`sector_rows` 的缺口补扫），名次本身是准的，缺口只影响
+    热点候选池的覆盖面 —— 判成"不可用"会是反向误报（2026-12-11 的教训）。
+    """
+    meta = hot.get("_sector_meta") if isinstance(hot, dict) else None
+    if isinstance(meta, dict) and meta.get("extremes_f3_ok") is True:
+        return False
+    g = _sector_gap(hot)
+    return bool(g and g[2] > _SECTOR_GAP_SEVERE)
+
+
 def _sector_coverage(hot) -> str:
     """"板块名单完整度"的一句话标注；完整时返回空串（不占版面）。
 
@@ -3053,6 +3093,14 @@ def _sector_coverage(hot) -> str:
             # 「仅取到」而不是裸的 `N/M`：分母是**回话了的那些源**声明的总数，
             # 完全没回话的源贡献不了分母，所以这只是下限。
             # 写法上让"我们只拿到这么点"成为主语，避免被读成"全市场就这么多"。
+            _g = _sector_gap(hot)
+            if _g and _g[2] > _SECTOR_GAP_SEVERE:
+                # 2026-12-15：缺口过线时"名次不完整"太轻 —— 48% 的名单缺口
+                # 下 TOP3 只是"已取部分的前三"，必须说清不可用。
+                return (f"（仅取到 {_got_n}/{total} 个板块，缺 "
+                        f"{total - _got_n} 个（{_g[2] * 100:.1f}%）"
+                        f"—— 本轮板块名次**不可用**，数字只能当"
+                        f"「已取到的那部分」看）")
             return f"（仅取到 {_got_n}/{total} 个板块，名次不完整）"
         return "（板块名单不完整，名次仅供参考）"
 
@@ -3141,6 +3189,15 @@ def _chg_board(hot, key, title, tag="", ind=1):
     # （`【今日涨幅 TOP3（名单 2/496）】`），于是自检 5 处齐红：
     # 3 处"段头缺标注"、1 处"段静默消失"、1 处"涨跌榜段缺失"。
     _cov = _sector_coverage(hot)
+    # ⚠️ 2026-12-15：缺口过线（`_sector_gap_severe`）时**不渲染名次行** ——
+    # 只留段头 + 一句"本段名次不可用"。理由是读者看的是数字不是标题：
+    # 48% 名单缺口下的「保健品 +2.24%」会被直接当成全市场第二。
+    # 段头必须保留（自检的段提取与盘前标注检查都以 `【今日涨幅 TOP3】`
+    # 稳定前缀为锚）。
+    if _sector_gap_severe(hot):
+        return [f"【{title}】{tag}{_cov}",
+                "  " * ind + "（本段名次不可用：板块名单缺口超过一成，"
+                              "已取部分不构成全市场排序）"]
     _b = hot.get(key)
     if not isinstance(_b, list):
         if _b:
