@@ -3482,11 +3482,50 @@ def firecrawl_get(url, timeout=None, _gw_retry=True, probe=False):
     return out or None
 
 
+def _strip_fence(txt):
+    """剥掉 ```json / ``` 围栏（keenable 的取回内容**有时**会被包一层）。
+
+    `[实测]` 2026-12-15 12:55:30 / 14:05:31 / 14:20:23 三条：
+
+        keenable 返回非 JSON: '```json\n{"rc":0,"svd":177622158,…'
+
+    **内容本身是好的**（`{"rc":0,"data":{…}}` 一应俱全），只是被
+    `` ```json `` 和收尾的 `` ``` `` 包住了。原实现直接 `json.loads` →
+    失败 → 记一条「非 JSON」→ **武装 120s 冷却**。于是"兜底就在手里，
+    我们自己把它扔了"，而那三轮恰好是主源被出口 DPI 拦、最需要兜底的时候
+    （10:33 那轮 300/576 的成因之一）。
+
+    全日志共 53 次（12-15 还有 7 次）。这不是服务端的错，是我们的解析太脆。
+    只剥**首行**是围栏、**末行**也是围栏的情形；剥完仍不是 JSON 就照旧失败，
+    不放宽别的判据。
+    """
+    if not isinstance(txt, str):
+        return txt
+    _t = txt.strip()
+    if not _t.startswith("```"):
+        return txt
+    _lines = _t.split("\n")
+    if len(_lines) < 2:
+        return txt
+    # 首行已由上面 `_t.startswith("```")` 保证过是围栏，这里只解析语言标记
+    _head = _lines[0].strip()
+    # 只认 ` ``` ` 与 ` ```json `。别的语言标记（```html/```text）
+    # 里几乎不可能装的是东财 JSON，放宽没有收益（万一装的是真 JSON，
+    # 那是巧合，`json.loads` 之后照样要过形状校验）。
+    if _head[3:].strip().lower() not in ("", "json"):
+        return txt
+    # 末行必须是 ``` 才能确认是成对围栏
+    if _lines[-1].strip() != "```":
+        return txt
+    return "\n".join(_lines[1:-1]).strip()
+
+
 def firecrawl_json(url, timeout=None, probe=False):
     """经 firecrawl 取 JSON 并解析；失败返回 None。供 cj() 的兜底使用。"""
     txt = firecrawl_get(url, timeout=timeout, probe=probe)
     if not txt:
         return None
+    txt = _strip_fence(txt)
     try:
         d = json.loads(txt)
     except Exception:
@@ -3772,6 +3811,9 @@ def keenable_json(url, timeout=None, probe=False):
     txt = keenable_get(url, timeout=timeout, probe=probe)
     if not txt:
         return None
+    # ⚠️ 2026-12-16：先剥围栏再解析 —— 否则"内容好、只是包了 ```json"
+    # 会被当成失败并武装冷却（12-15 共 7 次，且都在最需要兜底的轮次）。
+    txt = _strip_fence(txt)
     try:
         d = json.loads(txt)
     except Exception:
