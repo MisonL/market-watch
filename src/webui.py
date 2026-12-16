@@ -3274,7 +3274,12 @@ class Handler(BaseHTTPRequestHandler):
             _known = _auth_verdict(PANEL_TOKEN, _cookie_token(self.headers),
                                    self.headers.get("X-Panel-Token"))
             if not _known:
-                if _auth_verdict(PANEL_TOKEN, _qtok):
+                # ⚠️ 2026-12-16（评审 P2）：`?t=` 的 302+cookie 只该给**页面**。
+                # 脚本用 `curl ".../api/health?t=$TOK"` 时，原实现先命中这里
+                # → 拿到 302 空体（`-f` 判成功、JSON 解析失败），`-L` 跟随后
+                # 又不带 cookie → 401。"页面给人、API 给脚本"这个分载体口径
+                # 就在自己手里打架。API 侧直接认 `t=`，不重定向。
+                if _auth_verdict(PANEL_TOKEN, _qtok) and not path.startswith("/api/"):
                     # 用 `?t=` 打开过一次 → 下发 cookie，再 302 到**不含 token**
                     # 的地址（别让随机串留在地址栏与浏览器历史里）。
                     _keep = [(k, v[0]) for k, v in q.items() if k != "t"]
@@ -3282,9 +3287,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(
                         302, "", "text/plain; charset=utf-8",
                         {"Location": _loc,
+                         # ⚠️ 2026-12-16（评审 P3）：加 HttpOnly —— 前端
+                         # 只读 URL 里的 `?t=`，从不需要读这个 cookie。
+                         # 不加 `Secure`：这儿是 http://127.0.0.1，加了会
+                         # 让浏览器直接丢弃（面板反而打不开）。
                          "Set-Cookie": (f"{COOKIE_NAME}={PANEL_TOKEN}; "
                                         f"Path=/; Max-Age=2592000; "
-                                        f"SameSite=Strict")})
+                                        f"HttpOnly; SameSite=Strict")})
                 # 页面给人看、API 给脚本看：两个 401 的**载体**不同。
                 # 2026-12-15：原先一律回 JSON —— 用户在地址栏打开面板时
                 # 只看到一行 `{"error":"unauthorized"}`，不知道该干什么。
@@ -3362,7 +3371,23 @@ class Handler(BaseHTTPRequestHandler):
         """
         self.do_GET()
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = _readonly
+    def _readonly_guarded(self):
+        """非 GET 动词：先过令牌，再回只读提示。
+
+        ⚠️ 2026-12-16（评审 P3）：原来直接把 `_readonly` 绑到四个动词上，
+        鉴权只写在 `do_GET` —— 当前这些动词只回 405 无实害，但将来加一个
+        写端点就会**默认可写**，与 Host 头那段"现在钉死，别给将来留缺口"
+        的立意相反。这里用同一套判据，没令牌一律 401。
+        """
+        if PANEL_TOKEN:
+            _tok = (self.headers.get("X-Panel-Token")
+                    or _cookie_token(self.headers))
+            if not _auth_verdict(PANEL_TOKEN, _tok):
+                return self._send(401, json.dumps(
+                    {"error": "unauthorized", "k": "E401"}))
+        return self._readonly()
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = _readonly_guarded
 
     def log_message(self, fmt, *args):
         pass          # 不污染 stdout；launchd 下也没人看
@@ -3393,16 +3418,106 @@ def _assert_readonly():
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name in banned:
                 raise SystemExit(f"webui 必须是只读的，但发现了 {node.name} 的定义")
-    # ② 再扫**全部**赋值：只允许 `do_XXX = _readonly`
+    # ② 再扫**全部**赋值：只允许 `do_XXX = _readonly`（或白名单包装器）
+    #
+    # ⚠️ 2026-12-16（评审 P3）：非 GET 动词原先直接绑 `_readonly`，鉴权只写在
+    # `do_GET` —— 当前只回 405 无实害，但将来加写端点就是**默认可写**。
+    # 现在经 `_readonly_guarded`（先验令牌再 405）。为了让"只读"这条不变量
+    # 不被名字放宽冲掉，白名单里的包装器还要过 ③ 的函数体检查。
+    _wrappers = {"_readonly_guarded"}
+    # 按**末段名字**比对（见下面的属性链处理）
+    _wrapper_calls = {"_auth_verdict", "_cookie_token", "_send", "_readonly",
+                      "dumps", "get"}
+    _used_wrappers = set()
+
+    def _targets(node):
+        """把赋值的左值摊平成 (名字, 是否是属性) 列表 —— 覆盖
+        `a = `、`a: T = `（AnnAssign）、元组/列表解包，以及
+        `Handler.do_POST = …` 这种**属性目标**（2026-12-16 复评实测的绕过）。
+        """
+        _tg = []
+        for t in (getattr(node, "targets", []) or [getattr(node, "target", None)]):
+            if t is None:
+                continue
+            if isinstance(t, (ast.Tuple, ast.List)):
+                _tg.extend(x for x in t.elts
+                           if isinstance(x, (ast.Name, ast.Attribute,
+                                             ast.Subscript)))
+            elif isinstance(t, (ast.Name, ast.Attribute, ast.Subscript)):
+                _tg.append(t)
+        return _tg
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id in banned:
-                    v = node.value
-                    if not (isinstance(v, ast.Name) and v.id == "_readonly"):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in _targets(node):
+                if isinstance(t, ast.Subscript):
+                    # `__dict__["do_POST"] = …` 这种：键是 banned 名字就拦
+                    _k = getattr(t, "slice", None)
+                    if (isinstance(_k, ast.Constant) and isinstance(_k.value, str)
+                            and _k.value in banned):
                         raise SystemExit(
-                            f"webui 必须是只读的，但 {t.id} 被赋成了 "
-                            f"{getattr(v, 'id', type(v).__name__)}（只允许 = _readonly）")
+                            f"webui 必须是只读的，但用下标赋值装了 {_k.value}")
+                    continue
+                if isinstance(t, ast.Attribute):
+                    _nm = t.attr
+                else:
+                    _nm = t.id
+                if _nm not in banned:
+                    continue
+                v = node.value
+                if isinstance(v, ast.Name) and v.id == "_readonly":
+                    continue
+                if isinstance(v, ast.Name) and v.id in _wrappers:
+                    _used_wrappers.add(v.id)
+                    continue
+                raise SystemExit(
+                    f"webui 必须是只读的，但 {_nm} 被赋成了 "
+                    f"{getattr(v, 'id', type(v).__name__)}"
+                    f"（只允许 = _readonly 或 {sorted(_wrappers)}）")
+    # ③ 包装器的函数体不许出现意料之外的调用（写文件、发请求、改状态…）
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.name in _used_wrappers:
+            for _c in ast.walk(node):
+                if isinstance(_c, ast.Call):
+                    _f = _c.func
+                    # 取"最后一段名字"（`self.headers.get` -> `get`、
+                    # `self._readonly` -> `_readonly`）；写操作/网络/子进程
+                    # 的末段名字都不在白名单里，照样拦得住。
+                    _path = []
+                    while isinstance(_f, ast.Attribute):
+                        _path.append(_f.attr)
+                        _f = _f.value
+                    if isinstance(_f, ast.Name):
+                        _path.append(_f.id)
+                    _nm = _path[0] if _path else getattr(_f, "attr",
+                                                          type(_f).__name__)
+                    if _nm not in _wrapper_calls:
+                        raise SystemExit(
+                            f"webui 必须是只读的，但 {node.name} 里调了 {_nm}"
+                            f"（只允许 {sorted(_wrapper_calls)}）")
+    # ④ 禁止用反射/动态执行去装写处理器（2026-12-16 复评实测的绕过：
+    #    `setattr(Handler, "do_POST", …)`、`exec("def do_POST…")`）。
+    _dyn = {"setattr", "exec", "eval", "__import__", "getattr"}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        _f = node.func
+        _nm = getattr(_f, "id", None) or getattr(_f, "attr", None)
+        if _nm not in _dyn:
+            continue
+        # 参数里出现 banned 名字的**字符串**或裸名 -> 报错
+        for _a in list(node.args) + [k.value for k in node.keywords]:
+            _hit = None
+            if isinstance(_a, ast.Constant) and isinstance(_a.value, str):
+                if any(b in _a.value for b in banned):
+                    _hit = _a.value
+            elif isinstance(_a, ast.Name) and _a.id in banned:
+                _hit = _a.id
+            if _hit:
+                raise SystemExit(
+                    f"webui 必须是只读的，但用 {_nm}() 动态装了 {_hit}"
+                    f"（反射装写处理器一律禁止）")
     return
 
 

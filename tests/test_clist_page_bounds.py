@@ -224,6 +224,84 @@ check(len(out) == TOTAL,
 check([n for (_p, n) in h.calls] == [1, 2, 3, 4, 5],
       f"⑥ 应恰好翻 5 页后停，实际 {h.calls}")
 
+# ---------- ⑧ 生产形态：pz=500 + 服务端截成 100 + 跨页重复 ----------
+# 两路评审同指的一条 P1：`sector_rows` 传 pz=500、服务端截到 100，
+# 而换页宽那步却按 `pz//2 = 250` 取页宽、按 `(pn-1)*500` 算窗口 ——
+# 250 会被再截成 100（换宽等于没换），页号也整个错位，补取必然空回。
+# 这条用例就是钉那个组合：主扫按 100 行翻页，只有 50 行页宽被尊重。
+class _Cap500to100(_Harness):
+    def _cj(self, url, *a, **k):
+        pn = int(url.split("pn=")[1].split("&")[0])
+        pz = int(url.split("pz=")[1].split("&")[0])
+        self.calls.append((pz, pn))
+        if pz == 50:
+            return {"rc": 0, "data": {"total": TOTAL,
+                                      "diff": self.pages_pz50.get(pn, [])}}
+        return {"rc": 0, "data": {"total": TOTAL,
+                                  "diff": self.pages.get(pn, [])}}
+
+
+with _Cap500to100(_pages2, pages_pz50=_pages50()) as h:
+    out, total = M.clist("m:90+t:2", M.SECTOR_FIELDS, pz=500, max_pn=12,
+                         fid="f62", po=1, with_total=True)
+check(len(out) == TOTAL,
+      f"⑧ pz=500 被截成 100 + 跨页重复时，也要靠 50 行页宽补回 {TOTAL} 条，"
+      f"实得 {len(out)}")
+check(any(p == 50 for (p, _n) in h.calls),
+      f"⑧ 换页宽那步必须按**实测页大小的一半**（50）发请求，实际 {h.calls}")
+check(not any(p == 250 for (p, _n) in h.calls),
+      f"⑧ 不许按调用方 pz//2=250 发请求（会被服务端再截成 100，等于没换宽），"
+      f"实际 {h.calls}")
+check(any("换页宽（50）" in m for m in h.logs),
+      f"⑧ 日志里的页宽要写 50，实际 {h.logs}")
+
+# ---------- ⑨ 补取日志的措辞必须按"实际发过没有"写 ----------
+# 2026-12-16 两轮评审各抓到一次：第一版拿预算余量反推，导致常见情形
+# （宽页发了、原页被预算跳过）仍会编造"两种都试过"。
+check(M._dup_note([], True, True) == "，两种补取都没补到",
+      f"⑨ 两步都发过、都没结果 -> 两种都没补到，实得 {M._dup_note([], True, True)!r}")
+check("只试了换页宽" in M._dup_note([], True, False),
+      f"⑨ 只发了宽页 -> 不许说两种都试过，实得 {M._dup_note([], True, False)!r}")
+check("只试了原页重取" in M._dup_note([], False, True),
+      f"⑨ 只发了原页 -> 同上，实得 {M._dup_note([], False, True)!r}")
+check("一次都没发" in M._dup_note([], False, False),
+      f"⑨ 都没发（预算不够）-> 明说，实得 {M._dup_note([], False, False)!r}")
+check("补 1 行" in M._dup_note(["换页宽（50）补 1 行"], True, False),
+      f"⑨ 补到了就报补了多少，实得 {M._dup_note(['换页宽（50）补 1 行'], True, False)!r}")
+
+# ---------- ⑩ 接线：宽页发了但预算耗尽 -> 原页真被跳过，日志不许编造 ----------
+# 复评 P3：⑨ 只测纯函数，标记挪错位置仍会全绿。这条用**真时钟**钉住接线：
+# `_cj` 对 50 行页宽各睡 2.6s，budget_s=4.0 -> 宽页两页发完已超预算，
+# 原页那步必须看到 `_left3 <= 1.5` 而跳过。
+import time as _time
+
+
+class _SlowWidth(_Harness):
+    def _cj(self, url, *a, **k):
+        pn = int(url.split("pn=")[1].split("&")[0])
+        pz = int(url.split("pz=")[1].split("&")[0])
+        self.calls.append((pz, pn))
+        if pz == 50:
+            _time.sleep(2.6)
+            return {"rc": 0, "data": {"total": TOTAL,
+                                      "diff": self.pages_pz50.get(pn, [])}}
+        return {"rc": 0, "data": {"total": TOTAL,
+                                  "diff": self.pages.get(pn, [])}}
+
+
+# 页宽那两页只回**已见过**的行（BK200..BK298），于是宽页补 0 行，
+# 接着原页那步被预算挡住 —— 这才是要验的接线。
+# 注意 `_dup` 是把第 3 页首行换成 BK199，被挤出去的是 **BK200**，
+# 所以宽页那两页要从 BK201 起才"全已见"（BK200 会给 +1）。
+_p50_nonew = {5: _rows(201, 50), 6: _rows(250, 49)}
+with _SlowWidth(_pages2, pages_pz50=_p50_nonew) as h:
+    out, total = M.clist("m:90+t:2", M.SECTOR_FIELDS, pz=PAGE, max_pn=12,
+                         fid="f62", po=1, budget_s=4.0, with_total=True)
+check(h.calls.count((PAGE, 3)) == 1,
+      f"⑩ 预算被宽页吃光后，原页不该再请求，实际 {h.calls}")
+check(any("只试了换页宽" in m for m in h.logs),
+      f"⑩ 日志必须说「只试了换页宽」，不能写「两种都没补到」，实际 {h.logs}")
+
 # ---------- ⑦ 反面控制：源码里那三道判据都还在 ----------
 import inspect
 
@@ -232,6 +310,9 @@ check("(pn - 1) * _pg >= _total" in _src,
       "⑦ 必须有「偏移越过 total 就不请求」的守卫")
 check("_dup_at" in _src, "⑦ 必须有重复页记账（没有它就无法定向补取）")
 check("_page_sz=_pz2" in _src, "⑦ 必须有换页宽补取")
+check("_pg = _pace or pz" in _src and "_pz2 = max(20, _pg // 2)" in _src,
+      "⑦ 换页宽的页宽/窗口必须按实测 `_pace` 算，不能用调用方 `pz`"
+      "（pz=500 被截成 100 时，250 会被再截一次，等于没换宽）")
 check("_add2 == 0 and len(out) < _total" in _src,
       "⑦ 原页重取必须**只在换页宽没补到**时才跑（顺序即成本）")
 

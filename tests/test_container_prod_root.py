@@ -104,8 +104,31 @@ _with = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                           "src", "selfcheck.py"), encoding="utf-8").read()
 check("_prod_dir = os.path.abspath(prod_root())" in _with,
       "⑥ [沙箱 webhook 隔离] 的生产参照必须走 prod_root()")
-check("_prod_live = os.path.abspath(prod_root())" in _with,
-      "⑥ [主链路存活] 的生产参照必须走 prod_root()")
+# ⚠️ 2026-12-16（复评 P2）：这一条原来是 grep 字面量 `_prod_live = ...`，
+# 而真正要锁的是**语义**（MW_DIR 未设 = 生产，不是 cwd 拿去和生产根比）。
+# 字面量断言在语义仍是错的时候照样绿 —— 换行为断言。
+check("_sandbox_live = _sandbox_by_env(os.environ.get(\"MW_DIR\"))" in _with,
+      "⑥ [主链路存活] 的沙箱判定必须走 _sandbox_by_env(MW_DIR)")
+check(S._sandbox_by_env(None) is False,
+      "⑥ 未设 MW_DIR = 本进程就在生产目录 → 不是沙箱（宿主 launchd 的 cwd 是 /，"
+      "旧写法会判成沙箱、把生产停摆检查整条跳过）")
+check(S._sandbox_by_env("") is False, "⑥ 空串同上（视同未设）")
+# ⚠️ 必须**换掉 cwd** 才算数：宿主 launchd 的 cwd 是 `/`，而旧写法是
+# `abspath(MW_DIR or "")` = cwd 再拿去和生产根比。不 chdir 的话，
+# 旧语义和"未设即生产"在测试进程里恰好同值，这条用例就是假绿。
+_cwd0 = os.getcwd()
+try:
+    os.chdir("/")
+    check(S._sandbox_by_env(None) is False,
+          "⑥ 未设 MW_DIR 且 cwd=/（launchd 实况）仍然是生产，不是沙箱")
+finally:
+    os.chdir(_cwd0)
+check(S._sandbox_by_env("   ") is False, "⑥ 全空白同上")
+check(S._sandbox_by_env(S.prod_root()) is False,
+      "⑥ 指向生产根本身 → 不是沙箱（用 prod_root() 取，别用 S.DIR ——"
+      " 本用例自己的 MW_DIR 就在临时目录里）")
+check(S._sandbox_by_env("/tmp/mw_somewhere_else") is True,
+      "⑥ 指向别的目录 → 是沙箱（手跑 MW_DIR=$(mktemp -d) 的情形）")
 # ⚠️ 唯一允许出现的是「MW_DIR 未设时的兜底默认值」那一行
 # （`DIR = os.environ.get("MW_DIR") or os.path.expanduser(...)`）——
 # 那是"本机默认数据目录"，不是"生产根参照"。

@@ -67,11 +67,20 @@ service 加 `user: "${UID}:${GID}"`）；不对齐属主时容器会读不到。
 ### 2. 启动
 
 ```bash
+# 面板令牌是**必填**的（容器绑 0.0.0.0，无令牌 webui 会拒绝启动）
+# 幂等：先删掉同名旧行再写，重跑不会留下两行（否则首访 URL 会取到多行）
+grep -v '^MW_PANEL_TOKEN=' .env > .env.tmp 2>/dev/null || true
+printf 'MW_PANEL_TOKEN=%s\n' "$(openssl rand -hex 16)" >> .env.tmp
+mv .env.tmp .env && chmod 600 .env
 docker compose up -d
 docker compose logs -f
 ```
 
 面板：<http://127.0.0.1:8787>（只映射到宿主机回环，见下方安全说明）。
+
+首次打开要带令牌：`http://127.0.0.1:8787/?t=$(grep '^MW_PANEL_TOKEN=' .env | cut -d= -f2)`
+—— 服务端会种 `mw_panel_tok` cookie 并 302 掉地址栏里的令牌，之后正常访问即可。
+脚本调用带 `X-Panel-Token` 头。
 
 ### 3. 验证
 

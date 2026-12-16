@@ -278,6 +278,10 @@ def fetch_sectors():
         "sina_total": _sina_n,
         "concept_rows": (_con.get("got", 0)
                          if _con.get("state") != "degraded" else 0),
+        # ⚠️ 2026-12-16（复评 P2）：degraded 时 `got/total` 是**混口径**
+        # （分子分母都把新浪 49 个粗分类算进去了），没法用来判概念段的缺口。
+        # 这里单独给出概念段自己的分母，让消费端按概念口径算比例。
+        "concept_total": (_con.get("total") or 0),
         "concept_state": _con.get("state"),
         "ind_state": _ind.get("state"),
         "extremes_f3_ok": _ext_f3_ok,

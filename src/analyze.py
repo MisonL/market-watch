@@ -2972,18 +2972,59 @@ def _sector_gap(hot):
     return (got, total, (total - got) / float(total))
 
 
+_CG_MISS_WARNED = False
+
+
+def _concept_gap(meta):
+    """degraded 语境下**概念段自己的**缺口 `(got, total, ratio)`；算不出 None。
+
+    与 `_sector_gap()` 分开：那个用的是 `got/total`，在 degraded 时分子分母
+    都掺了新浪 49 个粗分类，比例不对（实测 349/625=44.2%，而概念真值
+    300/576=48.1%）。
+    """
+    if not isinstance(meta, dict):
+        return None
+    got, total = meta.get("concept_rows"), meta.get("concept_total")
+    for v in (got, total):
+        if not (isinstance(v, int) and not isinstance(v, bool) and v > 0):
+            return None
+    if got >= total:
+        return (got, total, 0.0)
+    return (got, total, (total - got) / float(total))
+
+
 def _sector_gap_severe(hot) -> bool:
     """名次是否已经"整段不可用"（缺口超过严重线，且两端没被校准）。
 
     `extremes_f3_ok` 为 True 时不判严重：那时候涨跌两端已按**全市场排序**
     各钉了一页（`sector_rows` 的缺口补扫），名次本身是准的，缺口只影响
     热点候选池的覆盖面 —— 判成"不可用"会是反向误报（2026-12-11 的教训）。
+
+    ⚠️ 只在 `state == "partial"` 时成立。`complete` 却有 `got < total` 是
+    **缓存自相矛盾**（旧版本写的 meta / 手工编辑），那种情况该由形状守卫
+    报出来，而不是在这里悄悄把名次砍掉 —— 否则推送会出现「段头没有任何
+    标注 + 本段名次不可用」这种自打架形态（`_sector_coverage` 对 complete
+    返回空串）。
     """
     meta = hot.get("_sector_meta") if isinstance(hot, dict) else None
-    if isinstance(meta, dict) and meta.get("extremes_f3_ok") is True:
+    if not isinstance(meta, dict):
         return False
-    g = _sector_gap(hot)
-    return bool(g and g[2] > _SECTOR_GAP_SEVERE)
+    if meta.get("extremes_f3_ok") is True:
+        return False
+    _st = meta.get("state")
+    if _st == "partial":
+        g = _sector_gap(hot)
+        return bool(g and g[2] > _SECTOR_GAP_SEVERE)
+    if _st == "degraded" and meta.get("concept_state") == "partial":
+        # ⚠️ 2026-12-16（复评 P2）：degraded 下榜单只剩东财概念，而
+        # `got/total` 是**混口径**（新浪 49 个粗分类也在分子分母里），
+        # 拿它算比例会算错，所以用 `concept_rows/concept_total` 单算。
+        # 不判这一档的话，概念只取到 300/576（48%）时仍会照常发
+        # 「榜单 TOP3」，只配一句"概念名单未取全"的软措辞 —— 与 12-15
+        # 对 partial 定的"缺口过一成 → 名次不可用"自相矛盾。
+        _cg = _concept_gap(meta)
+        return bool(_cg and _cg[2] > _SECTOR_GAP_SEVERE)
+    return False
 
 
 def _sector_coverage(hot) -> str:
@@ -3035,8 +3076,28 @@ def _sector_coverage(hot) -> str:
             _sina = meta.get("total") or 0
         _con = meta.get("concept_rows")
         if (isinstance(_con, int) and not isinstance(_con, bool) and _con > 0):
-            _extra = ("；概念名单未取全"
-                      if meta.get("concept_state") == "partial" else "")
+            _cg = _concept_gap(meta)
+            if _cg is None and meta.get("concept_state") == "partial":
+                # ⚠️ 2026-12-16（复评 P3）：旧版本写的 hot_cache（部署前 ≤300s
+                # 那点窗口）没有 `concept_total`，缺口算不出来 -> 只能回落到
+                # "概念名单未取全"这句软措辞。留一次痕，别让它悄悄降级。
+                global _CG_MISS_WARNED
+                if not _CG_MISS_WARNED:
+                    _CG_MISS_WARNED = True
+                    try:
+                        _log("sector_meta 缺 concept_total（旧缓存），"
+                             "概念段缺口无法核算，本轮按软措辞披露", "FEED")
+                    except Exception:
+                        pass
+            if _cg and _cg[2] > _SECTOR_GAP_SEVERE:
+                # 2026-12-16（复评 P2）：只写「概念名单未取全」太软 ——
+                # 48% 缺口下 TOP3 只是"已取的 300 个里前三"，必须说清。
+                _extra = (f"；概念名单仅取到 {_cg[0]}/{_cg[1]}"
+                          f"（缺 {_cg[1] - _cg[0]} 个，{_cg[2] * 100:.1f}%）"
+                          f"—— 本轮概念名次**不可用**")
+            else:
+                _extra = ("；概念名单未取全"
+                          if meta.get("concept_state") == "partial" else "")
             return (f"（行业名单降级自新浪行业 {_sina} 个粗分类，未参与名次；"
                     f"榜单仅含东财概念 {_con} 个{_extra}，"
                     f"跨口径名次仅供参考）")
@@ -3189,20 +3250,30 @@ def _chg_board(hot, key, title, tag="", ind=1):
     # （`【今日涨幅 TOP3（名单 2/496）】`），于是自检 5 处齐红：
     # 3 处"段头缺标注"、1 处"段静默消失"、1 处"涨跌榜段缺失"。
     _cov = _sector_coverage(hot)
-    # ⚠️ 2026-12-15：缺口过线（`_sector_gap_severe`）时**不渲染名次行** ——
-    # 只留段头 + 一句"本段名次不可用"。理由是读者看的是数字不是标题：
-    # 48% 名单缺口下的「保健品 +2.24%」会被直接当成全市场第二。
-    # 段头必须保留（自检的段提取与盘前标注检查都以 `【今日涨幅 TOP3】`
-    # 稳定前缀为锚）。
-    if _sector_gap_severe(hot):
-        return [f"【{title}】{tag}{_cov}",
-                "  " * ind + "（本段名次不可用：板块名单缺口超过一成，"
-                              "已取部分不构成全市场排序）"]
     _b = hot.get(key)
     if not isinstance(_b, list):
         if _b:
             _log(f"hot.{key} 形状异常({type(_b).__name__})，本轮涨跌榜段跳过")
         return []
+    # ⚠️ 2026-12-15：缺口过线（`_sector_gap_severe`）时**不渲染名次行** ——
+    # 只留段头 + 一句"本段名次不可用"。理由是读者看的是数字不是标题：
+    # 48% 名单缺口下的「保健品 +2.24%」会被直接当成全市场第二。
+    #
+    # ⚠️ 2026-12-16（评审 P2）：这一支必须放在 `_b` 校验**之后**、并保留
+    # 「两榜都空就不画段头」的既有契约（见下方 `_rows` 为空那段）—— 否则
+    # 09:25 候选池被滤光（pool=0）+ partial 缺口过线时，会凭空画出两个段头
+    # 和两条一模一样的"名次不可用"，把"今天没数据"说成"名单缺口"，也把
+    # 2026-11-10 修掉的"26 条推送里 18 条带空段头"放回来一部分。
+    if _sector_gap_severe(hot):
+        # 两个条件一起：**本榜也空** 且 另一榜也空 —— 才是"无话可说"。
+        # 只判另一榜会把"本榜有数据、另一榜没数据"错杀成静默（自检的
+        # `单边空仍如实标注` 用例抓着这一条）。
+        _other0 = hot.get("top_dn" if key == "top_up" else "top_up")
+        if not _b and not (isinstance(_other0, list) and _other0):
+            return []
+        return [f"【{title}】{tag}{_cov}",
+                "  " * ind + "（本段名次不可用：板块名单缺口超过一成，"
+                              "已取部分不构成全市场排序）"]
     _rows = []
     for _r in _b[:3]:
         if not isinstance(_r, dict):
@@ -9426,8 +9497,12 @@ def _ensure_rank_cov(txt, hot):
     for _ln in txt.split("\n"):
         _h = _rank_hdr_of(_ln)
         _st = _ln.strip()
+        # ⚠️ 2026-12-16（评审 P3）：新措辞的关键词是「不可用」—— 不加进
+        # 判据的话，AI 只转述半句（如「（本轮板块名次不可用）」）时旧三条
+        # 全落空，会把整条 `_cov` 再补一遍，同一段头里出现两处同类声明。
         if (not _h or _cov in _st
-                or "名次仅供参考" in _st or "名次不完整" in _st):
+                or "名次仅供参考" in _st or "名次不完整" in _st
+                or "名次不可用" in _st or "不可用，数字只能当" in _st):
             _out.append(_ln)
             continue
         _pos = _st.find(_h)

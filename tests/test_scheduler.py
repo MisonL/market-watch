@@ -521,6 +521,20 @@ def _check_memory_contract():
 
 _check_memory_contract()
 
+# ---------- 慢轮挡住日历型 job 时，主循环不许空转（2026-12-16 评审 P2）----------
+# `_held_next` 让 `next_at` 停在过去；若睡眠仍取 `min(next_at-now)` 并用
+# `max(0.05, …)` 兜底，就会变成 20Hz 空转，最长可持续一整轮（3000s）。
+_now = 1000.0
+check(S._loop_sleep({"warm": _now - 30, "collect": _now + 120}, now=_now) == 0.5,
+      "过去值（= 被挡住）应给 0.5s 复查间隔，不能掉到 0.05s 空转")
+check(S._loop_sleep({"collect": _now + 0.2}, now=_now) == 0.5,
+      "近期该跑的上限也不小于 0.5s（避免抖动）")
+check(abs(S._loop_sleep({"collect": _now + 0.9}, now=_now) - 0.9) < 1e-6,
+      "0.5~1s 之间按实际等待值（浮点比较留容差）")
+check(S._loop_sleep({"collect": _now + 300}, now=_now) == 1.0,
+      "远期的封顶 1s（保持原有语义）")
+check(S._loop_sleep({}, now=_now) == 1.0, "空表也要给 1s，不能除零或 None")
+
 #2026-11-21: with any skipped item we must NOT print ALL PASS -- run_all
 #judges by the last-line marker and PASS would claim it was verified.
 _sep = chr(65307)
@@ -528,4 +542,17 @@ if _skipped:
  _todo = _sep.join(_skipped)
  print(f"SKIP (容器调度器 {_ok[0]}项已验 / {len(_skipped)}项未验证: {_todo})")
 else:
+ # ---------- 慢轮挡住日历型 job 时，主循环不许空转（2026-12-16 评审 P2）----------
+ # `_held_next` 让 `next_at` 停在过去；若睡眠仍取 `min(next_at-now)` 并用
+ # `max(0.05, …)` 兜底，就会变成 20Hz 空转，最长可持续一整轮（3000s）。
+ check(S._loop_sleep({"warm": 1000.0 - 30, "collect": 1000.0 + 120},
+                     now=1000.0) == 0.5,
+       "过去值（= 被挡住）应给 0.5s 复查间隔，不能掉到 0.05s 空转")
+ check(S._loop_sleep({"collect": 1000.0 + 0.2}, now=1000.0) == 0.5,
+       "近期该跑的上限也不小于 0.5s（避免抖动）")
+ check(abs(S._loop_sleep({"collect": 1000.0 + 0.9}, now=1000.0) - 0.9) < 1e-6,
+       "0.5~1s 之间按实际等待值（浮点比较留容差）")
+ check(S._loop_sleep({"collect": 1000.0 + 300}, now=1000.0) == 1.0,
+       "远期的封顶 1s（保持原有语义）")
+ check(S._loop_sleep({}, now=1000.0) == 1.0, "空表也要给 1s，不能除零或 None")
  print(f"ALL PASS (容器调度器 {_ok[0]}个断言)")

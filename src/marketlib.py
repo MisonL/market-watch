@@ -6716,6 +6716,23 @@ def _page_short(_inner, _total, _pace, _n_out, _dup_n=0):
     except Exception:
         return False
 
+def _dup_note(bits, w_sent, p_sent):
+    """补取那一行日志的"做了什么"后缀（纯函数，便于测四种分支）。
+
+    ⚠️ 2026-12-16（两轮评审 P2）：这条措辞**必须按"实际发过没有"**来写。
+    第一版拿预算余量去反推，结果新措辞只能命中一个微秒级边界，真正常见的
+    "宽页发了、原页被预算跳过"仍会编造"两种都试过"。
+    """
+    if bits:
+        return "，" + "、".join(bits)
+    if w_sent and p_sent:
+        return "，两种补取都没补到"
+    if w_sent or p_sent:
+        return (f"，只试了{'换页宽' if w_sent else '原页重取'}"
+                f"（另一种被预算跳过）")
+    return "，预算不够，两种补取一次都没发"
+
+
 def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
           with_total=False, quiet=False):
     """板块列表（clist）。该接口收盘后常被限流，失败返回空列表。
@@ -6971,15 +6988,26 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
             # **挪动并列边界**，才可能把被挤掉的那行换进来。原顺序（先原页、
             # 再换宽）在九成情况下先白花一次请求，然后才做有效的那件事。
             _add2 = 0
+            _w_sent = False   # 宽页那步**真的发过**没有（日志口径靠它）
+            _p_sent = False   # 原页兜底**真的发过**没有
             _left2 = (None if budget_s is None
                       else budget_s - (time.monotonic() - _t0))
             if _left2 is None or _left2 > 2.5:
+                _w_sent = True
                 # 把第 `_dup_at` 页覆盖的逻辑区间 [(pn-1)*pz, pn*pz) 用
                 # 半个页宽重取（2 页，单页请求）：100 行的边界在 300/400，
                 # 50 行的边界在 300/350/…，边界挪开就可能把丢的那行带出来。
-                _pz2 = max(20, pz // 2)
-                _lo = (_dup_at - 1) * pz
-                _hi = _dup_at * pz
+                # ⚠️⚠️ 2026-12-16（两路评审同指的 P1）：页宽与窗口必须用
+                # **实测页大小 `_pace`**，不能用调用方的 `pz`。生产唯一入口
+                # `sector_rows` 传 `pz=500`，而服务端截到 100 —— 于是
+                # `pz//2 = 250` 会被再截成 100（换宽等于没换），
+                # `(_dup_at-1)*500` 算出的页号也整个错位（真实缺口在第
+                # 4 页 = 行 300~400，按 500 算却成了第 7~8 页，必然空回）。
+                # 这正是同函数偏移守卫已经踩过一次的坑（见上方 `_pg`）。
+                _pg = _pace or pz
+                _pz2 = max(20, _pg // 2)
+                _lo = (_dup_at - 1) * _pg
+                _hi = _dup_at * _pg
                 _k0 = _lo // _pz2 + 1
                 _k1 = (_hi - 1) // _pz2 + 1
                 for _k in range(_k0, _k1 + 1):
@@ -7008,6 +7036,7 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                 _left3 = (None if budget_s is None
                           else budget_s - (time.monotonic() - _t0))
                 if _left3 is None or _left3 > 1.5:
+                    _p_sent = True
                     try:
                         _again = _get_page(_dup_at) or {}
                     except Exception:
@@ -7027,12 +7056,18 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
             if not quiet:
                 _bits = []
                 if _add2:
-                    _bits.append(f"换页宽（{max(20, pz // 2)}）补 {_add2} 行")
+                    _bits.append(f"换页宽（{max(20, (_pace or pz) // 2)}）"
+                                 f"补 {_add2} 行")
                 if _add:
                     _bits.append(f"原页重取补 {_add} 行")
+                # ⚠️ 2026-12-16（两轮评审 P2）：**用"实际发过没有"的标记**，
+                # 不要拿预算算术去反推 —— 第一版就是这么写的，结果那条新
+                # 措辞只能在一个微秒级边界命中（要求 `_left_d>=1.5` 且
+                # `_left2<=1.5`，而两者之间没有任何请求），真正可达的
+                # "宽页发了、原页因预算被跳过"仍照旧编造"两种都试过"。
+                _note = _dup_note(_bits, _w_sent, _p_sent)
                 log(f"clist({fs}) 第 {_dup_at} 页跨页重复（并列排序把 "
-                    f"{_total - len(out)} 行挤出窗口）"
-                    + ("，" + "、".join(_bits) if _bits else "，两种补取都没补到")
+                    f"{_total - len(out)} 行挤出窗口）" + _note
                     + f" —— 现为 {len(out)}/{_total}", "FEED")
 
     if not quiet:

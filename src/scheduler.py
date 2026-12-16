@@ -222,6 +222,29 @@ def _advance(name, interval, t):
     return t + interval
 
 
+def _loop_sleep(next_at, now=None):
+    """主循环这一觉醒多久（纯函数，便于测）。
+
+    ⚠️ 2026-12-16（评审 P2）：`_held_next` 让被挡住的日历型 job 的 `next_at`
+    **停在过去**，而这里取的是 `min(next_at - now)` —— 负值被原来的
+    `max(0.05, …)` 兜成 0.05s，于是"warm 到点但上一轮还没跑完"的整段时间
+    （最长一轮 3000s）里，调度循环从 ≤1s 变成 **20Hz 空转**。改动前
+    `next_at` 永不落在过去，这条路径压根不存在，属于新引入的资源回归。
+
+    现在把负值当成"稍后再看"（0.5s），其余照旧封顶 1s。
+    """
+    if now is None:
+        now = time.time()
+    if not next_at:
+        return 1.0
+    _waits = []
+    for _n in next_at:
+        _w = next_at[_n] - now
+        # 负值 = 这个 job 到点了却没跑（被慢轮挡住），不是"该立刻再查"
+        _waits.append(0.5 if _w < 0 else _w)
+    return min(1.0, max(0.5, min(_waits)))
+
+
 def _held_next(name, interval, t):
     """到点时**上一轮还在跑**，这一轮的 `next_at` 变成什么（返回 None = 不动）。
 
@@ -512,8 +535,7 @@ def main():
                     # 跑够一段时间才算"稳定"，把退避复位
                     _webui_backoff = WEBUI_BACKOFF_MIN
 
-            time.sleep(min(1.0, max(0.05, min(
-                (next_at[n] - time.time()) for n in next_at) if next_at else 1.0)))
+            time.sleep(_loop_sleep(next_at))
     finally:
         try:
             os.unlink(PID_FILE)

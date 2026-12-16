@@ -2140,6 +2140,26 @@ def _sched_watch_interval():
     return None
 
 
+def _sandbox_by_env(mw_dir_env):
+    """`MW_DIR` 是否把本进程指到了**非生产**目录（= 沙箱）。
+
+    - 未设/空串：本进程就跑在 `DIR`（生产根）里 —— 那是生产，不是沙箱。
+      `[实测]` 宿主 launchd 的 plist 不带 `MW_DIR`、也没有 WorkingDirectory，
+      launchd 的 cwd 是 `/`；用 `abspath(MW_DIR or "")` 会把 `/` 拿去和生产根
+      比，判成沙箱，于是生产自检打出「沙箱环境（无真实进程）」—— 那句 ℹ️
+      是**错的归因**（2026-12-16 复评 P2）。
+    - 设了：与生产根不同才算沙箱。
+    """
+    _env = (mw_dir_env or "").strip()
+    if not _env:
+        return False
+    try:
+        return not is_prod_root(_env)
+    except Exception:
+        # 判据自身出错时**保守当沙箱**（宁可不判停摆，也不要误报生产停摆）
+        return True
+
+
 def _result_line(rc, n_err, n_unv, ts=None, n_na=0):
     """本轮自检的**单行机读结论** —— `grep '^RESULT ' logs/selfcheck.out | tail -1`。
 
@@ -21139,7 +21159,12 @@ def _main(ok_all):
             print(f"  ✅ launchd 日志路径与 harden/rotate 名单交叉一致"
                   f"（{len(_seen3c)} 条对账）")
     except Exception as _e3c:
-        if in_container():
+        # ⚠️ 2026-12-16（评审 P3）：容器里原先**任何**异常都记"不适用"，
+        # 而现实的成因只有"LaunchAgents 目录不存在"。plist 解析、源码读取
+        # 之类真出错也一并吞成"不适用"= 把"该验没验成"洗成"本部署无机制"。
+        # 现在只认"路径不存在"这一种，其余照旧计入未验证。
+        if in_container() and isinstance(_e3c, (FileNotFoundError,
+                                               NotADirectoryError)):
             # 容器部署没有 plist，这条对账**无对象**（2026-12-15）。
             _na_hit()
             print(f"  ⏭️ 不适用：容器部署无 launchd plist —— "
@@ -22109,7 +22134,6 @@ def _main(ok_all):
         # 根本没有真实进程跑过，`state/history/beat.json` 永远是空的 ——
         # 在那里判“停摆”是**对环境的误读**，而且会把基线染红、
         # 让每一个变异体都失去判别力。
-        _mw_live = os.path.abspath(os.environ.get("MW_DIR", "") or "")
         # ⚠️ 2026-12-03（Codex P2）：不能按目录名 `mw_mut_/_mut_` 判断沙箱。
         # 按项目纪律用 `MW_DIR=$(mktemp -d)` 手跑时目录名是 /tmp/tmp.XXXX，
         # 盘中会读沙箱的空 beat.json → 误报「主链路停摆」、rc=1。
@@ -22117,8 +22141,21 @@ def _main(ok_all):
         # ⚠️ 2026-12-15：同上。容器里 `MW_DIR=/app` 而生产参照原是
         # `~/.market-watch`（不存在）→ 生产自己被判成"沙箱环境"，
         # `[主链路存活]` 在容器部署里**一次都没真正跑过**（恒计入未验证）。
-        _prod_live = os.path.abspath(prod_root())
-        _sandbox_live = bool(_mw_live) and _mw_live != _prod_live
+        # ⚠️⚠️ 2026-12-16（评审 P2）：「生产根判据收敛」那次只改了
+        # `prod_root()` 的两处调用，这一行仍是**裸字符串比较**，而且
+        # `MW_DIR` 未设时 `abspath("")` 等于 **cwd**。
+        # 宿主实况：launchd 的 plist 不带 `MW_DIR`、也没有 WorkingDirectory，
+        # launchd 的 cwd 是 `/` → `_mw_live="/"` ≠ 生产根 → 生产自检被
+        # 判成"沙箱环境（无真实进程）"，那句 ℹ️ 是**错的归因**。
+        # 现在统一走 `is_prod_root()`：MW_DIR 未设 = 本进程就在生产目录里跑，
+        # 那就是生产（不是沙箱）。
+        # ⚠️⚠️ 2026-12-16（复评 P2）：上面那版仍然**没修好**。
+        # `abspath(MW_DIR or "")` 在 MW_DIR 未设时等于 **cwd**，而
+        # `is_prod_root(cwd)` 只是在比"这个路径是不是生产根" —— 宿主 launchd
+        # 的 cwd 是 `/`，所以照样判成沙箱。缺的是「未设 MW_DIR 意味着什么」
+        # 这一步语义：**没设 = 本进程就跑在 DIR 里 = 生产**。
+        # 顺带把只被这一行用到的 `_prod_live` 去掉（它会成为死变量）。
+        _sandbox_live = _sandbox_by_env(os.environ.get("MW_DIR"))
         # ⓪ `is_stale` 的**判别力**必须先钉住（与盘中/沙箱无关，永远可测）。
         #
         # ⚠⚠ 2026-11-12：本段原先**零覆盖** —— 当时全量 377 条变异体里没有一条
@@ -22950,6 +22987,13 @@ def _main(ok_all):
                          f"（本部署无对应机制，不是缺陷）")
         print(f"总体: ⚠️  无异常，但有 " + "，".join(_tail)
               + " —— 未验证的不代表通过（grep「未验证」看是哪几项）")
+        return 0
+    if _na[0]:
+        # ⚠️ 2026-12-16（评审 P2）：容器里常年 3 项不适用，原句会宣称
+        # "全部检查项均已验证" —— 与同一轮 RESULT 的 `na=3` 自相矛盾，
+        # 正是这次改动要消灭的那类"没验说成验了"措辞。
+        print(f"总体: ✅ 正常（检查项全过；另有 {_na[0]} 项**不适用** —— "
+              f"本部署无对应机制，不是缺陷）")
         return 0
     print("总体: ✅ 正常（全部检查项均已验证）")
     return 0
