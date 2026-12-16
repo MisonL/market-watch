@@ -839,6 +839,27 @@ def _proxy_job_verdict(configured, loaded, alive):
 _AI_FB_ALERT_RATIO = 0.5
 
 
+def _history_fallback_object(log_dates, first_push_date):
+    """历史日回退检查**还有没有对象**（纯函数，便于直接测）。
+
+    ⚠️ 2026-12-16：这条检查要的是"埋点前（pushes.jsonl 还没有记录）的日子，
+    日志回退仍能给出结论"。而容器里 `watch.log` 是 2MB 单代轮转 ——
+    日志覆盖的最早日期迟早会**晚于**推送记录起点，那时这条检查在结构上
+    就永远验不了了，却每轮都算"未验证"，把 `unverified` 顶成一个常数。
+
+    返回 True 才值得去验；False 表示"日志已经够不到埋点前的日子"，应记
+    不适用（本部署无对应机制），而不是未验证。
+    """
+    if not log_dates:
+        return False
+    if not first_push_date:
+        return True                      # 不知道起点时保守按"有对象"
+    try:
+        return min(log_dates) < first_push_date
+    except Exception:
+        return True
+
+
 def _log_covered_dates12():
     """从实际存在的 watch.log / watch.log.1 里取出被覆盖的日期。
 
@@ -10910,9 +10931,24 @@ def _main(ok_all):
             # 原先硬编码 2026-09-23，一旦该日被轮掉就在**基线阶段**报红，
             # 整轮回归作废（实测 2026-11-08 20:18 轮转后发生）。
             # 这种情形应当**计未验证**（诚实报告），而不是报失败。
-            _unverified[0] += 1
-            print("  ⚠️  历史日回退路径未验证：日志里找不到任何可用日期"
-                  "（watch.log / watch.log.1 均未覆盖埋点前的日子）")
+            # ⚠️ 2026-12-16：先分清「日志够不到埋点前」与「够得到但取不出」。
+            # 前者是**本部署没有对象**（容器 2MB 单代轮转，埋点前的日子必然
+            # 被挤掉），记不适用；后者才是真的"该验没验成"，记未验证。
+            try:
+                _pd12 = [str(_p.get("t") or "")[:10]
+                         for _p in _W12.read_jsonl(_W12.PUSHES)]
+                _first12 = min([d for d in _pd12 if len(d) == 10] or [])
+            except Exception:
+                _first12 = ""
+            if not _history_fallback_object(_log_covered_dates12(), _first12):
+                _na_hit()
+                print(f"  ⏭️ 不适用：日志覆盖的最早日期不早于推送记录起点"
+                      f"（{_first12 or '未知'}）—— 埋点前的日子已被轮转挤掉，"
+                      f"回退路径无对象（计入不适用）")
+            else:
+                _unverified[0] += 1
+                print("  ⚠️  历史日回退路径未验证：日志覆盖到了埋点前，"
+                      "但取不出任何可用日期（计入未验证）")
 
         # ③b 历史日同样不得出现"状态与结论矛盾"（n/a + conclusion 的
         #     组合在历史日最容易出现，见 ③ 的注释）
