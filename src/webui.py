@@ -174,6 +174,19 @@ def _auth_verdict(expected, *candidates):
     return False
 
 
+def _auth_candidates(path, query_token, cookie_token, header_token):
+    """"这个请求可以带哪些凭证"（纯函数）。
+
+    页面路径**不**把 `?t=` 算进来：那样就不下发 cookie，下次不带 token
+    直接打开会 401。`/api/*` 算（脚本按文档就是那么调的，401 的 hint 也这么
+    教）。2026-12-16 复评两次抓到"注释写了、代码没实现"。
+    """
+    _c = [cookie_token, header_token]
+    if (path or "").startswith("/api/"):
+        _c.append(query_token)
+    return _c
+
+
 COOKIE_NAME = "mw_panel_tok"
 
 
@@ -3271,8 +3284,16 @@ class Handler(BaseHTTPRequestHandler):
         # 并带给每个 /api 请求）。没设 token = 历史行为（零鉴权，仅回环）。
         if PANEL_TOKEN:
             _qtok = (q.get("t") or [""])[0]
-            _known = _auth_verdict(PANEL_TOKEN, _cookie_token(self.headers),
-                                   self.headers.get("X-Panel-Token"))
+            # ⚠️ 2026-12-16（复评抓到的漏 —— 注释写了但没实现）：`/api/*`
+            # 直接认 `?t=`。脚本用 `curl ".../api/health?t=$TOK"` 是三类载体
+            # 之一（docs/CONFIGURATION.md 就是这么写的），而 401 的 hint 也在
+            # 教用户带 `?t=` —— 不认的话照提示做必然再 401。
+            # 页面路径**不**把 `t=` 算进 `_known`：那样就不会下发 cookie，
+            # 下次不带 token 直接打开会 401。
+            _cands = _auth_candidates(path, _qtok,
+                                      _cookie_token(self.headers),
+                                      self.headers.get("X-Panel-Token"))
+            _known = _auth_verdict(PANEL_TOKEN, *_cands)
             if not _known:
                 # ⚠️ 2026-12-16（评审 P2）：`?t=` 的 302+cookie 只该给**页面**。
                 # 脚本用 `curl ".../api/health?t=$TOK"` 时，原实现先命中这里

@@ -97,6 +97,20 @@ check(webui._cookie_token(_H("a=1")) == "",
 check(webui._cookie_token(_H(None)) == "",
       "②b 没有 Cookie 头时返回空串")
 
+# ---------- ②c 凭证候选：页面不认 ?t=、API 认 ----------
+check(webui._auth_candidates("/", "T", "C", "H") == ["C", "H"],
+      "②c 页面路径的候选里不能有 ?t=（否则不下发 cookie，下次打开 401）")
+check(webui._auth_candidates("/api/health", "T", "", "") == ["", "", "T"],
+      "②c API 路径必须认 ?t=（文档与 401 的 hint 都这么教）")
+check("T" in webui._auth_candidates("/api/x", "T", "C", "H"),
+      "②c API 候选要包含 ?t=，同时保留 cookie/头")
+check(webui._auth_candidates(None, "T", "C", "H") == ["C", "H"],
+      "②c path 为空时按页面处理，不抛异常")
+check(webui._auth_verdict("T", *webui._auth_candidates("/api/x", "T", "", ""))
+      is True, "②c 串起来：API + 只有 ?t= 时必须放行")
+check(webui._auth_verdict("T", *webui._auth_candidates("/", "T", "", ""))
+      is False, "②c 串起来：页面 + 只有 ?t= 时先不放行（走 302 下发 cookie）")
+
 # ---------- ③ 常量时间比较 ----------
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                          "src", "webui.py"), encoding="utf-8").read()
