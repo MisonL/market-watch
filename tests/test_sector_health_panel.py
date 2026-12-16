@@ -74,8 +74,9 @@ check(isinstance(_live["age_s"], int) and _live["age_s"] >= 0,
       f"webui live age_s 异常: {_live}")
 
 # ---------- ② 正常轮 ----------
-hot.M.sector_rows = lambda fs, **k: ([{"f12": "BK1036", "f14": "半导体",
-                                       "f3": 1.0}], 496, True)
+hot.M.sector_rows = lambda fs, **k: (
+    [{"f12": f"BK{1000 + i}", "f14": f"板块{i}", "f3": 1.0}
+     for i in range(496)], 496, True)
 try:
     hot.fetch_sectors()
 finally:
@@ -95,16 +96,21 @@ _block = os.path.join(tempfile.mkdtemp(), "blocker")
 open(_block, "w", encoding="utf-8").write("x")
 _saved_const = hot.SECTOR_HEALTH
 hot.SECTOR_HEALTH = os.path.join(_block, "sector_health.json")
-hot.M.sector_rows = lambda fs, **k: ([{"f12": "BK1036", "f14": "半导体",
-                                       "f3": 1.0}], 496, True)
+hot.M.sector_rows = lambda fs, **k: (
+    [{"f12": f"BK{1000 + i}", "f14": f"板块{i}", "f3": 1.0}
+     for i in range(496)], 496, True)
 try:
     _out3 = hot.fetch_sectors()
 finally:
     hot.M.sector_rows = _sv[0]
     hot.SECTOR_HEALTH = _saved_const
 
-check(isinstance(_out3, list) and len(_out3) == 2,
-      f"写盘失败时 fetch_sectors 结果被影响: {_out3!r}")
+# ⚠️ 2026-12-16：夹具自洽后每段回 496 行（原先各回 1 行），所以这里按
+# "两段共 992 行"断言；顺带把失败信息改成只报条数 —— 原先把 992 行整个
+# dump 出来，日志会被它刷掉。
+check(isinstance(_out3, list) and len(_out3) == 992,
+      f"写盘失败时 fetch_sectors 结果被影响（应有 992 行，实得 "
+      f"{len(_out3) if isinstance(_out3, list) else type(_out3).__name__}）")
 check(not os.path.exists(os.path.join(_block, "sector_health.json")),
       "写失败路径不应凭空造出文件")
 

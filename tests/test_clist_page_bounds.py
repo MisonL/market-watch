@@ -302,6 +302,25 @@ check(h.calls.count((PAGE, 3)) == 1,
 check(any("只试了换页宽" in m for m in h.logs),
       f"⑩ 日志必须说「只试了换页宽」，不能写「两种都没补到」，实际 {h.logs}")
 
+# ---------- ⑪ 冷静期内不发补取请求（2026-12-16）----------
+# 连续几轮 0 收获后进入冷静期：只报缺口、不烧请求（命中率实测约 10%）。
+for _ in range(M._REPAIR_MIN_ROUNDS):
+    M._repair_note("m:90+t:2", 0)
+check(M._repair_bench("m:90+t:2") > 0, "⑪ 前置：该列表应已进冷静期")
+with _Harness(_pages2, pages_pz50=_pages50()) as h:
+    out, total = M.clist("m:90+t:2", M.SECTOR_FIELDS, pz=PAGE, max_pn=12,
+                         fid="f62", po=1, with_total=True)
+check(len(out) == TOTAL - 1, f"⑪ 冷静期里缺口照实留在 {TOTAL - 1}，实得 {len(out)}")
+check(not any(p == 50 for (p, _n) in h.calls),
+      f"⑪ 冷静期内不许发换页宽请求，实际 {h.calls}")
+check(h.calls.count((PAGE, 3)) == 1,
+      f"⑪ 冷静期内也不许发原页重取，第 3 页应只请求 1 次，实际 {h.calls}")
+check(any("只报不补" in m for m in h.logs),
+      f"⑪ 冷静期必须留一行「只报不补」，实际 {h.logs}")
+check(any("名单不完整" in m for m in h.logs),
+      f"⑪ 冷静期不影响披露：缺口仍要报，实际 {h.logs}")
+M._repair_note("m:90+t:2", 1)          # 补到一次 -> 解除冷静期，别影响后续用例
+
 # ---------- ⑦ 反面控制：源码里那三道判据都还在 ----------
 import inspect
 

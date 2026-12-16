@@ -2749,6 +2749,53 @@ def _nvm_bin(sub: str = "", root: str | None = None) -> str:
 # 只在 PATH 里。原实现 nvm 找不到就直接空串 → 用户明明在镜像里装好了
 # CLI，firecrawl 兜底层仍永远不可用。nvm 优先保持本机行为不变。
 _FIRECRAWL_NODE = _nvm_bin("node") or (shutil.which("node") or "")
+# 云端兜底的成功/失败记账（2026-12-16）。
+#
+# 为什么：两个通道的可靠性差得很远，而这个数字此前**只活在日志里**
+# （`[实测]` 全日志：firecrawl 兜底成功 20 次 / 非 JSON 失败 19 次 ≈ 51%；
+# keenable 成功 23 次 / 53 次"非 JSON"全是围栏 —— 修完围栏后接近 100%）。
+# 主源被出口 DPI 拦的时候，能不能兜底成功全看这两个数字，
+# 但没人会去 grep 两兆的 watch.log 统计它们。这里按天累计，供自检打印、
+# 面板展示 —— 出问题时一眼能看到"是哪一个通道在拖后腿"。
+_FB_STATS_FILE = p_cache("fallback_stats.json")
+
+
+def _fb_stat(chan, ok):
+    """给某个云通道记一次结果（按天重置）。任何异常都不影响取数。"""
+    try:
+        _today = time.strftime("%Y-%m-%d")
+        _d = _load_json(_FB_STATS_FILE, {}) or {}
+        if _d.get("day") != _today:
+            _d = {"day": _today}
+        _e = _d.get(chan) if isinstance(_d.get(chan), dict) else {}
+        _e = dict(_e)
+        _e["ok" if ok else "fail"] = int(_e.get("ok" if ok else "fail") or 0) + 1
+        _e["last"] = time.strftime("%H:%M:%S")
+        _d[chan] = _e
+        _atomic_write_json(_FB_STATS_FILE, _d)
+    except Exception:
+        pass
+
+
+def _fb_report():
+    """今日云端兜底统计：{chan: {"ok":n,"fail":n,"rate":pct}}；无记录返回 {}。"""
+    _d = _load_json(_FB_STATS_FILE, {}) or {}
+    if _d.get("day") != time.strftime("%Y-%m-%d"):
+        return {}
+    _out = {}
+    for _ch in ("firecrawl", "keenable"):
+        _e = _d.get(_ch)
+        if not isinstance(_e, dict):
+            continue
+        _ok = int(_e.get("ok") or 0)
+        _nf = int(_e.get("fail") or 0)
+        if _ok + _nf <= 0:
+            continue
+        _out[_ch] = {"ok": _ok, "fail": _nf,
+                     "rate": round(100.0 * _ok / (_ok + _nf), 1)}
+    return _out
+
+
 _FIRECRAWL_CLI = _nvm_bin("firecrawl") or (shutil.which("firecrawl") or "")
 FIRECRAWL_TIMEOUT = 90          # 单次抓取上限（云端抓取通常 5~20s）
 # 连续失败后的冷却截止（避免每轮都白等 90s）。
@@ -3535,6 +3582,7 @@ def firecrawl_json(url, timeout=None, probe=False):
         # 单日 18 次失败全部未武装冷却。
         # ⚠️ 2026-11-24：改走**递增**冷却（同 firecrawl_get 的两处通用分支）。
         if not probe:
+            _fb_stat("firecrawl", False)
             _dl, _n = _fc_fail_bump()
             log(f"firecrawl 返回非 JSON: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
@@ -3543,10 +3591,12 @@ def firecrawl_json(url, timeout=None, probe=False):
     # 不校验的话"错误页"会被当成"兜底成功"返回给调用方。
     if not isinstance(d, dict):
         if not probe:
+            _fb_stat("firecrawl", False)
             _dl, _n = _fc_fail_bump()
             log(f"firecrawl 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
+    _fb_stat("firecrawl", True)
     return d
 
 
@@ -3818,16 +3868,19 @@ def keenable_json(url, timeout=None, probe=False):
         d = json.loads(txt)
     except Exception:
         if not probe:
+            _fb_stat("keenable", False)
             _dl, _n = _kc_fail_bump()
             log(f"keenable 返回非 JSON: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     if not isinstance(d, dict):
         if not probe:
+            _fb_stat("keenable", False)
             _dl, _n = _kc_fail_bump()
             log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
+    _fb_stat("keenable", True)
     return d
 
 
@@ -6758,6 +6811,64 @@ def _page_short(_inner, _total, _pace, _n_out, _dup_n=0):
     except Exception:
         return False
 
+# 补取熔断（2026-12-16）。为什么要有：见 `_repair_bench()` 的说明。
+_CLIST_REPAIR_FILE = p_cache("clist_repair.json")
+_REPAIR_BENCH_S = 3600      # 判"无效"之后歇多久再给一次机会
+_REPAIR_MIN_ROUNDS = 3      # 连续几轮 0 收获才判无效
+
+
+def _repair_bench(fs):
+    """该板块列表的补取是否已进"冷静期"。返回剩余秒数（0 = 可以补）。
+
+    ## 为什么（2026-12-16 实测）
+
+    每轮每个板块列表在出现跨页重复时，最多要发 **3 个补取请求**
+    （换页宽 2 页 + 原页重取 1 次），而实测回收率极低：
+
+      · 2026-12-15：20 次补取里 18 次"新增 0 行"，2 次"+1 行"
+      · 2026-12-16 09:32/09:42：换页宽上线后连跑 4 轮，**一次都没补到**
+
+    而 `sector_rows` 的缺口补扫已经把涨跌两端按**全市场排序**钉死
+    （`锁定端=['f3_hi','f3_lo','f62_out','f6_hi'] 4/4 方向`），也就是说
+    名单缺这 1 行**早就不影响榜单正确性**了 —— 我们在为一个不影响结论的
+    数字，每轮稳定烧掉 3 个请求。
+
+    做法：连续 `_REPAIR_MIN_ROUNDS` 轮"补了但一行没补到"，就判该列表的
+    补取无效、歇 `_REPAIR_BENCH_S`；期间只报缺口不补。任何一次补到就
+    清零重来（万一真是偶发，机制会自己恢复）。
+    """
+    _d = _load_json(_CLIST_REPAIR_FILE, {}) or {}
+    _e = _d.get(fs) or {}
+    try:
+        _until = float(_e.get("bench_until") or 0)
+    except (TypeError, ValueError):
+        _until = 0.0
+    _left = _until - time.time()
+    return _left if _left > 0 else 0.0
+
+
+def _repair_note(fs, got_n, quiet=False):
+    """记一次补取结果，维护"连续 0 收获"的计数与冷静期。"""
+    try:
+        _d = _load_json(_CLIST_REPAIR_FILE, {}) or {}
+        _e = dict(_d.get(fs) or {})
+        _e["rounds"] = int(_e.get("rounds") or 0) + 1
+        if got_n > 0:
+            _e["rounds"] = 0
+            _e["bench_until"] = 0
+        elif _e["rounds"] >= _REPAIR_MIN_ROUNDS:
+            _e["bench_until"] = time.time() + _REPAIR_BENCH_S
+            _e["rounds"] = 0
+            if not quiet:
+                log(f"clist({fs}) 补取连续 {_REPAIR_MIN_ROUNDS} 轮没补到任何行 —— "
+                    f"进冷静期 {_REPAIR_BENCH_S}s（缺口照旧披露，不烧请求）",
+                    "FEED")
+        _d[fs] = _e
+        _atomic_write_json(_CLIST_REPAIR_FILE, _d)
+    except Exception:
+        pass                                   # 记账失败不能影响取数
+
+
 def _dup_note(bits, w_sent, p_sent):
     """补取那一行日志的"做了什么"后缀（纯函数，便于测四种分支）。
 
@@ -7016,9 +7127,18 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     # 取到的重复集合与第一次不同。只补一次、只补**一页**，且受同一个预算约束
     # —— 补不出来就照实说缺口，不做更多尝试（这行缺口只影响名次末端）。
     if (_total is not None and _dup_at is not None and len(out) < _total):
+        # ⚠️ 2026-12-16：补取命中率实测约 10%（换页宽上线后一度 0/4），
+        # 而缺口已不影响榜单正确性（两端按全市场排序锁死）。连续几轮
+        # 补不到就进冷静期，只报不补 —— 见 `_repair_bench()` 的长说明。
+        _bench = _repair_bench(fs)
         _left_d = (None if budget_s is None
                    else budget_s - (time.monotonic() - _t0))
-        if _left_d is not None and _left_d < 1.5:
+        if _bench > 0:
+            if not quiet:
+                log(f"clist({fs}) 第 {_dup_at} 页跨页重复（缺 "
+                    f"{_total - len(out)} 行），补取在冷静期（剩 {_bench:.0f}s）"
+                    f"—— 只报不补", "FEED")
+        elif _left_d is not None and _left_d < 1.5:
             if not quiet:
                 log(f"clist({fs}) 第 {_dup_at} 页有跨页重复（缺 "
                     f"{_total - len(out)} 行），但预算只剩 {_left_d:.1f}s，"
@@ -7095,6 +7215,7 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                             _seen.add(k)
                         out.append(x)
                         _add += 1
+            _repair_note(fs, _add2 + _add, quiet=quiet)
             if not quiet:
                 _bits = []
                 if _add2:

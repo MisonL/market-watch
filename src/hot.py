@@ -128,6 +128,33 @@ def _write_sector_health(meta):
 
 
 
+def _demote_contradictory(segments):
+    """`complete` 却 `got<total` 的段降级成 `partial`（原地改，返回条数）。
+
+    ⚠️ 2026-12-16：这种自相矛盾的 meta 会让下游两头为难 ——
+    `_sector_coverage` 对 complete 返回空串（不标注），而
+    `_sector_gap_severe` 又只在 partial 下判缺口，于是"缺了却没人说"。
+    在**源头**降级并留痕，比在渲染层猜要可靠。
+    """
+    _n = 0
+    for _s in segments or []:
+        if not isinstance(_s, dict) or _s.get("state") != "complete":
+            continue
+        _g, _t = _s.get("got"), _s.get("total")
+        if not (isinstance(_g, int) and isinstance(_t, int)
+                and not isinstance(_g, bool) and not isinstance(_t, bool)
+                and 0 < _g < _t):
+            continue
+        _s["state"] = "partial"
+        _n += 1
+        try:
+            _log(f"段 {_s.get('tag')} 声明 complete 但只取到 {_g}/{_t}"
+                 f"（已降级为 partial）", "FEED")
+        except Exception:
+            pass
+    return _n
+
+
 def fetch_sectors():
     """拉全部行业+概念板块（含 f24=60日涨跌幅）"""
     F=("f2,f3,f6,f8,f10,f12,f14,f20,f21,f24,f62,f66,f69,f104,f105,f128,f134,f184")
@@ -240,10 +267,17 @@ def fetch_sectors():
     #   · total 保持「参与排名的东财总量 + 新浪粗分类数」，另给
     #     sina_total / concept_rows 让文案能分源说清，而不是把概念行
     #     也说成「新浪粗分类」。
+    # ⚠️ 2026-12-16：**自相矛盾的 meta 必须在源头拦掉**。
+    # `state=="complete"` 却 `got<total`（某段的 state 说"完整"、实取行数却
+    # 少）会让下游两头为难：`_sector_coverage` 对 complete 返回空串（不标注），
+    # 而 `_sector_gap_severe` 又只在 partial 下判缺口 —— 于是"缺了却没人说"。
+    # 这里把这种状态降级成 partial（并留痕），而不是让它流到渲染层。
+    _demote_contradictory(_segments)
     _states = [s["state"] for s in _segments]
     _state = ("degraded" if "degraded" in _states else
               "partial" if "partial" in _states else
               "unknown" if "unknown" in _states else "complete")
+
     _ind = next((s for s in _segments if s["tag"] == "ind"), {})
     _con = next((s for s in _segments if s["tag"] == "con"), {})
     _sina_n = _ind.get("got", 0) if _ind.get("state") == "degraded" else 0

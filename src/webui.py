@@ -1225,6 +1225,24 @@ def holidays():
         return []
 
 
+def _cloud_stats():
+    """今日云端兜底成功/失败（`marketlib._fb_report()` 的同一份数据）。
+
+    ⚠️ 走 `marketlib` 的**函数**而不是自己再解析一遍 JSON（2026-12-16）：
+    同一个统计两份解析逻辑，必然有一天两边对不上 —— 本仓库为此吃过
+    多次亏（`_host_key` 抄两份、`prod_root` 抄九份）。webui 只是
+    不在**顶层** import（它要能只读文件就画出面板），函数内 lazy import
+    与 `_source_distribution()` 完全同型。
+
+    ⚠️ 读失败一律返回空 dict，不抛异常（诊断信息不该拖垮面板）。
+    """
+    try:
+        import marketlib as M
+        return M._fb_report() or {}
+    except Exception:
+        return {}
+
+
 def config_summary():
     """只暴露安全字段。**绝不输出 webhook key**。
 
@@ -2246,6 +2264,12 @@ def api(path, q):
             # 这个监控不存在。前端不渲染也没关系：API 可查、自检可查，
             # 比只躺在磁盘文件里强。
             "sources": _source_distribution(),
+            # 云端兜底健康度（2026-12-16）：与自检那一行同源（`marketlib`
+            # 按天累计的 `fallback_stats.json`）。webui 顶层刻意不 import
+            # marketlib（它只读文件、不跑行情代码），所以这里直接读那个
+            # 文件 —— 与 `_source_distribution()` 读 `source_stat.json`
+            # 完全同型。
+            "cloud": _cloud_stats(),
             "config": config_summary(),
             "files": _file_list(),
         }
@@ -2757,6 +2781,20 @@ async function render(){
       ${j.sched? `<span class="badge ${j.sched_warn?"b-warn":"b-muted"}">${esc(j.sched)}${j.sched_warn?" ⚠ runs=0":""}</span>`:""}</b>
       <span style="font-size:11px">${esc(j.state||"")}</span></div>`;
   }
+  }
+  /* 云端兜底健康度（2026-12-16）：这个数字此前只在 watch.log 里。
+     主源被出口 DPI 拦的时候，能不能出数据全看这两个通道 —— 面板上
+     没有它，等于这条命脉不可观测。`b-muted` 是"信息"不是"故障"。 */
+  const _cloud = sum.cloud || {};
+  const _ck = Object.keys(_cloud);
+  if(_ck.length){
+    const _parts = _ck.map(k=>{
+      const v = _cloud[k] || {};
+      return `${k} ${v.ok}/${(v.ok||0)+(v.fail||0)}（${v.rate}%）`;
+    });
+    h += `<div class="kv">云端兜底（今日）<b>${esc(_parts.join("，"))}
+      <span class="badge b-muted">外部服务</span></b>
+      <span style="font-size:11px">主源被拦时靠它出数据；失败多是对方网关抖动</span></div>`;
   }
   /* ---- 1b. 数据源完整度（2026-11-27 加）----------------------------
      为什么单独占一张卡、还要变红：
@@ -3434,11 +3472,28 @@ def _assert_readonly():
     src = open(os.path.abspath(__file__), encoding="utf-8").read()
     banned = {"do_POST", "do_PUT", "do_DELETE", "do_PATCH"}
     tree = ast.parse(src)
-    # ① 先扫**全部**函数定义
+    # ① 先扫**全部**函数定义，以及它们的**装饰器**
+    #
+    # ⚠️ 2026-12-16（复评抓到的绕过）：`@_reg` 这种装饰器注册不产生
+    # `do_POST = …` 赋值，也不产生 Call 节点 —— 只扫函数名和赋值都看不见它。
+    # 这里把装饰器表达式里出现的名字/字符串也当成"装载点"来看。
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name in banned:
                 raise SystemExit(f"webui 必须是只读的，但发现了 {node.name} 的定义")
+            for _dec in getattr(node, "decorator_list", []) or []:
+                for _sub in ast.walk(_dec):
+                    _dn = None
+                    if isinstance(_sub, ast.Name):
+                        _dn = _sub.id
+                    elif isinstance(_sub, ast.Attribute):
+                        _dn = _sub.attr
+                    elif isinstance(_sub, ast.Constant) and isinstance(_sub.value, str):
+                        _dn = _sub.value
+                    if _dn and _dn in banned:
+                        raise SystemExit(
+                            f"webui 必须是只读的，但装饰器里装了 {_dn}"
+                            f"（@{getattr(_dec, 'id', type(_dec).__name__)}）")
     # ② 再扫**全部**赋值：只允许 `do_XXX = _readonly`（或白名单包装器）
     #
     # ⚠️ 2026-12-16（评审 P3）：非 GET 动词原先直接绑 `_readonly`，鉴权只写在

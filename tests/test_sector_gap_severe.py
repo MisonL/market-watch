@@ -169,4 +169,23 @@ check(_r_bad == [], f"⑥b 形状坏应返回空，实得 {_r_bad}")
 check(any("形状异常" in m for m in _logs),
       f"⑥b 形状异常必须留痕（不能把 schema 故障说成数据缺口），实得 {_logs}")
 
+# ---------- ⑧ 自相矛盾的 meta 在源头降级（2026-12-16）----------
+# `complete` 却 `got<total` 会让下游"缺了却没人说"：coverage 对 complete
+# 返回空串，而 severe 判据又只在 partial 下生效。必须在 hot 聚合处拦掉。
+import hot as H
+
+_segs = [{"tag": "ind", "state": "complete", "got": 490, "total": 496},
+         {"tag": "con", "state": "complete", "got": 576, "total": 576}]
+_n = H._demote_contradictory(_segs)
+check(_n == 1, f"⑧ 只该降级那一条矛盾的段，实得 {_n}")
+check(_segs[0]["state"] == "partial",
+      f"⑧ complete + got<total 必须降级成 partial，实得 {_segs[0]['state']}")
+check(_segs[1]["state"] == "complete",
+      f"⑧ 真正完整的段不许被误降级，实得 {_segs[1]['state']}")
+_segs2 = [{"tag": "ind", "state": "complete", "got": 0, "total": 496},
+          {"tag": "ind", "state": "complete", "got": "x", "total": 496},
+          {"tag": "ind", "state": "complete"}]
+check(H._demote_contradictory(_segs2) == 0,
+      "⑧ got=0 / 非 int / 缺键 都不该被当成「矛盾」（0 是「完全没取到」，另有处置）")
+
 print(f"ALL PASS ({_ok} 断言)")
