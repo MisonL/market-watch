@@ -98,14 +98,19 @@ check(_val >= 120000,
 check('os.environ["CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"] =' not in _src,
       "用了硬赋值 —— 运维无法用环境变量临时覆盖")
 
-# ---------- ③ 硬上界必须小于 run.py 的 1800s ----------
+# ---------- ③ 硬上界必须严格小于 run.py 的超时 ----------
+# ⚠️ 2026-12-16：超时从 1800 上调到 2700，这条判据不再钉字面量，改为
+# **从 run.py 读常量再比大小** —— 否则每次调参都要改测试，而"两处数字
+# 各自硬编码"正是本仓库反复吃亏的形态。
 _mc = re.search(r"^AGENT_HARD_CAP\s*=\s*(\d+)", _src, re.M)
 check(_mc is not None, "缺少 AGENT_HARD_CAP 常量")
 _cap = int(_mc.group(1))
 _runpy = open(os.path.join(_AGENT, "run.py"), encoding="utf-8").read()
-_mp = re.search(r"_p\.wait\(timeout=(\d+)\)", _runpy)
-check(_mp is not None, "run.py 里没找到 _p.wait(timeout=...)，判据失效")
-_wait = int(_mp.group(1))
+_mw = re.search(r"^AGENT_TIMEOUT_S\s*=\s*(\d+)", _runpy, re.M)
+check(_mw is not None, "run.py 里没找到 AGENT_TIMEOUT_S，判据失效")
+_wait = int(_mw.group(1))
+check("_p.wait(timeout=_timeout_s())" in _runpy,
+      "run.py 的 wait 必须走 _timeout_s()（否则环境变量覆盖不了）")
 check(_cap < _wait,
       f"硬上界 {_cap}s 不小于 run.py 的 {_wait}s —— 又回到「由 run.py 来杀」，"
       f"它只记一行『agent 超时』，看不出卡在哪个阶段")

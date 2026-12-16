@@ -1411,7 +1411,10 @@ MUTANTS = [
     # （原先 Popen 一律豁免，会让这条变异体连"抓住"的机会都没有）。
     ("subdir-scan-blind",
      "agent/run.py",
-     "        _rc = _p.wait(timeout=1800)",
+     # ⚠️ 2026-12-16：run.py 的超时改走 `_timeout_s()`（可环境变量覆盖），
+     # 锚点随之更新 —— 锚点漂移时 [锚点完整性] 会当场报出来（这次正是它
+     # 拦住了我漏改的地方）。
+     "        _rc = _p.wait(timeout=_timeout_s())",
      "        _rc = _p.wait()   # 注入：wait 不再带超时",
      "[子进程超时] 扫描范围必须含子目录"
      "（agent/run.py 在 agent/ 下，只扫根目录时它无超时也报不出来）",

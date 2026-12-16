@@ -71,14 +71,33 @@ def _killpg(p, grace: float = 10.0) -> None:
 # （10-16/10-17 两轮真实推送都落在错误位置）。
 _env_run = dict(os.environ)
 
+
+def _timeout_s():
+    """本轮超时（秒）。默认 `AGENT_TIMEOUT_S`，可用 `MW_AGENT_TIMEOUT_S` 覆盖。
+
+    夹在 600~3000：下界防"误杀正常 5~10 分钟的一轮"，上界防"配大了反而
+    顶到 scheduler 的 MAX_RUNTIME"，那样杀人的就变成调度器、看不到阶段日志。
+    """
+    try:
+        _v = int(os.environ.get("MW_AGENT_TIMEOUT_S") or AGENT_TIMEOUT_S)
+    except Exception:
+        _v = AGENT_TIMEOUT_S
+    return max(600, min(3000, _v))
+
+
+AGENT_TIMEOUT_S = 2700
+
 M.harden_logs("agent.out", "agent.err")
 M.rotate_logs("agent.out", "agent.err")
 # ⚠️ 必须带 timeout（2026-10-21 补）：原先裸 `subprocess.run(...)` 无超时，
 # 而 `uv run` 首次会装依赖（实测几十秒）、网络差时可能卡在下载。
 # 一旦卡住，launchd 每小时的下一轮会被"同一 job 不并发"挡掉 ——
 # agent 会**整天只跑那一次且永远不结束**，state/last_run.json 也不会更新。
-# 取 1800s（半小时）：正常一轮实测 5~10 分钟，留 3 倍余量；超过说明
-# 真出问题了，杀掉比挂着好（下一小时会重新触发）。
+# 取 **2700s（45 分钟）**（2026-12-16 由 1800s 上调）：正常一轮实测
+# 5~10 分钟，但 `[实测]` 2026-12-16 17:50 那轮跑到 30 分钟整点被掐、
+# 白白报废一个窗口 —— 收盘后的窗口只有 16:05~17:55，一轮报废就少一次机会。
+# 45 分钟仍小于 scheduler 的 MAX_RUNTIME(agent)，也远小于 3600s 的间隔，
+# 不会把下一轮挡住。可用 `MW_AGENT_TIMEOUT_S` 临时覆盖（夹在 600~3000）。
 # 超时**不抛给 launchd**：记一行 ERR 后按退出码 1 结束，
 # 让 `[定时任务]` 的 rc 分类能看到「这轮失败了」而不是「还在跑」。
 #
@@ -186,9 +205,10 @@ try:
             pass
     _child["p"] = _p
     try:
-        _rc = _p.wait(timeout=1800)
+        _rc = _p.wait(timeout=_timeout_s())
     except subprocess.TimeoutExpired:
-        M.log("agent 超时（1800s）—— 终止整个进程组，下一小时重新触发", "ERR")
+        M.log(f"agent 超时（{_timeout_s()}s）—— 终止整个进程组，"
+              f"下一小时重新触发", "ERR")
         _killpg(_p)
         _rc = 1
     finally:

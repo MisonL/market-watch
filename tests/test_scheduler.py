@@ -23,6 +23,7 @@ import atexit
 import os
 import shutil
 import sys
+import re
 import tempfile
 import time
 
@@ -555,4 +556,14 @@ else:
  check(S._loop_sleep({"collect": 1000.0 + 300}, now=1000.0) == 1.0,
        "远期的封顶 1s（保持原有语义）")
  check(S._loop_sleep({}, now=1000.0) == 1.0, "空表也要给 1s，不能除零或 None")
- print(f"ALL PASS (容器调度器 {_ok[0]}个断言)")
+ # ⚠️ 2026-12-16：agent 的超时从 1800 上调到 2700，`MAX_RUNTIME(agent)` 必须
+# 跟着**严格大于**它 —— 否则先杀人的是调度器，而它只会记「超过 MAX_RUNTIME」，
+# 看不出卡在哪个阶段（run.py 那一档能记「超时」并回滚当日标记）。
+_ROOT = os.path.dirname(_HERE)
+_agv = open(os.path.join(_ROOT, "agent", "run.py"), encoding="utf-8").read()
+_mo = re.search(r"^AGENT_TIMEOUT_S\s*=\s*(\d+)", _agv, re.M)
+check(_mo is not None, "agent/run.py 里没找到 AGENT_TIMEOUT_S")
+check(S.MAX_RUNTIME["agent"] > int(_mo.group(1)),
+      f"MAX_RUNTIME(agent)={S.MAX_RUNTIME['agent']} 必须大于 run.py 的 "
+      f"{_mo.group(1)}s（先由 run.py 杀，才留得下阶段信息）")
+print(f"ALL PASS (容器调度器 {_ok[0]}个断言)")

@@ -2598,7 +2598,10 @@ async def _run_task(dry: bool = False):
 # 可能留下半截文件。这是**刻意的取舍** —— 与"整轮报废 + 窗口被吃掉"相比，
 # 半截文件是更小的损失（且下次运行会整段覆盖）。真要避免，得让写盘工具
 # 全部走原子替换，那是另一个议题。
-AGENT_HARD_CAP = 1500
+# 2026-12-16：run.py 的超时从 1800s 上调到 2700s，硬上界跟着从 1500 抬到
+# 2400 —— 不变的是**严格小于** run.py 那一档（否则又回到"由 run.py 来杀"，
+# 只剩一行「agent 超时」，看不出卡在哪个阶段）。
+AGENT_HARD_CAP = 2400
 
 
 def _arm_hard_cap(limit: float = AGENT_HARD_CAP,

@@ -137,7 +137,10 @@ PID_FILE = os.path.join(ROOT, "state", "scheduler.pid")
 MAX_RUNTIME = {
     "collect":   900,
     "watch":     3000,
-    "agent":     2400,
+    # > `agent/run.py` 的超时（2026-12-16 起 2700s）—— 差一档是因为
+    # 由 run.py 先杀（它能记「超时」并回滚当日标记），调度器只在它
+    # 彻底没反应时才兜底，那时看不出阶段。
+    "agent":     3000,
     "selfcheck": 1800,
     "warm":      1800,
 }
