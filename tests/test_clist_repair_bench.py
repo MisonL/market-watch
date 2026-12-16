@@ -22,6 +22,7 @@
 """
 import json
 import os
+import time
 import sys
 import tempfile
 
@@ -107,5 +108,22 @@ check(M._fb_report() == {}, "⑦ 昨天的统计不能当成今天（面板会�
 M._fb_stat("firecrawl", True)
 check(M._fb_report()["firecrawl"]["ok"] == 1,
       "⑦ 跨天后重新记账应从 1 开始，不能叠加昨天")
+
+# ⚠️ 2026-12-16：**传输层失败也必须进统计**。第一版只在"解析失败"分支
+# 记 fail，于是网关 5xx / 超时（当天 48 次）一次都没算，面板恒 100%（假）。
+# `_fc_fail_set`（限流/网关）与 `_fc_fail_bump`（未分类）是所有真失败的
+# 必经之路，这里直接验"走过它们就记一次 fail"。
+_a = M._fb_report()["firecrawl"]
+M._fc_fail_set(time.time() + 60)
+_b = M._fb_report()["firecrawl"]
+check(_b["fail"] == _a["fail"] + 1,
+      f"⑦ _fc_fail_set（网关 5xx/限流）必须记一次失败：{_a} -> {_b}")
+M._fc_fail_bump()
+_c = M._fb_report()["firecrawl"]
+check(_c["fail"] == _b["fail"] + 1,
+      f"⑦ _fc_fail_bump（未分类失败）必须记一次失败：{_b} -> {_c}")
+M._kc_fail_bump()
+check(M._fb_report()["keenable"]["fail"] == 1,
+      f"⑦ keenable 侧同样要记，实得 {M._fb_report()['keenable']!r}")
 
 print(f"ALL PASS ({_ok} 断言)")

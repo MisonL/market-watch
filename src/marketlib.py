@@ -2761,7 +2761,13 @@ _FB_STATS_FILE = p_cache("fallback_stats.json")
 
 
 def _fb_stat(chan, ok):
-    """给某个云通道记一次结果（按天重置）。任何异常都不影响取数。"""
+    """给某个云通道记一次结果（按天重置）。任何异常都不影响取数。
+
+    ⚠️ 这是**比例指标，不是精确账本**：一次失败可能经"网关 5xx → 重试 →
+    仍未成功"记两条（`_fc_fail_set` 一次、`_fc_fail_bump` 一次），
+    与 `rate.json` 那句「允许少量超发，是成本上限不是精确账本」同款取舍。
+    要的是"哪个通道在拖后腿"，不是逐次对账。
+    """
     try:
         _today = time.strftime("%Y-%m-%d")
         _d = _load_json(_FB_STATS_FILE, {}) or {}
@@ -2881,6 +2887,14 @@ def _fc_fail_get():
 
 def _fc_fail_set(until):
     """写冷却截止时刻。写失败不影响取数（退化成进程内冷却）。"""
+    # ⚠️ 2026-12-16：**失败统计挂在这里**，而不是只挂在"解析失败"那几处。
+    # 第一版只在 `firecrawl_json` 的非 JSON/形状坏分支记 fail —— 于是
+    # 网关 5xx（当天 48 次）、超时、限流这些"根本没拿到正文"的失败
+    # **一次都没进统计**，面板显示 100% 成功（假的）。
+    # `_fc_fail_set` / `_fc_fail_bump` 覆盖的正是**所有**真失败路径，而
+    # "冷却期内空回"不会走到这里（它压根没发请求，不该算一次失败）。
+    _fb_stat("firecrawl", False)
+
     def _w():
         try:
             _atomic_write_json(_FC_FAIL_FILE,
@@ -2902,6 +2916,7 @@ def _fc_fail_bump():
     "计数清零了但冷却还在"（或反过来）的中间态 —— 那正是本仓库反复
     修的「同一真值抄两份」。
     """
+    _fb_stat("firecrawl", False)
     def _w():
         _n = 1
         try:
@@ -3582,7 +3597,6 @@ def firecrawl_json(url, timeout=None, probe=False):
         # 单日 18 次失败全部未武装冷却。
         # ⚠️ 2026-11-24：改走**递增**冷却（同 firecrawl_get 的两处通用分支）。
         if not probe:
-            _fb_stat("firecrawl", False)
             _dl, _n = _fc_fail_bump()
             log(f"firecrawl 返回非 JSON: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
@@ -3591,7 +3605,6 @@ def firecrawl_json(url, timeout=None, probe=False):
     # 不校验的话"错误页"会被当成"兜底成功"返回给调用方。
     if not isinstance(d, dict):
         if not probe:
-            _fb_stat("firecrawl", False)
             _dl, _n = _fc_fail_bump()
             log(f"firecrawl 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
@@ -3677,7 +3690,12 @@ def _kc_fail_get():
 
 
 def _kc_fail_bump():
-    """按连续失败次数递增冷却（与 `_fc_fail_bump` 同款）。"""
+    """按连续失败次数递增冷却（与 `_fc_fail_bump` 同款）。
+
+    ⚠️ 2026-12-16：失败统计挂在这里（同 `_fc_fail_*` 的理由）—— 否则
+    网关 5xx / 超时这类"没拿到正文"的失败不进统计，面板恒 100%（假的）。
+    """
+    _fb_stat("keenable", False)
     _n = 1
     try:
         _d = _load_json(_KC_FAIL_FILE, {}) or {}
@@ -3868,14 +3886,12 @@ def keenable_json(url, timeout=None, probe=False):
         d = json.loads(txt)
     except Exception:
         if not probe:
-            _fb_stat("keenable", False)
             _dl, _n = _kc_fail_bump()
             log(f"keenable 返回非 JSON: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     if not isinstance(d, dict):
         if not probe:
-            _fb_stat("keenable", False)
             _dl, _n = _kc_fail_bump()
             log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
