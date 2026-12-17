@@ -15868,12 +15868,17 @@ def _main(ok_all):
             import marketlib as _ML8
             _saved_cj8b = _N8.curl_json
             _saved_sina8 = _ML8.news_sina
+            # ⚠️ 2026-12-17：降级链多了「同花顺」这一层（`_fallback_news`），
+            # 不桩它会打**真网络**取回真快讯，于是"两级源都失败"这条探针
+            # 拿到非空结果、自检当场报 ❌（实测 13:03 就是这么炸的）。
+            _saved_ths8 = getattr(_ML8, "news_ths", None)
             _saved_mem8b = dict(_N8._NEWS_MEM)
             try:
                 _N8.curl_json = lambda *a, **k: None
                 def _sina_down(*a, **k):
                     raise RuntimeError("探针：新浪源不可用")
                 _ML8.news_sina = _sina_down
+                _ML8.news_ths = _sina_down
                 _N8._NEWS_MEM.update({"ts": 0.0, "limit": 0, "data": None})
                 _r_none8 = _N8.fetch_news(80)
                 if _r_none8 is not None:
@@ -15897,6 +15902,7 @@ def _main(ok_all):
                 # 构造：data 是合法 dict 但无 fastNewsList，且新浪抛异常。
                 _N8.curl_json = lambda *a, **k: {"data": {}}      # 合法 dict、缺列表
                 _ML8.news_sina = _sina_down
+                _ML8.news_ths = _sina_down
                 _N8._NEWS_MEM.update({"ts": 0.0, "limit": 0, "data": None})
                 _r_miss8 = _N8.fetch_news(80)
                 if _r_miss8 is not None:
@@ -15946,6 +15952,8 @@ def _main(ok_all):
             finally:
                 _N8.curl_json = _saved_cj8b
                 _ML8.news_sina = _saved_sina8
+                if _saved_ths8 is not None:
+                    _ML8.news_ths = _saved_ths8
                 _N8._NEWS_MEM.update(_saved_mem8b)
         except Exception as _e8b:
             _bad8.append(f"返回域三态检查抛 {type(_e8b).__name__}: {_e8b}")
