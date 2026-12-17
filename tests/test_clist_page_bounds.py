@@ -321,6 +321,39 @@ check(any("名单不完整" in m for m in h.logs),
       f"⑪ 冷静期不影响披露：缺口仍要报，实际 {h.logs}")
 M._repair_note("m:90+t:2", 1)          # 补到一次 -> 解除冷静期，别影响后续用例
 
+# ---------- ⑫ 盘中 total 收缩（496 -> 495）不许误报"短页" ----------
+# 评审 P2（2026-12-17）：`_total` 原先只在第一页取一次。第一页说 496、
+# 后面各页说 495 时，末页 95 行会被 `_page_short` 判成短页 → 每轮重试两次
+# 仍"失败" → 报「已取 495/496」，还触发 sector_fill_gaps 为一个不存在的
+# 缺口再补扫。
+class _ShrinkTotal(_Harness):
+    def _cj(self, url, *a, **k):
+        pn = int(url.split("pn=")[1].split("&")[0])
+        pz = int(url.split("pz=")[1].split("&")[0])
+        self.calls.append((pz, pn))
+        _tot = 496 if pn == 1 else 495          # 第一页说 496，其余说 495
+        start = (pn - 1) * 100
+        n = max(0, min(100, 495 - start))
+        return {"rc": 0, "data": {"total": _tot, "diff": _rows_at(start, n)}}
+
+
+def _rows_at(base, n):
+    return [{"f12": f"BK{base + i}", "f14": f"板块{base + i}",
+             "f3": -1.0, "f62": -1e9 + i} for i in range(n)]
+
+
+with _ShrinkTotal({}) as h:
+    out, total = M.clist("m:90+t:2", M.SECTOR_FIELDS, pz=PAGE, max_pn=12,
+                         fid="f62", po=1, with_total=True)
+check(len(out) == 495, f"⑫ 应收下 495 条（不是 494），实得 {len(out)}")
+check(total == 495, f"⑫ total 应跟到 495，实得 {total}")
+check(not any("重试" in m for m in h.logs),
+      f"⑫ total 收缩不该被当成短页去重试，实际 {h.logs}")
+check(not any("名单不完整" in m for m in h.logs),
+      f"⑫ 更不该报名单不完整，实际 {h.logs}")
+check(h.calls.count((PAGE, 5)) == 1,
+      f"⑫ 第 5 页只该请求一次，实际 {h.calls}")
+
 # ---------- ⑦ 反面控制：源码里那三道判据都还在 ----------
 import inspect
 

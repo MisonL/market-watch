@@ -46,3 +46,8 @@ test-output-*/
 
 # 容器环境变量（含密钥）
 .env
+
+# 宿主私有的 compose 覆盖（image tag、bind mount、secrets 挂载）——
+# 生产那份不在仓库里，别误提交（2026-12-17 评审 P1：它既不在仓库也没被忽略）
+compose.override.yaml
+compose.override.yaml.bak*

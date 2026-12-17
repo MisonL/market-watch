@@ -572,6 +572,18 @@ def _sanitize_cached_meta(d):
         _m = dict(_m)
         _m["extremes_f3_ok"] = False
         d["_sector_meta"] = _m
+    # ⚠️ 2026-12-17（评审 P3）：**矛盾 meta 在"读缓存"这条路上也要降级**。
+    # `_demote_contradictory` 原先只在 `fetch_sectors()`（新算）里跑；
+    # 旧版本写下的 `complete` 却 `got<total` 的缓存命中后原样返回，
+    # 于是 `_sector_coverage` 返回空串（不标注）、`_sector_gap_severe` 也
+    # 不判（只在 partial 下生效）—— 缺口零披露。
+    if isinstance(_m, dict) and _m.get("state") == "complete":
+        _seg = {"tag": "meta", "state": "complete",
+                "got": _m.get("got"), "total": _m.get("total")}
+        if _demote_contradictory([_seg]) and _seg["state"] == "partial":
+            _m = dict(_m)
+            _m["state"] = "partial"
+            d["_sector_meta"] = _m
     return d
 
 

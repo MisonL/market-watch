@@ -1,0 +1,40 @@
+# 宿主私有的 compose 覆盖模板（生产用的那份**不入库**，已在 .gitignore）
+#
+#   cp compose.override.example.yaml compose.override.yaml
+#   # 按实际镜像 tag / 目录 / secrets 改，然后 docker compose up -d
+#
+# 为什么需要它：`docker-compose.yml` 是"通用可复现"的那份（named volume、
+# 无 AI 层、无 secrets）。生产是**两层构建 + bind mount + 只读 secrets**，
+# 这些差异全在这份 override 里（2026-12-17 评审 P1：runbook 依赖它，
+# 但它既不在仓库里也没被忽略，等于"照文档做不出来"）。
+services:
+  market-watch:
+    # AI 层镜像（`docker build -f Dockerfile.ai --build-arg BASE=…` 的产物）。
+    # 只用 `docker-compose.yml` 的 `build: .` 得到的是**基础层**（无 AI /
+    # 无 firecrawl / 无 keenable CLI）—— 那会让兜底链与 AI 段静默降级。
+    image: market-watch:mw-sdk-YYYYMMDD.N
+
+    environment:
+      # SDK 驱动（回退开关 MW_AI_DRIVER=cli）
+      MW_AI_DRIVER: ${MW_AI_DRIVER:-sdk}
+      # agent 用镜像内预构建 venv 直连解释器（只读层不能跑 uv run）
+      MW_AGENT_PY: /app/agent/.venv/bin/python
+      CLAUDE_CONFIG_DIR: /app/state/claude-agent
+
+    volumes:
+      # conf 目录级 rw（agent 用 os.replace 原子写 plan.md/sectors.json），
+      # 敏感文件单独只读覆盖。
+      - ./conf:/app/conf
+      - ./conf/config.json:/app/conf/config.json:ro
+      - ./conf/claude-plan.md:/app/conf/claude-plan.md:ro
+      - ./conf/private-notes.md:/app/conf/private-notes.md:ro
+      # 生产用 bind mount（目录已按 UID 10001 建好）——
+      # `docker-compose.yml` 里默认是 named volume，两者**二选一**。
+      - ./state:/app/state
+      - ./logs:/app/logs
+      # 云兜底 CLI 凭据：只读挂载，不进镜像层
+      - ./secrets/firecrawl-cli:/home/mw/.config/firecrawl-cli:ro
+      - ./secrets/keenable:/home/mw/.keenable:ro
+      # 调研 Agent 的私有状态与持久记忆（写面在镜像外）
+      - ./agent-state:/app/agent/state
+      - ./agent-memory.md:/app/agent/memory.md

@@ -544,8 +544,11 @@ def t_fetch_budget_reaches_request():
     # firecrawl 超时不得硬编码忽略入参
     import inspect
     _src = inspect.getsource(M._fallback_get)
-    check("min(FIRECRAWL_TIMEOUT" in _src,
-          "firecrawl 超时应取 min(自身上限, 传入 timeout)，"
+    # ⚠️ 2026-12-17：云端超时的取法抽成了 `_cloud_timeout(base, cap)`，
+    # 且**还要再与剩余预算取小**（原写法把钳过的 timeout 乘 2 又放大了）。
+    # 这里不再钉字面量，改判"确实走那个函数"。
+    check("_cloud_timeout(" in _src,
+          "firecrawl/keenable 的超时应经 `_cloud_timeout(传入 timeout, 自身上限)`，"
           "而不是固定 FIRECRAWL_TIMEOUT")
 
 

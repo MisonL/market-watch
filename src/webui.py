@@ -123,7 +123,15 @@ def _is_loopback(h):
         #一个环境变量就把零鉴权面板挂到所有网卡（_is_loopback("")实测 True）。
     if _h in ("localhost", "::1"):
         return True
-    return _h.startswith("127.")
+    # ⚠️ 2026-12-17（评审 P3）：原先 `_h.startswith("127.")` —— 主机名
+    # `127.evil.com` 也算回环（`_is_loopback("127.evil.com")` 实测 True），
+    # 于是 `MW_HOST=127.evil.com`（解析到别的机器）时既不要求令牌、也不需要
+    # allow_remote。改成真的按 IP 判。
+    try:
+        import ipaddress as _ip
+        return _ip.ip_address(_h).is_loopback
+    except Exception:
+        return False
 
 
 MW_HOST_ALLOW_REMOTE = os.environ.get("MW_HOST_ALLOW_REMOTE") == "1"
@@ -151,6 +159,12 @@ def _bind_verdict(host_is_loopback, allow_remote, token):
         return "HOST 不是回环地址，且没有 MW_HOST_ALLOW_REMOTE=1"
     if not token:
         return "MW_HOST_ALLOW_REMOTE=1 但没设 MW_PANEL_TOKEN（零鉴权面板不对外）"
+    # ⚠️ 2026-12-17（评审 P2）：原先只判"非空"。`MW_PANEL_TOKEN=a` 也能把
+    # 面板挂到非回环地址上 —— 而 401 分支没有限速，猜一个字符的成本是零。
+    # 对外就必须是不可猜的串：≥16 字符（`openssl rand -hex 16` 给 32）。
+    if len(token) < 16:
+        return (f"MW_PANEL_TOKEN 太短（{len(token)} 字符）—— 对外暴露时"
+                f"必须 ≥16 字符（openssl rand -hex 16）")
     return None
 
 
@@ -161,7 +175,7 @@ def _bind_warning(host, token):
     ⚠️ 2026-12-17：原先一律说"面板无鉴权" —— 有了 `MW_PANEL_TOKEN` 之后
     那是**假话**：容器里鉴权明明开着。日志说错话比不说更坏。
     """
-    if host in ("127.0.0.1", "localhost", "::1"):
+    if _is_loopback(host):
         return None
     if token:
         return ("ℹ️", f"MW_HOST={host!r} 不是回环地址 —— 已启用令牌鉴权"

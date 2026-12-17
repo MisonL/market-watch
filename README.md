@@ -45,7 +45,7 @@ A 股 / 港股盘中盯盘与推送系统。定时抓取行情、判断异动、
 ```bash
 cp conf/config.example.json conf/config.json   # 编辑：填入你的企业微信 webhook
 cp conf/plan.example.md     conf/plan.md       # 编辑：填你的市场语境（见下）
-cp .env.example .env                           # 可选：AI key / 代理（都可留空；不建也不报错，按未配置处理）
+cp .env.example .env                           # **必须**：至少填 MW_PANEL_TOKEN（compose 缺它会直接拒绝启动）
 ```
 
 - `conf/config.json` 必须有真实 webhook —— 还是模板占位符
@@ -121,9 +121,11 @@ docker compose exec market-watch python3 src/selfcheck.py
 `state/` 里有推送去重与记账，**丢了会重复推送** —— 别
 `docker compose down -v`。
 
-**面板安全**：`webui` 无认证（设计前提是"本机即信任边界"），且
-**绑非回环地址时会拒绝启动**。compose 里容器内绑 `0.0.0.0`（否则端口
-映射进不来）、但只把它映射到宿主机 `127.0.0.1`，边界由端口前缀守住。
+**面板安全**：面板有**令牌鉴权**（`MW_PANEL_TOKEN`，`X-Panel-Token` 头或
+`?t=`；页面首访会换成 `mw_panel_tok` cookie），compose 缺这个变量会
+**拒绝启动**。容器内绑 `0.0.0.0`（否则端口映射进不来）、只映射到宿主机
+`127.0.0.1`，这是第二层。绑非回环地址时还要 `MW_HOST_ALLOW_REMOTE=1`
+**且**令牌 ≥16 字符，否则同样拒绝启动。
 
 ---
 

@@ -104,6 +104,12 @@ EXPLICIT_TZ = "Asia/Shanghai"
 # webui 退避：端口被占之类的**持续性**错误不能每 10 秒重试一次。
 WEBUI_BACKOFF_MIN = 5
 WEBUI_BACKOFF_MAX = 300
+# ⚠️ 2026-12-17（评审 P2）：退避原先**从不升级** —— spawn 成功后立刻复位
+# 到 MIN，`else` 分支每轮又复位一次（注释说"跑够一段时间才算稳定"，
+# 但代码没测运行时长）。于是端口占用/配置错误导致 webui 秒退时，
+# 它每 5s 重启一次（假时钟实测 120s 内 20 次 spawn），而不是 5→10→…→300。
+# 现在只有**连续存活 ≥ 这个时长**才把退避复位。
+WEBUI_STABLE_S = 60
 
 # 项目根目录。**在模块层算**，不在 main() 里算 ——
 # 自检有一条判据「函数内引用了未绑定的全局名 → 运行期必抛 NameError」，
@@ -132,7 +138,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 但 `[实测]` 2026-11-18：python:3.12-slim **不含 procps**，`pgrep: not found`
 # —— 于是容器里永远判成"没在跑"，本该静默的项变成假红。
 # 改用 PID 文件：不依赖任何外部命令，POSIX 通用。
-PID_FILE = os.path.join(ROOT, "state", "scheduler.pid")
+# ⚠️ 2026-12-17（评审 P2）：写这份 pid 的根必须与**读它的自检**同源。
+# 自检读 `DIR/state/scheduler.pid`（DIR = MW_DIR 或仓库根），这里原先
+# 一律用 `ROOT`（= 代码所在目录）—— 容器里 `MW_DIR=/data` 时两边分叉，
+# 自检会判成"没人调度"。用同一个 MW_DIR 覆盖。
+_ROOT_PID = (os.environ.get("MW_DIR") or "").strip() or ROOT
+PID_FILE = os.path.join(_ROOT_PID, "state", "scheduler.pid")
 
 MAX_RUNTIME = {
     "collect":   900,
@@ -437,6 +448,7 @@ def main():
     else:
         _log(f"{WEBUI[0]} 已启动 pid={webui.pid}")
     _webui_backoff = WEBUI_BACKOFF_MIN
+    _webui_started_at = time.time()
 
     stopping = [False]
 
@@ -530,13 +542,15 @@ def main():
                     try:
                         webui = _spawn(*WEBUI, root, env)
                         _log(f"{WEBUI[0]} 已重启 pid={webui.pid}")
-                        _webui_backoff = WEBUI_BACKOFF_MIN
+                        _webui_started_at = time.time()
+                        # 不复位退避：要等它真活过 WEBUI_STABLE_S（见 else 分支）
                     except Exception as _e:
                         _log(f"❌ {WEBUI[0]} 重启失败: {_e}")
                         _webui_backoff = min(WEBUI_BACKOFF_MAX, _webui_backoff * 2)
                 else:
-                    # 跑够一段时间才算"稳定"，把退避复位
-                    _webui_backoff = WEBUI_BACKOFF_MIN
+                    # 只有**连续存活够久**才算稳定，才把退避复位
+                    if time.time() - _webui_started_at >= WEBUI_STABLE_S:
+                        _webui_backoff = WEBUI_BACKOFF_MIN
 
             time.sleep(_loop_sleep(next_at))
     finally:

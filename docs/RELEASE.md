@@ -32,6 +32,16 @@
 `state/` `conf/` `logs/` `agent-state/` 是 bind mount —— 所以**改代码必须
 重建镜像 + 换 tag**，光 `git pull` 不会生效（这一条是迁移后最容易踩的）。
 
+> ⚠️ **两份 compose 的分工**（2026-12-17 评审 P1）：
+> - `docker-compose.yml`（**在仓库**）= 通用可复现那份：named volume、
+>   `build: .` 只出**基础层**、不含 secrets。
+> - `compose.override.yaml`（**宿主私有，不入库、已在 .gitignore**）= 生产那份：
+>   `image:` 指 AI 层、state/logs 换 bind mount、secrets 只读挂载。
+>   模板见 `compose.override.example.yaml`。
+>
+> 所以"照仓库 compose 直接 up"得到的是**没有 AI 层/没有兜底 CLI** 的容器；
+> 生产必须带 override。下面每一步里的 `compose.override.yaml` 都是**宿主上那份**。
+
 ```bash
 # 1) 本机：全绿 + 打 tag（同第 1 节）
 bash tests/run_all.sh && python3 src/selfcheck.py; echo rc=$?

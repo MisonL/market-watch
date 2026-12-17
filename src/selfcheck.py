@@ -159,7 +159,36 @@ def _boot_age_s():
             return max(0.0, time.time() - int(_m.group(1)))
     except Exception:
         pass
-    return None
+    # ⚠️ 2026-12-17（评审 P1）：**容器（Linux）里没有 sysctl**，上面这条恒
+    # 返回 None → `_stale_verdict` 落回 `stale` → 启动宽限彻底失效。
+    # 后果：盘中重启容器时，`RUN_AT_START` 立刻跑自检，而 collect 要等
+    # 300s，此时 pending.json 还是前一天的 → 报 ❌「采集器可能没跑」→
+    # rc=1，且容器里注入了 XPC，**会真的推一条 webhook**。
+    #
+    # Linux 侧的等价物：`/proc/uptime` 是"系统启动至今"，而 PID 1 的
+    # starttime（/proc/1/stat 第 22 字段，单位 clock tick）相对同一起点 ——
+    # 两者相减就是**容器（PID 1）启动至今**，正是这里要的语义
+    # （不是"宿主机启动至今"：宿主机可能已开几天，那样宽限永远不生效）。
+    try:
+        _up = float(open("/proc/uptime", encoding="utf-8").read().split()[0])
+        with open("/proc/1/stat", encoding="utf-8") as _f:
+            _stat = _f.read()
+        return _linux_boot_age(_up, _stat, os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        return None
+
+
+def _linux_boot_age(uptime_s, stat_text, hz):
+    """由 `/proc/uptime` 与 `/proc/1/stat` 算"PID 1 启动至今"（纯函数，便于测）。
+
+    `/proc/[pid]/stat` 第 2 字段 `comm` 可能含空格与括号，所以从**最后一个
+    `)`** 之后切；切完的第 0 个字段是第 3 字段（state），因此第 22 字段
+    （starttime）落在 index 19。
+    """
+    _i = stat_text.rindex(")")
+    _f = stat_text[_i + 2:].split()
+    _start = float(_f[19]) / float(hz)
+    return max(0.0, float(uptime_s) - _start)
 
 
 # 启动竞态宽限：15 分钟 = 3× collect 的 300s 间隔，远超首轮所需。
@@ -2452,11 +2481,18 @@ def main():
                 except Exception:
                     pass
         if _state_guard:
+            # ⚠️ 2026-12-17（评审 P2）：这些 ❌ 是**恢复 stdout 之后**打的，
+            # 原先不计入 `_cout.n_err` → 于是 `rc==1 and n_err==0` 成立，
+            # 又补打一句"本次输出里没有任何 ❌ 行"，而 RESULT 写 `fails=0`。
+            # 结论行与机读行自相矛盾，按 RESULT 统计会把这次失败漏掉。
+            # 这里自己数，打完加回去。
+            _g_n = 0
             _seen_g = []
             for _wg, _og in _state_guard:
                 if _wg in _seen_g:
                     continue
                 _seen_g.append(_wg)
+                _g_n += 1
                 if _wg.startswith("dcache:"):
                     print(f"\n❌ 自检探针把共享缓存写进了本目录的生产缓存"
                           f"（{_og}；栈 {_wg[7:]}）—— 已拦截未落盘；"
@@ -2468,6 +2504,10 @@ def main():
                       f"（调用点 {_wg}，内容 {_og}）—— 已拦截未落盘；"
                       f"该检查项必须桩掉 save_st（见 [内容失效复查] 的说明）")
             _rc = 1
+            try:
+                _cout.n_err += _g_n
+            except Exception:
+                pass
         if _rc == 1 and _cout.n_err == 0:
             # 不变量被破坏 —— 补一行 ❌ 说明，并把结论改成能自解释的措辞。
             print("\n❌ 「有异常」但本次输出里没有任何 ❌ 行 —— "
@@ -2930,7 +2970,11 @@ def _main(ok_all):
             print(f"  ✅ 代理已配置: {_Mfb.mask_proxy_url(_Mfb.PROXY)}")
             # (2) 代理**真的可用**（不是只配了个地址）
             #     用 example.com 探活：稳定、不消耗行情额度、与目标站点无关。
-            _pt = _Mfb.proxy_get("https://example.com/", timeout=8)
+            # ⚠️ 2026-12-17（评审 P2）：**必须带 probe=True**。不带的话
+            # 失败会走 `_proxy_fail_bump` 写生产 `cache/proxy_fail.json`，
+            # 每次自检递增、达阈值还会武装 600s 冷却 —— 违反"探针失败
+            # 不写生产熔断"的承诺，而且副作用守卫也不扫这个文件。
+            _pt = _Mfb.proxy_get("https://example.com/", timeout=8, probe=True)
             if _pt:
                 print(f"  ✅ 代理可用（example.com {len(_pt)} 字节）")
             else:
@@ -7533,12 +7577,26 @@ def _main(ok_all):
             # 改把 `runlog.RUNS` 临时指向本项自建的探针文件，跑完还原。
             _rl_p25 = os.path.join(DIR, "_sc_stall_probe.jsonl")
             _rl_keep25 = _RL25.RUNS
+            # ⚠️ 2026-12-17（评审 P1）：`run()` 开头还会 `beat(script)` 写
+            # **生产** `history/beat.json` —— 只重定向 RUNS 不够。后果：
+            # 自检一跑就把 `analyze` 的心跳刷成"现在"，于是
+            # `[主链路存活]` 永远判 ✅（哪怕 analyze 早就停摆），
+            # collect 的停摆告警计时也被重置。这是"探针污染观测对象"。
+            _bt_keep25 = _RL25.BEAT_FILE
+            _rl_bt25 = os.path.join(DIR, "_sc_stall_probe_beat.json")
+            _RL25.BEAT_FILE = _rl_bt25
             _RL25.RUNS = _rl_p25
             try:
                 _RL25.run("analyze", "push_ok", phase="end",
                           ai_ms=1000, ai_fallback=True, ai_stall="budget")
             finally:
                 _RL25.RUNS = _rl_keep25
+                _RL25.BEAT_FILE = _bt_keep25
+                for _p25 in (_rl_bt25, _rl_bt25 + ".lock"):
+                    try:
+                        os.path.exists(_p25) and os.unlink(_p25)
+                    except Exception:
+                        pass
             _rl_last25 = None
             if os.path.exists(_rl_p25):
                 with open(_rl_p25, encoding="utf-8") as _f25:
@@ -19214,6 +19272,10 @@ def _main(ok_all):
             # ⚠️ 必须重定向 `_RL16.RUNS`：否则这次探针会往**生产**
             # runs.jsonl 里塞一条假记录（面板会把它当成一轮真实执行）。
             _save_runs16 = _RL16.RUNS
+            # 同上：run() 会写 beat.json，必须一并重定向到探针目录。
+            _save_beat16 = _RL16.BEAT_FILE
+            _probe16_bt = os.path.join(_dir16, "attrib_beat.json")
+            _RL16.BEAT_FILE = _probe16_bt
             try:
                 _probe16 = os.path.join(_dir16, "attrib.jsonl")
                 _RL16.RUNS = _probe16
@@ -19243,6 +19305,12 @@ def _main(ok_all):
                     ok_all = False
             finally:
                 _RL16.RUNS = _save_runs16
+                _RL16.BEAT_FILE = _save_beat16
+                for _p16 in (_probe16_bt, _probe16_bt + ".lock"):
+                    try:
+                        os.path.exists(_p16) and os.unlink(_p16)
+                    except Exception:
+                        pass
         except Exception as _e16c:
             _unverified[0] += 1
             print(f"  ❌ 埋点写失败留痕检查异常（本项未生效）: "

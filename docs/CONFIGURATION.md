@@ -23,7 +23,9 @@
 | `MW_HOST` | `127.0.0.1` | webui 监听地址（容器里需 `0.0.0.0`） |
 | `MW_HOST_ALLOW_REMOTE` | — | 允许 webui 绑非回环地址。**必须同时给 `MW_PANEL_TOKEN`**，否则拒绝启动（2026-12-15 起） |
 | `MW_PANEL_TOKEN` | — | 面板令牌。设了就对**每个请求**校验（`?t=`、`X-Panel-Token` 头或 `mw_panel_tok` cookie；`hmac.compare_digest` 常量时间比较）。**容器部署必须设**（它绑 `0.0.0.0`）；宿主回环部署可不设（历史行为）。首次用 `/?t=<token>` 打开会下发 cookie 并 302 去掉地址栏里的 token |
-| `MW_PORT` | `8787` | webui 端口 |
+| `MW_PORT` | `8787` | webui 端口（容器里**还要同步改 compose 的 `ports`**，它写死 8787） |
+| `MW_PROD_DIR` | — | 显式指定"生产根"（自检据此区分生产与沙箱）。容器里默认取 `MW_DIR`，取不到用 `/app`；宿主默认 `~/.market-watch` |
+| `MW_AGENT_TIMEOUT_S` | `2700` | 调研 Agent 单轮超时（秒），夹在 600~3000。默认 45 分钟：2026-12-16 由 1800 上调（当天 17:50 那轮跑到 30 分钟整点被掐）。**必须小于** `scheduler.MAX_RUNTIME['agent']`(3000)，且**大于** `AGENT_HARD_CAP`(2400) |
 
 `MW_AI_EFFORT` 控制主链 `claude -p` 的思考强度（含生产轮次与自检
 `[AI 通道]` 冒烟）；收盘后的调研 Agent（`agent/`，走 claude-agent-sdk）

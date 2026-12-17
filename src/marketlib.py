@@ -3541,6 +3541,12 @@ def firecrawl_get(url, timeout=None, _gw_retry=True, probe=False):
     # 没有这一步，递增冷却会变成"只要历史上连续失败过 8 次，
     # 以后每次失败都直接罚满 900s" —— 惩罚永不衰减。
     _fc_ok()
+    # ⚠️ 2026-12-17（评审 P3）：**成功记账挪到这里**（拿到正文就算），
+    # 不再只挂在 `firecrawl_json` 的解析成功分支上 —— `feeds._curl` 走的是
+    # 本函数的 raw-text 路径（不解析 JSON），那条路上成功一次都不记，
+    # 而失败必记 fail → 通道成功率被系统性低估。
+    if out:
+        _fb_stat("firecrawl", True)
     return out or None
 
 
@@ -3609,7 +3615,6 @@ def firecrawl_json(url, timeout=None, probe=False):
             log(f"firecrawl 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
-    _fb_stat("firecrawl", True)
     return d
 
 
@@ -3871,6 +3876,9 @@ def keenable_get(url, timeout=None, probe=False):
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
     _kc_ok()
+    # 同 firecrawl：成功记账在"拿到正文"处（raw-text 与 JSON 两条路都算）。
+    if _d.get("content"):
+        _fb_stat("keenable", True)
     return _d["content"]
 
 
@@ -3896,7 +3904,6 @@ def keenable_json(url, timeout=None, probe=False):
             log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
-    _fb_stat("keenable", True)
     return d
 
 
@@ -4161,6 +4168,28 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     return None
 
 
+def _cloud_timeout(base_to, cap):
+    """云端兜底那档的超时：在 `cap` 与"剩余预算"之间取最小。
+
+    ⚠️ 2026-12-17（评审 P1）：`_fallback_get` 先把 `timeout` 钳到剩余预算，
+    紧接着又写 `max(5, int(timeout)*2)` 交给 firecrawl/keenable ——
+    **乘 2 把刚钳好的值又放大了**。桩实测：`data_left=10` 时
+    proxy=10、firecrawl=20、keenable=20（单条链可花掉约 2 倍预算，
+    三层叠加更多），直接违反本函数上方"只把它的超时压到剩余多久"的承诺。
+
+    这里统一收口：先按老口径（`min(cap, max(5, base*2))`），再与剩余
+    预算取小（至少 1s）。预算读不到（None）时保持老行为。
+    """
+    _to = min(cap, max(5, int(base_to or 0) * 2))
+    try:
+        _lft = data_left()
+    except Exception:
+        _lft = None
+    if _lft is not None:
+        _to = min(_to, max(1, int(_lft)))
+    return _to
+
+
 def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     """直连失败后的两级兜底：**先代理，再 firecrawl**。
 
@@ -4258,8 +4287,7 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     # —— 它管不住已经在跑的那一条。`[实测]` 一条链 191.5s。
     # 取两者较小值：调用方给了更短的预算就尊重它，
     # 没给（默认 20s）也不会因此把 firecrawl 压成过短。
-    _d = firecrawl_json(url, timeout=min(FIRECRAWL_TIMEOUT,
-                                        max(5, int(timeout or 0) * 2)),
+    _d = firecrawl_json(url, timeout=_cloud_timeout(timeout, FIRECRAWL_TIMEOUT),
                         probe=probe)
     if _d is not None:
         # 与紧邻的 _proxy_fallback_log_once / _perm_dead_log_once 同标准：
@@ -4278,8 +4306,7 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     # 第三级云端兜底：keenable（2026-12-03）。firecrawl 自己 5xx/限流时
     # 整条链会只剩"本机直连"，而今天正是本机两协议都空回复 —— 换一个
     # 云端出口是唯一还能取到数据的路径。冷却与失败计数在 keenable_get 内。
-    _d = keenable_json(url, timeout=min(KEENABLE_TIMEOUT,
-                                        max(5, int(timeout or 0) * 2)),
+    _d = keenable_json(url, timeout=_cloud_timeout(timeout, KEENABLE_TIMEOUT),
                         probe=probe)
     if _d is not None:
         _daily_log_once(host or _sited or "", "kcfallback",
@@ -6902,6 +6929,32 @@ def _dup_note(bits, w_sent, p_sent):
     return "，预算不够，两种补取一次都没发"
 
 
+def _sync_total(fs, cur, inner):
+    """用本页响应里的 `total` 校正已知总数（返回新的 total）。
+
+    ⚠️ 2026-12-17（评审 P2）：`_total` 原先**只在第一页取一次**。
+    而盘中名单会变（`[实测]` 495↔496）：第一页说 496、后面各页说 495 时，
+    末页 95 行会被 `_page_short` 判成短页 → 每轮重试两次仍"失败" →
+    出口报「名单不完整：已取 495/496」，还会触发 `sector_fill_gaps` 为一个
+    不存在的缺口再补扫。现在每页都跟服务端对一次账，变了就采纳并留痕。
+    """
+    try:
+        _t = inner.get("total") if isinstance(inner, dict) else None
+    except Exception:
+        _t = None
+    if not (isinstance(_t, int) and not isinstance(_t, bool) and _t > 0):
+        return cur
+    if cur is None:
+        return _t
+    if _t != cur:
+        try:
+            log(f"clist({fs}) 服务端 total 变了：{cur} -> {_t}"
+                f"（盘中名单增减，按新的算）", "FEED")
+        except Exception:
+            pass
+    return _t
+
+
 def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
           with_total=False, quiet=False):
     """板块列表（clist）。该接口收盘后常被限流，失败返回空列表。
@@ -7008,6 +7061,7 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
         # `total` 未知时无法区分"没有更多页"与"这页失败了"，故只在
         # **一条都没拿到**时重试第一页 —— 拿不到东西没有任何理由不重试。
         _inner = _get_page(pn)
+        _total = _sync_total(fs, _total, _inner)
         # 何时重试这一页：分三种情况，各有各的理由 ——
         #   ① 空页 + total 已知 + 还没取够 -> 明确是失败，必须重试；
         #   ② 空页 + 一条都没拿到          -> 空手时没有理由不重试；
@@ -7059,6 +7113,7 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
                 _tried += 1
                 _was_empty = not _inner     # 记下这次是空包还是短页，供日志区分
                 _inner = _get_page(pn)
+                _total = _sync_total(fs, _total, _inner)
                 if _inner and not _page_short(_inner, _total, _pace,
                                               len(out), _dup_n):
                     _what = "空包" if _was_empty else "短页"

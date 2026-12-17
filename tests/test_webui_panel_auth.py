@@ -111,6 +111,22 @@ check(webui._auth_verdict("T", *webui._auth_candidates("/api/x", "T", "", ""))
 check(webui._auth_verdict("T", *webui._auth_candidates("/", "T", "", ""))
       is False, "②c 串起来：页面 + 只有 ?t= 时先不放行（走 302 下发 cookie）")
 
+# ---------- ②e 回环判据必须按 IP 判；对外令牌要有最小长度（2026-12-17 评审）----------
+check(webui._is_loopback("127.evil.com") is False,
+      "②e `127.evil.com` 不是回环（原先 startswith('127.') 会误判）")
+check(webui._is_loopback("127.0.0.2") is True,
+      "②e 127.0.0.2 是回环（整个 127/8）")
+check(webui._is_loopback("") is False, "②e 空串不是回环")
+_v_short = webui._bind_verdict(False, True, "a")
+check(_v_short is not None and "太短" in _v_short,
+      f"②e 非回环 + 1 字符令牌必须拒绝启动，实得 {_v_short!r}")
+check(webui._bind_verdict(False, True, "x" * 16) is None,
+      "②e 16 字符令牌应放行")
+check(webui._bind_verdict(True, False, "a") is None,
+      "②e 回环 + 短令牌仍可启动（只在本机，不对外）")
+check(webui._bind_warning("127.0.0.2", "") is None,
+      "②e 127.0.0.2 是回环，不该打'无鉴权'警告")
+
 # ---------- ②d 启动提示必须说真话（2026-12-17）----------
 # 原先非回环绑定一律打印"面板无鉴权" —— 有了 MW_PANEL_TOKEN 之后那是假话：
 # 容器里鉴权开着，日志却还在喊无鉴权。日志说错话比不说更坏。

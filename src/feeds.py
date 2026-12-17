@@ -256,6 +256,7 @@ def from_tencent(codes):
         p = line.split('"')[1].split("~")
         if len(p) < 35: continue
         try:
+            _ts30 = p[30] if len(p) > 30 else ""
             out[code] = {
                 "name": p[1], "px": float(p[3]),
                 "chg": float(p[32]) if p[32] else 0.0,
@@ -267,7 +268,15 @@ def from_tencent(codes):
                 # "有限正数"，无法区分"今天的收盘价"与"上周五的收盘价"。
                 # 腾讯在休市/限流时会返回上一交易日的价 —— 那会被当成现价
                 # 写进推送（"上证 3700.00 +33.00%"这种用昨天价格配今天涨跌幅）。
-                "_ts": p[30] if len(p) > 30 else "",
+                # ⚠️ 2026-12-17（评审 P1）：`p[30]` 为空时**必须**打
+                # `_ts_unknown`。原先只写 `_ts: ""`，而下游
+                # `_row_stale()`（marketlib）只在 `_ts_unknown` 时 fail-closed，
+                # 无 `_ts` 直接放行 —— 于是腾讯返回**上一交易日**的价、
+                # 时间戳为空时，会以"现价"进推送/快照。
+                # 同文件新浪简版（:324）与百度（:451）早就打了这个标记，
+                # 只有腾讯这条漏了。
+                "_ts": _ts30,
+                **({} if _ts30 else {"_ts_unknown": True}),
             }
         except (ValueError, IndexError):
             continue

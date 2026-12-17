@@ -93,7 +93,10 @@ services:
       - mw_logs:/app/logs
 
     ports:
-      # 只映射到宿主机回环 —— 配合 webui 无认证的设计
+      # 只映射到宿主机回环。面板**有**令牌鉴权（`MW_PANEL_TOKEN`，见上），
+      # 回环映射是第二层；两层都别拆。
+      # ⚠️ 端口是**写死**的：改 `MW_PORT` 只改容器内监听与 healthcheck，
+      # 这条映射不会跟着变 —— 两边要一起改（评审 P2，2026-12-17）。
       - "127.0.0.1:8787:8787"
 
     # 容器内是 UID 10001。若宿主目录所有者不同，用下面两种之一对齐：
@@ -117,7 +120,8 @@ services:
       start_period: 30s
 
     # ⚠️ 优雅停止要看调度器/子进程能多快收手。
-    # analyze 一轮可能跑十几分钟（慢轮实测 241s，AI 超时能到 1800s），
+    # analyze 一轮可能跑十几分钟（慢轮实测 241s；调研 Agent 的超时
+    # 2026-12-16 起是 2700s，见 agent/run.py 的 AGENT_TIMEOUT_S），
     # 但 scheduler 收到 SIGTERM 会转成 SIGTERM 给整组（不是 SIGKILL 直杀），
     # 子进程会走自己的收尾（回滚 inflight、落 state）。
     # 给 30 秒：足够正常收尾；再长会让 `docker compose down` 卡着。

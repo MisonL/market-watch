@@ -87,8 +87,16 @@ def prod_root():
     _explicit = os.environ.get("MW_PROD_DIR")
     if _explicit and _explicit.strip():
         return os.path.abspath(_explicit)
-    if in_container() and os.path.isdir("/app"):
-        return os.path.abspath("/app")
+    # ⚠️ 2026-12-17（评审 P2）：容器里原先**硬编码 /app**、不看 `MW_DIR`。
+    # 若部署把 `MW_DIR` 设成别的目录（镜像改路径/迁移数据卷），
+    # `is_prod_root(DIR)` 会判假 —— 生产被当沙箱：`[主链路存活]` 被跳过、
+    # `[沙箱 webhook 隔离]` 反过来报假 ❌。认 MW_DIR，取不到才退 /app。
+    if in_container():
+        _d = (os.environ.get("MW_DIR") or "").strip() or "/app"
+        if os.path.isdir(_d):
+            return os.path.abspath(_d)
+        if os.path.isdir("/app"):
+            return os.path.abspath("/app")
     return os.path.abspath(os.path.expanduser("~/.market-watch"))
 
 
