@@ -7046,13 +7046,13 @@ def _free_http_json(url, timeout=15):
         return None
 
 
-def _em_free_rows(fs, budget_s=None):
+def _em_free_rows(fs, keys=None, budget_s=None):
     """免费板块接口 -> `(rows, total)`，形状与 `clist` 一致。失败返回 `([], None)`。
 
     **不抛异常**：这条路只是"更省的取法"，它坏了必须能静默退回 push2/云端，
     否则等于用一个免费源换掉一条能跑的链路。
     """
-    _url = f"{_EM_FREE}?key={_FREE_KEYS}&code={fs}"
+    _url = f"{_EM_FREE}?key={keys or _FREE_KEYS}&code={fs}"
     _left = data_cap(budget_s, what=f"em_free({fs})")
     _to = 20 if _left is None else max(1, min(20, int(_left)))
     _d = _free_http_json(_url, timeout=_to)
@@ -7086,6 +7086,8 @@ def _em_free_rows(fs, budget_s=None):
     # hot/alert/analyze 里 **0 引用**（2026-12-17 实数：f20=0 f21=0 f66=0），
     # 缺它们不该响 —— 那会让"真缺关键列"和"缺没人用的列"混在一条日志里，
     # 读的人分不清（第一天上线就实测：天天报 ['f20','f21']，纯属噪音）。
+    if not fs.startswith("m:90"):
+        return out, _tot          # 成分股等其它宇宙：不做板块字段自检
     try:
         _need = [k for k in SECTOR_FIELDS.split(",") if k]
         _miss = [k for k in _need if k not in out[0]]
@@ -7128,12 +7130,21 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     # `sector_fill_gaps` 的定向补扫要用指定 fid/po 的**排序窗口**去挪边界，
     # 而免费接口的返回顺序不认 fid/po —— 拿它顶补扫会让"锁死两端"锁错。
     # 主扫整段一次拿全（495/576，无缺口）后，补扫本来就没对象。
-    if (fs in ("m:90+t:2", "m:90+t:3") and pz >= 500 and fid == "f62"
-            and po == 1 and (os.environ.get("MW_FREE_SECTORS") or "1") != "0"):
-        _fr, _ftot = _em_free_rows(fs, budget_s=budget_s)
+    # `b:BKxxxx`（板块成分股）也走免费接口：调用方只有 `hot.members()`，
+    # 且只要 `f12` 一列 —— 一次请求拿全（实测 BK0451 83 条 / 200），
+    # 而原先每条都要走 push2→云端（今天 15:04 一轮里 `clist(b:BK…)` 出现
+    # 十几次，全是付费兜底）。
+    _free_ok = fs.startswith("b:") or (
+        fs in ("m:90+t:2", "m:90+t:3") and pz >= 500 and fid == "f62"
+        and po == 1)
+    if _free_ok and (os.environ.get("MW_FREE_SECTORS") or "1") != "0":
+        _fr, _ftot = _em_free_rows(
+            fs, keys="f12,f14" if fs.startswith("b:") else None,
+            budget_s=budget_s)
         if _fr:
+            _what = "成分股" if fs.startswith("b:") else "板块列表"
             _daily_log_once("em_free", "hit:" + fs,
-                            f"板块列表走免费接口 data.eastmoney.com"
+                            f"{_what}走免费接口 data.eastmoney.com"
                             f"（{fs}，{len(_fr)}/{_ftot}）—— "
                             f"不消耗 firecrawl/keenable")
             return (_fr, _ftot) if with_total else _fr

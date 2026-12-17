@@ -140,4 +140,36 @@ check("f62" in _joined,
       f"⑥ 缺下游真用的 f62 必须报警，实际日志 {_logs2}")
 check("下游会拿到 None" in _joined, "⑥ 报警文案要说明后果")
 
+# ---------- ⑦ 成分股（b:BKxxxx）也走免费接口 ----------
+_calls2 = []
+M._free_http_json = lambda url, timeout=15: (_calls2.append(url),
+                                             {"rc": 0, "data": {
+                                                 "total": 2, "diff": [
+                                                     {"f12": "600001", "f14": "A"},
+                                                     {"f12": "600002", "f14": "B"}]}})[1]
+try:
+    M._SECTOR_CACHE.clear()
+    _got, _decl = M.clist("b:BK0451", "f12", budget_s=5, with_total=True)
+finally:
+    M._free_http_json = _orig
+check(len(_calls2) == 1 and "code=b:BK0451" in _calls2[0],
+      f"⑦ 成分股应走免费接口且带 code=b:…，实得 {_calls2}")
+check(_decl == 2 and len(_got) == 2, f"⑦ 应返回 2 条/total=2，实得 {len(_got)}/{_decl}")
+check("key=f12,f14" in _calls2[0],
+      f"⑦ 成分股只请求需要的列，实得 {_calls2[0][-60:]}")
+
+# ---------- ⑧ 行情类（1.000001）不得走免费接口 ----------
+_calls3 = []
+M._free_http_json = lambda url, timeout=15: (_calls3.append(url), None)[1]
+try:
+    M.cj = lambda *a, **k: None
+    try:
+        M.clist("1.000001", "f12,f14")
+    except Exception:
+        pass
+finally:
+    M._free_http_json = _orig
+    M.cj = _orig_cj
+check(not _calls3, f"⑧ 非板块/非成分股不得走免费接口，实得 {_calls3}")
+
 print(f"ALL PASS ({_ok} 断言)")
