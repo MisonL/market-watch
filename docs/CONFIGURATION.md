@@ -23,6 +23,7 @@
 | `MW_HOST` | `127.0.0.1` | webui 监听地址（容器里需 `0.0.0.0`） |
 | `MW_HOST_ALLOW_REMOTE` | — | 允许 webui 绑非回环地址。**必须同时给 ≥16 字符的 `MW_PANEL_TOKEN`**，否则拒绝启动（2026-12-15 起；2026-12-17 起加长度门槛） |
 | `MW_PANEL_TOKEN` | — | 面板令牌。设了就对**每个请求**校验（`?t=`、`X-Panel-Token` 头或 `mw_panel_tok` cookie；`hmac.compare_digest` 常量时间比较）。**容器部署必须设**（它绑 `0.0.0.0`）；宿主回环部署可不设（历史行为）。首次用 `/?t=<token>` 打开会下发 cookie 并 302 去掉地址栏里的 token |
+| `MW_FREE_SECTORS` | `1` | 板块列表与**成分股**是否先走免费接口 `data.eastmoney.com/dataapi/bkzj`（一次给全，零成本）。设 `0` 整段关闭、回到 push2 + 云端付费兜底。**倍率**：`f3/f8/f10/f24/f69/f184` ÷100，`f6/f62/f66` 原始元；东财响应里的 `f1` 是**小数位数**（板块 f1=2、B 股 f1=3）—— 若以后用这条路供**价格**，必须按 `f1` 换算，固定倍率会错 10 倍 |
 | `MW_PORT` | `8787` | webui 端口（容器里**还要同步改 compose 的 `ports`**，它写死 8787） |
 | `MW_PROD_DIR` | — | 显式指定"生产根"（自检据此区分生产与沙箱）。容器里默认取 `MW_DIR`，取不到用 `/app`；宿主默认 `~/.market-watch` |
 | `MW_AGENT_TIMEOUT_S` | `2700` | 调研 Agent 单轮超时（秒），夹在 600~2900。默认 45 分钟：2026-12-16 由 1800 上调（当天 17:50 那轮跑到 30 分钟整点被掐）。**必须小于** `scheduler.MAX_RUNTIME['agent']`(3000)，且**大于** `AGENT_HARD_CAP`(2400) |
