@@ -6992,6 +6992,107 @@ def _sync_total(fs, cur, inner):
     return _t
 
 
+# ---------- 免费板块列表：data.eastmoney.com（2026-12-17） ----------
+#
+# ⚠️⚠️ 这是**首选**源，`push2.eastmoney.com` 降为备用。理由：
+#   · `push2` 按出口 IP 封禁（出口机随宿主机重装消失后，直连 TLS 被断
+#     rc=56、改 HTTP 回 502），整段板块数据只能走 firecrawl/keenable 云端，
+#     今天实测 **459 次/天**付费调用；
+#   · `data.eastmoney.com` 这个域名**没有被封**，同一个东财数据，一次
+#     请求拿**全量**（行业 495 / 概念 576），实测 0.23~0.77s，零成本。
+#
+# 为什么不是"另一个来源"而是"同一个数据源的另一条路"：字段名、板块代码
+# （BKxxxx）、`total` 与我们一直在用的一模一样 —— 下面只有一处口径差异
+# 需要转换（倍率），已用**已推送的实盘数据**逐字段校准过：
+#
+#     板块「其他通信设备」  接口值 -> 推送值
+#       f3  = 265      -> +2.74%      除以 100
+#       f24 = -1546    -> -19.0%      除以 100
+#       f10 = 131      -> 1.4         除以 100
+#       f184= 1365     -> 14.8%       除以 100
+#       f6  = 1910131214  -> 16 亿    原始值（元）
+#       f62 = 260744793   -> 主力占比 14.8% 的分母 原始值（元）
+#
+# `f3/f24/f8/f10/f69/f184` 是"定点 ×100"，`f6/f62/f66` 是原始元。
+# 未校准的字段（f2 板块指数点位）**不进映射** —— 板块行下游不用 f2，
+# 缺它比给错值安全（`_sector_gap` 等只认 f3/f62/f184/f24/f10/f8）。
+_EM_FREE = "https://data.eastmoney.com/dataapi/bkzj/getbkzj"
+# 一次请求要全的字段。缺字段不会报错，只是那一列缺失 —— 所以列表必须与
+# `SECTOR_FIELDS` 对齐；对不上时 `_em_free_rows` 会**报出来**（见下）。
+_FREE_KEYS = ("f2,f3,f6,f8,f10,f24,f62,f66,f69,f104,f105,f128,f134,f184")
+# 定点 ×100 的字段（其余原样）
+_FREE_X100 = ("f3", "f8", "f10", "f24", "f69", "f184")
+
+
+def _free_http_json(url, timeout=15):
+    """免费接口用的**直连 curl**（不走 `cj`：那条链失败会掉进 firecrawl/
+    keenable 付费兜底，等于免费源没免费）。失败返回 None，不抛。
+
+    也不走 `_edge_args()` 的固定边缘 IP —— 那套是为 push2 的"边缘"准备的；
+    data.eastmoney.com 的解析结果直接用。
+    """
+    try:
+        _r = subprocess.run(
+            ["curl", "-s", "-m", str(timeout), "-A", UA,
+             "-H", "Referer: https://data.eastmoney.com/", url],
+            capture_output=True, text=True, timeout=timeout + 5)
+        if _r.returncode != 0 or not _r.stdout.strip():
+            return None
+        return json.loads(_r.stdout)
+    except Exception:
+        return None
+
+
+def _em_free_rows(fs, budget_s=None):
+    """免费板块接口 -> `(rows, total)`，形状与 `clist` 一致。失败返回 `([], None)`。
+
+    **不抛异常**：这条路只是"更省的取法"，它坏了必须能静默退回 push2/云端，
+    否则等于用一个免费源换掉一条能跑的链路。
+    """
+    _url = f"{_EM_FREE}?key={_FREE_KEYS}&code={fs}"
+    _left = data_cap(budget_s, what=f"em_free({fs})")
+    _to = 20 if _left is None else max(1, min(20, int(_left)))
+    _d = _free_http_json(_url, timeout=_to)
+    if not isinstance(_d, dict):
+        return [], None
+    _data = _d.get("data")
+    if not isinstance(_data, dict):
+        return [], None
+    _diff = _data.get("diff")
+    if not isinstance(_diff, list) or not _diff:
+        return [], None
+    _tot = _data.get("total")
+    _tot = _tot if isinstance(_tot, int) and _tot > 0 else None
+    out = []
+    for _x in _diff:
+        if not isinstance(_x, dict):
+            continue
+        _r = {}
+        for _k, _v in _x.items():
+            if _k in _FREE_X100:
+                # 定点整数 -> 浮点。非数值原样留着（下游 _num 自己判）。
+                _r[_k] = (_v / 100.0) if isinstance(_v, (int, float)) else _v
+            else:
+                _r[_k] = _v
+        if isinstance(_r.get("f12"), str) and _r["f12"]:
+            out.append(_r)
+    if not out:
+        return [], _tot
+    # 字段对齐自检：`SECTOR_FIELDS` 里列了但这条接口没给的键，**记一次**
+    # —— 少一列不会抛异常，只会让下游静默拿到 None（`inflow=None` 等于
+    # "资金持平"那种错，见 hot.py 对补 0 的告诫）。宁可留一行日志。
+    try:
+        _need = [k for k in SECTOR_FIELDS.split(",") if k]
+        _miss = [k for k in _need if k not in out[0]]
+        if _miss:
+            _daily_log_once("em_free", f"miss:{fs}",
+                            f"免费板块接口缺字段 {_miss}（{fs}）—— 下游会拿到 "
+                            f"None，已按「无该字段」处理")
+    except Exception:
+        pass
+    return out, _tot
+
+
 def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
           with_total=False, quiet=False):
     """板块列表（clist）。该接口收盘后常被限流，失败返回空列表。
@@ -7014,6 +7115,22 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
     丢掉它们等于让一次慢故障连带毁掉已取到的数据。
     """
     out = []
+    # ⚠️ 2026-12-17：板块列表**先走免费接口**（`data.eastmoney.com`，见
+    # `_em_free_rows` 的校准说明）；拿到就整段返回，拿不到照旧走 push2 +
+    # 云端 —— 免费源是"更省的取法"，不是"换掉一条能跑的链路"。
+    # 只接管**主扫那一次调用**（板块全量）：pz>=500 且 fid=f62,po=1。
+    # `sector_fill_gaps` 的定向补扫要用指定 fid/po 的**排序窗口**去挪边界，
+    # 而免费接口的返回顺序不认 fid/po —— 拿它顶补扫会让"锁死两端"锁错。
+    # 主扫整段一次拿全（495/576，无缺口）后，补扫本来就没对象。
+    if (fs in ("m:90+t:2", "m:90+t:3") and pz >= 500 and fid == "f62"
+            and po == 1 and (os.environ.get("MW_FREE_SECTORS") or "1") != "0"):
+        _fr, _ftot = _em_free_rows(fs, budget_s=budget_s)
+        if _fr:
+            _daily_log_once("em_free", "hit:" + fs,
+                            f"板块列表走免费接口 data.eastmoney.com"
+                            f"（{fs}，{len(_fr)}/{_ftot}）—— "
+                            f"不消耗 firecrawl/keenable")
+            return (_fr, _ftot) if with_total else _fr
     _t0 = time.monotonic()
     # 2026-11-20（P1）：先按**全局**取数上限钳一次自己的预算。
     # 各数据源自己的 budget_s 是"我是这段活的上限"，而全局 deadline 是

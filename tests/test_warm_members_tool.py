@@ -7,6 +7,10 @@
 import importlib.util
 import os
 
+# 2026-12-17：免费板块接口会真打 data.eastmoney.com —— 本文件测的是
+# **分页/缺口逻辑**，必须让它走原来的(桩)路径，别引入网络依赖。
+os.environ.setdefault("MW_FREE_SECTORS", "0")
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
     "mw_warm_members", os.path.join(_ROOT, "tools", "warm_members.py"))

@@ -117,6 +117,11 @@ sys.path.insert(0, {src!r})
 import marketlib as M
 
 M._FC_PACE_FILE = {pace!r}
+# ⚠️ 2026-12-17：本用例数的是 **push2/云端** 那条路的分页请求数。免费板块
+# 接口（data.eastmoney.com）一次就返回全量、不走分页，开着它这条判据恒红
+# 且测不到"共享"这件事本身 —— 关掉它，让被测的就是原路径。
+import os as _os
+_os.environ["MW_FREE_SECTORS"] = "0"
 M.time.sleep = lambda *a, **k: None      # 别真等配额窗口
 
 _n = [0]

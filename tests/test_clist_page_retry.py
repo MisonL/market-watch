@@ -27,6 +27,10 @@
 - 反面控制：把 `_PAGE_RETRY` 归零，本用例必须**变红**（否则是装饰）
 """
 import os
+
+# 2026-12-17：免费板块接口会真打 data.eastmoney.com —— 本文件测的是
+# **分页/缺口逻辑**，必须让它走原来的(桩)路径，别引入网络依赖。
+os.environ.setdefault("MW_FREE_SECTORS", "0")
 import sys
 import time
 
