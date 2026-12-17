@@ -126,6 +126,43 @@ def _news_url(x):
     return ""
 
 
+def _search_supplement(sector_name, max_n=2):
+    """某板块在实时快讯里**一条都没匹配到**时，补 1~2 条带日期的背景文章。
+
+    ⚠️ 2026-12-17：定位是"补充"不是"替代"（见 `src/webnews.py` 顶部实测表）。
+    实时快讯（同花顺，分钟级、20 条全带时间）仍是首选；检索返回的是**文章**，
+    日精度、且多数条目没有发布日期。所以：
+
+    · 只在 `related_news` 返回空时才调用（有快讯就不掺检索结果）
+    · 只收**带发布日期且在 7 天内**的条目（`webnews.search` 里强制）
+    · 返回值带 `_src`，渲染时由调用方标注来源渠道 —— 不能让读者把
+      "检索到的文章"误当成"刚刚的快讯"
+    """
+    try:
+        import webnews as W
+    except Exception:
+        return []
+    _q = f"{sector_name} 板块 异动"
+    try:
+        _items = W.search(_q, max_results=max_n)
+    except Exception as _e:
+        log(f"检索补充失败（{sector_name}）: {type(_e).__name__}: {_e}", "FEED")
+        return []
+    out = []
+    for _x in _items[:max_n]:
+        _t = _x.get("time")
+        out.append({"time": _t.strftime("%Y-%m-%d %H:%M:%S")
+                    if hasattr(_t, "strftime") else str(_t),
+                    "title": _x.get("title") or "",
+                    "summary": _x.get("summary") or "",
+                    "url": _x.get("url") or "",
+                    "_src": f"search:{_x.get('_src') or '?'}"})
+    if out:
+        log(f"板块「{sector_name}」实时快讯无匹配，检索补充 {len(out)} 条"
+            f"（来源 {out[0]['_src']}）", "FEED")
+    return out
+
+
 def _fallback_news(limit):
     """东财不可用时的降级链：**同花顺 -> 新浪直播**（返回 list，拿不到返回 []）。
 

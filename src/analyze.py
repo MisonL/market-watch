@@ -10017,7 +10017,20 @@ def _run_after_inflight(now, force, dry, hm, st, q, sg, hits, hourly, urgent,
             parts=[]
             for sc in secs:
                 h=NEWS.related_news(sc, ns, within_min=120, max_n=2)
-                if h: parts.append(f"【{sc}】"+ "；".join(f"{n['time']:%H:%M} {n['title'][:40]}" for n in h))
+                # ⚠️ 2026-12-17：实时快讯**一条都没匹配到**时才补检索结果。
+                # 检索返回的是文章（日精度、需带发布日期），绝不能与快讯混成
+                # 一档 —— 前缀标〔检索〕，并带上日期而不是时分，读者一眼能分。
+                _is_search = False
+                if not h:
+                    h=NEWS._search_supplement(sc, max_n=2)
+                    _is_search = bool(h)
+                if h:
+                    if _is_search:
+                        parts.append(f"【{sc}·检索】"+ "；".join(
+                            f"{n['time'][5:10]} {n['title'][:40]}" for n in h))
+                    else:
+                        parts.append(f"【{sc}】"+ "；".join(
+                            f"{n['time']:%H:%M} {n['title'][:40]}" for n in h))
             m=NEWS.macro_news(ns, within_min=120, max_n=2)
             if m: parts.append("【宏观】"+"；".join(f"{n['time']:%H:%M} {n['title'][:40]}" for n in m))
             news_txt="\n".join(parts)
