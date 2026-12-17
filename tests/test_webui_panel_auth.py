@@ -111,6 +111,21 @@ check(webui._auth_verdict("T", *webui._auth_candidates("/api/x", "T", "", ""))
 check(webui._auth_verdict("T", *webui._auth_candidates("/", "T", "", ""))
       is False, "②c 串起来：页面 + 只有 ?t= 时先不放行（走 302 下发 cookie）")
 
+# ---------- ②d 启动提示必须说真话（2026-12-17）----------
+# 原先非回环绑定一律打印"面板无鉴权" —— 有了 MW_PANEL_TOKEN 之后那是假话：
+# 容器里鉴权开着，日志却还在喊无鉴权。日志说错话比不说更坏。
+check(webui._bind_warning("127.0.0.1", "") is None,
+      "②d 回环绑定不必提示")
+check(webui._bind_warning("0.0.0.0", "")[0] == "⚠️",
+      "②d 非回环且无令牌 -> 必须是 ⚠️（这个组合 webui 其实拒绝启动）")
+check("无鉴权" in webui._bind_warning("0.0.0.0", "")[1],
+      "②d 无令牌时的提示要明说没有鉴权")
+_w = webui._bind_warning("0.0.0.0", "tok")
+check(_w[0] == "ℹ️" and "已启用令牌鉴权" in _w[1],
+      f"②d 有令牌时必须说已启用鉴权，实得 {_w}")
+check("无鉴权" not in _w[1],
+      f"②d 有令牌时绝不能再说无鉴权，实得 {_w}")
+
 # ---------- ③ 常量时间比较 ----------
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                          "src", "webui.py"), encoding="utf-8").read()

@@ -154,6 +154,24 @@ def _bind_verdict(host_is_loopback, allow_remote, token):
     return None
 
 
+def _bind_warning(host, token):
+    """非回环绑定时的启动提示（纯函数，便于测）。
+
+    返回 None = 不必说；返回 (级别, 文本)。
+    ⚠️ 2026-12-17：原先一律说"面板无鉴权" —— 有了 `MW_PANEL_TOKEN` 之后
+    那是**假话**：容器里鉴权明明开着。日志说错话比不说更坏。
+    """
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if token:
+        return ("ℹ️", f"MW_HOST={host!r} 不是回环地址 —— 已启用令牌鉴权"
+                       f"（MW_PANEL_TOKEN），外部访问需带 ?t=<token> 或 "
+                       f"X-Panel-Token 头。")
+    return ("⚠️", f"MW_HOST={host!r} 不是回环地址 —— 面板无鉴权，"
+                   f"绑定到非本机接口后，能访问该地址的任何人都可读全部数据。"
+                   f"如非明确需要，请改回 127.0.0.1。")
+
+
 def _auth_verdict(expected, *candidates):
     """单个请求是否放行（纯函数）。`expected` 为空 = 未启用鉴权，恒放行。
 
@@ -3800,10 +3818,9 @@ def main():
     # 若有人图方便把 MW_HOST 改成 0.0.0.0 / 局域网 IP（远程看面板），
     # 同网的任何人都能读全部历史、日志与持仓口径的推送。这不是禁止 ——
     # 是把它**显式说出来**，别让"改一个环境变量"悄悄扩大信任边界。
-    if HOST not in ("127.0.0.1", "localhost", "::1"):
-        print(f"⚠️ MW_HOST={HOST!r} 不是回环地址 —— 面板无鉴权，"
-              f"绑定到非本机接口后，能访问该地址的任何人都可读全部数据。"
-              f"如非明确需要，请改回 127.0.0.1。", flush=True)
+    _warn = _bind_warning(HOST, PANEL_TOKEN)
+    if _warn:
+        print(f"{_warn[0]} {_warn[1]}", flush=True)
     try:
         # ⚠ 2026-11-10（Codex P2）：`ThreadingHTTPServer` 继承 `AF_INET`，
         # 对 `::1` 这类 IPv6 回环地址会 `gaierror (errno 8)`。
