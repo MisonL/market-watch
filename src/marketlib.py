@@ -7022,6 +7022,9 @@ _EM_FREE = "https://data.eastmoney.com/dataapi/bkzj/getbkzj"
 _FREE_KEYS = ("f2,f3,f6,f8,f10,f24,f62,f66,f69,f104,f105,f128,f134,f184")
 # 定点 ×100 的字段（其余原样）
 _FREE_X100 = ("f3", "f8", "f10", "f24", "f69", "f184")
+# 请求了但**下游 0 引用**的字段：缺了不报警（免得把噪音当信号）。
+# 改成有人用了就把它从这里删掉 —— 那时缺了才该响。
+_FREE_UNUSED = ("f20", "f21", "f66")
 
 
 def _free_http_json(url, timeout=15):
@@ -7078,16 +7081,19 @@ def _em_free_rows(fs, budget_s=None):
             out.append(_r)
     if not out:
         return [], _tot
-    # 字段对齐自检：`SECTOR_FIELDS` 里列了但这条接口没给的键，**记一次**
-    # —— 少一列不会抛异常，只会让下游静默拿到 None（`inflow=None` 等于
-    # "资金持平"那种错，见 hot.py 对补 0 的告诫）。宁可留一行日志。
+    # 字段对齐自检：**只对下游真的会消费的字段报警**。
+    # `SECTOR_FIELDS` 里的 f20/f21（总市值/流通市值）与 f66（超大单）在
+    # hot/alert/analyze 里 **0 引用**（2026-12-17 实数：f20=0 f21=0 f66=0），
+    # 缺它们不该响 —— 那会让"真缺关键列"和"缺没人用的列"混在一条日志里，
+    # 读的人分不清（第一天上线就实测：天天报 ['f20','f21']，纯属噪音）。
     try:
         _need = [k for k in SECTOR_FIELDS.split(",") if k]
         _miss = [k for k in _need if k not in out[0]]
-        if _miss:
+        _used = [k for k in _miss if k not in _FREE_UNUSED]
+        if _used:
             _daily_log_once("em_free", f"miss:{fs}",
-                            f"免费板块接口缺字段 {_miss}（{fs}）—— 下游会拿到 "
-                            f"None，已按「无该字段」处理")
+                            f"免费板块接口缺**被下游消费**的字段 {_used}（{fs}）"
+                            f"—— 下游会拿到 None，按「无该字段」处理")
     except Exception:
         pass
     return out, _tot

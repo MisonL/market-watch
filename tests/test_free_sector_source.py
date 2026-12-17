@@ -113,4 +113,31 @@ finally:
     M.cj = _orig_cj
     os.environ.pop("MW_FREE_SECTORS", None)
 
+# ---------- ⑥ 缺"下游真用"的字段才报警；缺 f20/f21/f66 不报 ----------
+import datetime as _dt
+_sand2 = tempfile.mkdtemp(prefix="mw_fs2_")
+os.environ["MW_DIR"] = _sand2
+for _d in ("state/history", "state/cache", "conf", "logs"):
+    os.makedirs(os.path.join(_sand2, _d), exist_ok=True)
+import marketlib as M2
+
+# 造一条**缺 f20/f21/f66** 的行（真实免费接口就是这样）
+_row2 = {k: v for k, v in _ROW.items() if k not in ("f20", "f21", "f66")}
+_row2.pop("f62")                       # 再删一个**下游真用**的字段
+_pay2 = {"rc": 0, "data": {"total": 1, "diff": [_row2]}}
+M2._free_http_json = lambda url, timeout=15: _pay2
+_logs2 = []
+_orig_log = M2.log
+M2.log = lambda m, tag="": _logs2.append(m)
+try:
+    M2._em_free_rows("m:90+t:2")
+finally:
+    M2.log = _orig_log
+_joined = " ".join(_logs2)
+check("f20" not in _joined and "f21" not in _joined and "f66" not in _joined,
+      f"⑥ 缺 f20/f21/f66 不该报警（下游 0 引用），实际日志 {_logs2}")
+check("f62" in _joined,
+      f"⑥ 缺下游真用的 f62 必须报警，实际日志 {_logs2}")
+check("下游会拿到 None" in _joined, "⑥ 报警文案要说明后果")
+
 print(f"ALL PASS ({_ok} 断言)")
