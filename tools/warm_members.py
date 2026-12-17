@@ -49,6 +49,44 @@ _LAST_LIMIT = 0
 _LAST_REASON = "ok"
 
 
+def _same_day_skip(newest_mtime, now=None, today=None):
+    """缓存**今天**已经刷新过 -> 备份性预热不必再打一轮（纯函数，便于测）。
+
+    ⚠️ 2026-12-17（实测）：容器**每次重启**都会 RUN_AT_START 跑一遍 warm
+    （原意是"全新卷立刻开始填缓存"）。而 08:30 已经刷过当日缓存时，这一轮
+    纯属重复劳动 —— 更糟的是它可能失败：今天 11:35 重启后第一件事就是
+    `没取到任何板块代码（代理不可用？）`（午休时段的列表接口空回），
+    于是状态文件 rc=1，自检整轮报 `❌ 上次预热 rc=1`，直到次日 08:30。
+    这不是真故障，却是**我们自己制造的红**（重启一次红一天）。
+
+    判据只认"缓存文件的最新 mtime 是不是今天"：是 -> 跳过。
+    """
+    if newest_mtime is None:
+        return False
+    try:
+        _now = datetime.datetime.now() if now is None else now
+        _today = _now.date() if today is None else today
+        return datetime.date.fromtimestamp(newest_mtime) == _today
+    except Exception:
+        return False
+
+
+def _status_ok_today(path=None, now=None):
+    """今天那次预热**成功**了吗（读状态文件，失败/缺失/非今天都算否）。"""
+    try:
+        _p = path or _status_path()
+        with open(_p, encoding="utf-8") as f:
+            _d = json.load(f)
+        if not isinstance(_d, dict) or _d.get("rc") != 0:
+            return False
+        _t = str(_d.get("time") or "")[:10]
+        _today = (datetime.datetime.now() if now is None
+                  else now).date().isoformat()
+        return _t == _today
+    except Exception:
+        return False
+
+
 def _nontrading_skip(is_td, newest_mtime, now=None, fresh_s=5 * 86400,
                      trading_days_since=None):
     """非交易日且缓存仍新鲜 -> 跳过本轮（不发 1058 个请求）。
@@ -217,6 +255,13 @@ def _run(argv=None):
                     _td_since += 1
         except Exception:
             _td_since = None
+    # ⚠️ 只在"今天刷过 **且** 今天那次是成功的"才跳过：失败过就要重试。
+    if _same_day_skip(_newest_mt) and _status_ok_today():
+        print("成分股缓存今天已成功刷新过，跳过本轮预热"
+              "（容器重启触发的重复预热会空打接口、失败还会把状态写成 rc=1）",
+              flush=True)
+        _LAST_REASON = "cache refreshed today (ok)"
+        return 0
     if _nontrading_skip(_is_td, _newest_mt, trading_days_since=_td_since):
         print("非交易日且成分股缓存最新一份 <5 天、期间无交易日，"
               "跳过本轮预热", flush=True)

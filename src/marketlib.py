@@ -7703,6 +7703,67 @@ def clist_available():
             return True
     return False
 
+def news_ths(limit=20, within_min=240):
+    """同花顺 7x24 快讯（第二备用源，2026-12-17 加）。
+
+    ## 为什么加
+
+    东财按出口 IP 封（出口机 172.16.81.190 随宿主机重装消失后直连 TLS 被断、
+    改 HTTP 回 502），`fetch_news` 的东财主路与新降级源新浪直播**同时**不可用
+    （新浪实测返回 `zhibo: []`）。资讯段整段断掉，异动缺佐证。
+
+    这一条是生产宿主**直连可用**的公开接口（实测 200 / 34KB / 20 条，
+    字段齐全：title / digest / url / rtime），无 key、按次零成本。
+
+    ## 形状
+
+    `{"code":"200","data":{"list":[{title,digest,url,rtime,id,...}]}}`
+    —— 三层都要校验，任一层形状不对就当"源不可用"返回 []（与 news_sina
+    同标准：逐条隔离，坏条目跳过并计数，不让一条脏数据炸整段）。
+    """
+    d = cj("https://news.10jqka.com.cn/tapp/news/push/stock/?page=1&tag="
+           "&track=website&pagesize=%d" % max(1, min(50, int(limit))), REF_NEWS)
+    _lst = None
+    try:
+        if isinstance(d, dict) and isinstance(d.get("data"), dict):
+            _l = d["data"].get("list")
+            if isinstance(_l, list):
+                _lst = _l
+    except Exception:
+        _lst = None
+    if not isinstance(_lst, list):
+        return []
+    _now = datetime.datetime.now()
+    out, _skip = [], 0
+    for x in _lst:
+        if not isinstance(x, dict):
+            _skip += 1
+            continue
+        try:
+            _ti = str(x.get("title") or "").strip()
+            if not _ti:
+                _skip += 1
+                continue
+            _ts = x.get("rtime") or x.get("ctime")
+            try:
+                _dt = datetime.datetime.fromtimestamp(int(_ts))
+            except Exception:
+                _dt = _now
+            if within_min and (_now - _dt).total_seconds() > within_min * 60:
+                continue
+            out.append({"time": _dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        "title": _ti,
+                        "summary": str(x.get("digest") or "").strip(),
+                        "url": str(x.get("url") or "").strip()})
+        except Exception:
+            _skip += 1
+            continue
+    if _skip:
+        log(f"同花顺快讯跳过 {_skip} 条（字段形状/时间不可用，"
+            f"原始 {len(_lst)} 条，有效 {len(out)} 条）", "FEED")
+    return out
+
+
 def news_sina(limit=40, within_min=180):
     """新浪财经直播快讯（备用源）"""
     d = cj("https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=40"

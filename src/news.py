@@ -126,6 +126,34 @@ def _news_url(x):
     return ""
 
 
+def _fallback_news(limit):
+    """东财不可用时的降级链：**同花顺 -> 新浪直播**（返回 list，拿不到返回 []）。
+
+    ⚠️ 2026-12-17：加同花顺这一层。东财按出口 IP 封之后，东财主路与新浪
+    直播**同时**不可用（新浪实测 `zhibo:[]`），资讯段整段断掉 —— 异动缺佐证。
+    同花顺 7x24 在生产宿主直连可用（200 / 20 条 / 带 url 与摘要），无 key、
+    零成本。新浪保留在第二层：它没坏，只是今天空。
+
+    两处降级点（`data` 整体不可用、`fastNewsList` 缺键）都走这一个函数 ——
+    原先各抄一份，改一处漏一处。
+    """
+    try:
+        from marketlib import news_sina, news_ths
+    except Exception:
+        return []
+    try:
+        _a = news_ths(limit, within_min=240)
+    except Exception:
+        _a = []
+    if _a:
+        return _a
+    try:
+        _b = news_sina(limit, within_min=240)
+        return _b if isinstance(_b, list) else []
+    except Exception:
+        return []
+
+
 def fetch_news(limit=100):
     """拉取东财 7x24 快讯（分钟级时效）。同一进程内按 TTL 复用结果。"""
     import time as _t
@@ -149,8 +177,7 @@ def fetch_news(limit=100):
         # 东财快讯不可用时降级到新浪直播（否则 should_alert 的新闻佐证
         # 会因空列表而压制真异动告警）
         try:
-            from marketlib import news_sina
-            alt = news_sina(limit, within_min=240)
+            alt = _fallback_news(limit)
             # ⚠️ 空结果**也要**写缓存。
             # 原先 `if alt:` 只在非空时缓存，而"源正常但没有快讯"（盘前、
             # 深夜、周末 —— 每天大部分时间）恰恰是空结果。
@@ -201,8 +228,7 @@ def fetch_news(limit=100):
     _lst_key = "fastNewsList"
     if _lst_key not in d["data"]:
         try:
-            from marketlib import news_sina
-            alt = news_sina(limit, within_min=240)
+            alt = _fallback_news(limit)
             _alt = alt if isinstance(alt, list) else []
             if _alt:
                 _NEWS_MEM.update({"ts": now, "limit": limit, "data": _alt})
