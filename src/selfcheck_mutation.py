@@ -236,7 +236,7 @@ MUTANTS = [
     # --- 新鲜度 _ts 丢失（[新鲜度字段透传] 应抓）---
     ("ts-drop",
      "marketlib.py",
-     '"_ts": row.get("_ts", "")}',
+     '"_ts": row.get("_ts", ""),',
      '"_ts_x": row.get("_ts", "")}',
      "_hk_quotes_via_tencent 构造行时 _ts 键名被改 → 新鲜度闸门失效"),
 

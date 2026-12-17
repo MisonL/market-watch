@@ -128,6 +128,9 @@ def _curl(url, ref=None, timeout=12, enc="auto"):
             return _pt
         _ft = M.firecrawl_get(url, timeout=M.FIRECRAWL_TIMEOUT)
         if _ft:
+            # ⚠️ 2026-12-17（复评 P2）：raw-text 路径的成功**在这里**记
+            # （`firecrawl_json` 的 ok 记在解析成功处，两边互斥不重记）。
+            M._fb_stat("firecrawl", True)
             M._daily_log_once(host or url, "curl-fc",
                               f"直连与代理均失败，经 firecrawl 兜底成功: {url[:60]}"
                               f"（本日首次，同源后续不再重复）")
@@ -136,6 +139,7 @@ def _curl(url, ref=None, timeout=12, enc="auto"):
         # firecrawl 5xx/限流时换 keenable 的云端出口再试一次。
         _kt = M.keenable_get(url, timeout=M.KEENABLE_TIMEOUT)
         if _kt:
+            M._fb_stat("keenable", True)
             M._daily_log_once(host or url, "curl-kc",
                               f"直连、代理与 firecrawl 均失败，经 keenable "
                               f"兜底成功: {url[:60]}"

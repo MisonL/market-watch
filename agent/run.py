@@ -75,14 +75,15 @@ _env_run = dict(os.environ)
 def _timeout_s():
     """本轮超时（秒）。默认 `AGENT_TIMEOUT_S`，可用 `MW_AGENT_TIMEOUT_S` 覆盖。
 
-    夹在 600~3000：下界防"误杀正常 5~10 分钟的一轮"，上界防"配大了反而
-    顶到 scheduler 的 MAX_RUNTIME"，那样杀人的就变成调度器、看不到阶段日志。
+    夹在 600~2900：下界防"误杀正常 5~10 分钟的一轮"，上界防"配大了反而
+    顶到 scheduler 的 MAX_RUNTIME(3000)" —— 上界取 2900 而不是 3000，
+    是因为两边同点会同时到点，那样先杀人的可能是调度器、丢掉阶段日志。
     """
     try:
         _v = int(os.environ.get("MW_AGENT_TIMEOUT_S") or AGENT_TIMEOUT_S)
     except Exception:
         _v = AGENT_TIMEOUT_S
-    return max(600, min(3000, _v))
+    return max(600, min(2900, _v))
 
 
 AGENT_TIMEOUT_S = 2700

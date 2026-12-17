@@ -531,7 +531,18 @@ def main():
             if webui is not None:
                 if webui.poll() is not None:
                     _rc = webui.returncode
-                    _log(f"{WEBUI[0]} 退出 rc={_rc}，{_webui_backoff}s 后重启")
+                    # ⚠️ 2026-12-17（复评 P2）：升级要发生在这条**主路径**上。
+                    # 上一版只在 `_spawn` 抛异常时 *2，而"启动成功、1 秒后
+                    # 自己退"（端口占用/配置错）是走这里的 —— 于是 120s 内
+                    # 仍然 20 次 spawn、间隔恒 6s，退避等于没做。
+                    _ran = time.time() - _webui_started_at
+                    if _ran < WEBUI_STABLE_S:
+                        _webui_backoff = min(WEBUI_BACKOFF_MAX,
+                                             _webui_backoff * 2)
+                    else:
+                        _webui_backoff = WEBUI_BACKOFF_MIN
+                    _log(f"{WEBUI[0]} 退出 rc={_rc}（存活 {int(_ran)}s），"
+                         f"{_webui_backoff}s 后重启")
                     # 退避：pid 立刻失败通常意味着端口占用/配置错误，这类
                     # 问题不会在 5 秒内自愈，逐次拉长间隔
                     _wake = _t + _webui_backoff

@@ -199,7 +199,11 @@ def _auth_verdict(expected, *candidates):
     for _c in candidates:
         if _c:
             try:
-                if hmac.compare_digest(str(_c), expected):
+                # ⚠️ 2026-12-17（复评 P3）：`hmac.compare_digest(str, str)` 对
+                # **非 ASCII** 抛 TypeError（被下面 except 吞掉 → 所有请求恒
+                # 401、healthcheck 恒失败）。改成按字节比：任意 UTF-8 令牌都行。
+                if hmac.compare_digest(str(_c).encode("utf-8"),
+                                       expected.encode("utf-8")):
                     return True
             except Exception:
                 continue

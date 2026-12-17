@@ -76,10 +76,16 @@ try:
     check(_r.get("_ts_unknown") is True,
           f"② 时间戳为空必须打 _ts_unknown（否则陈旧价被放行），实得 {_r}")
 
-    # ---------- ③ 下游确实据此丢行 ----------
+    # ---------- ③ 下游确实据此丢行（真调纯函数，不是 hasattr）----------
     import marketlib as M
-    _stale = M._is_ts_stale(_r.get("_ts") or "", 0) if hasattr(M, "_is_ts_stale") else None
-    check(hasattr(M, "_is_ts_stale"), "③ 判据函数应在 marketlib")
+    import time as _t
+    _now = _t.time()
+    _with = {"px": 3000.0, "_ts": "", "_ts_unknown": True}
+    _without = {"px": 3000.0, "_ts": ""}
+    check(M._row_stale_verdict(_with, _now) is True,
+          "③ 带 _ts_unknown 的行必须判陈旧（会被丢）")
+    check(M._row_stale_verdict(_without, _now) is False,
+          "③ 无标记无时间戳的行仍放行（主路径 f124 缺失，方向不变）")
 finally:
     feeds._curl = _orig_curl
 

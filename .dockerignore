@@ -42,3 +42,8 @@ docs/
 
 # 容器环境变量（含 AI key / 代理口令；gitignore 之外再挡一层，别进 build 上下文）
 .env
+
+# 凭据与 agent 私有状态（build context 也不该带上）
+secrets/
+agent-state/
+agent-memory.md

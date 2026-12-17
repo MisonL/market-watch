@@ -57,8 +57,9 @@ cp .env.example .env                           # **必须**：至少填 MW_PANEL
   写法要求）。自检的 `[plan.md 新鲜度]` 会检查其日期标注 —— 超过 5 个
   交易日未更新会报 ❌（过期认知会被 AI 当成"当前市场"写进推送）。
 
-**文件权限**：`cp` 出来的配置默认 644。容器里 `conf/` 以**只读**方式
-挂载，程序无法（也不应）改动宿主文件 —— 自检对「只读且带 group/other
+**文件权限**：`cp` 出来的配置默认 644。容器里 `conf/` 默认以**只读**方式
+挂载（生产 override 把目录级挂载改成 rw —— agent 要 `os.replace` 原子写
+plan.md/sectors.json —— 敏感文件仍单独只读覆盖），程序无法（也不应）改动宿主文件 —— 自检对「只读且带 group/other
 位」的敏感文件记 `⚠️ 未验证`（不置红），可写文件仍照旧置红。想收紧：
 `chmod 600 conf/config.json conf/plan.md conf/sectors.json`，并让属主与
 容器 UID 对齐（Linux：`chown -R 10001:10001 conf`，或给 compose 的

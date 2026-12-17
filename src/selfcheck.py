@@ -879,8 +879,11 @@ def _history_fallback_object(log_dates, first_push_date):
     返回 True 才值得去验；False 表示"日志已经够不到埋点前的日子"，应记
     不适用（本部署无对应机制），而不是未验证。
     """
+    # ⚠️ 2026-12-17（复评 P3）：`log_dates` 为空 ≠ "日志够不到埋点前" ——
+    # 也可能是 watch.log 缺失/读不到。那时该记**未验证**（"该验没验成"），
+    # 而不是"不适用"（本部署没有这个机制）。保守返回 True。
     if not log_dates:
-        return False
+        return True
     if not first_push_date:
         return True                      # 不知道起点时保守按"有对象"
     try:
@@ -11005,8 +11008,11 @@ def _main(ok_all):
                       f"回退路径无对象（计入不适用）")
             else:
                 _unverified[0] += 1
-                print("  ⚠️  历史日回退路径未验证：日志覆盖到了埋点前，"
-                      "但取不出任何可用日期（计入未验证）")
+                _ld12 = _log_covered_dates12()
+                _why12 = ("读不到任何日志日期（watch.log / .1 缺失或不可读）"
+                          if not _ld12 else
+                          "日志覆盖到了埋点前，但取不出任何可用日期")
+                print(f"  ⚠️  历史日回退路径未验证：{_why12}（计入未验证）")
 
         # ③b 历史日同样不得出现"状态与结论矛盾"（n/a + conclusion 的
         #     组合在历史日最容易出现，见 ③ 的注释）
@@ -21160,9 +21166,16 @@ def _main(ok_all):
         )
         _la_dir = os.environ.get("MW_LAUNCHAGENTS",
                                  os.path.expanduser("~/Library/LaunchAgents"))
+        try:
+            from paths import LAUNCHD_PREFIX as _ldp3c
+        except Exception:
+            _ldp3c = os.environ.get("MW_LAUNCHD_PREFIX", "com.mison.market")
         _seen3c = []
         for _fn in sorted(os.listdir(_la_dir)):
-            if not _fn.startswith("com.mison.market") or not _fn.endswith(".plist"):
+            # ⚠️ 2026-12-17（复评 P3）：原先硬编码 `com.mison.market` 前缀 ——
+            # 自定义 `MW_LAUNCHD_PREFIX` 的部署会扫到 0 个 plist，
+            # 这一项静默零覆盖（既不报错也不记未验证）。
+            if not _fn.startswith(_ldp3c) or not _fn.endswith(".plist"):
                 continue
             try:
                 _pd = _pl.loads(open(os.path.join(_la_dir, _fn), "rb").read())

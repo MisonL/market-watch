@@ -3545,8 +3545,6 @@ def firecrawl_get(url, timeout=None, _gw_retry=True, probe=False):
     # 不再只挂在 `firecrawl_json` 的解析成功分支上 —— `feeds._curl` 走的是
     # 本函数的 raw-text 路径（不解析 JSON），那条路上成功一次都不记，
     # 而失败必记 fail → 通道成功率被系统性低估。
-    if out:
-        _fb_stat("firecrawl", True)
     return out or None
 
 
@@ -3615,6 +3613,14 @@ def firecrawl_json(url, timeout=None, probe=False):
             log(f"firecrawl 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
+    # ⚠️ 2026-12-17（复评 P2）：成功记账必须与"失败记账"**互斥**。
+    # 上一版把 ok 记在 `firecrawl_get` 里（拿到正文就算），而 JSON 解析失败
+    # 又走 `_fc_fail_bump` 记一次 fail —— 同一次请求 ok+fail 各记一次，
+    # 一个"永远返回非 JSON"的通道会显示 50% 成功（下限被人为抬高）。
+    # 现在 ok 只记在**解析成功**这里；raw-text 路径的成功由调用方
+    # （`feeds._curl`）自己记。
+    if not probe:
+        _fb_stat("firecrawl", True)
     return d
 
 
@@ -3877,8 +3883,6 @@ def keenable_get(url, timeout=None, probe=False):
         return None
     _kc_ok()
     # 同 firecrawl：成功记账在"拿到正文"处（raw-text 与 JSON 两条路都算）。
-    if _d.get("content"):
-        _fb_stat("keenable", True)
     return _d["content"]
 
 
@@ -3904,6 +3908,9 @@ def keenable_json(url, timeout=None, probe=False):
             log(f"keenable 返回非对象 JSON（{type(d).__name__}）: {txt[:120]!r} —— "
                 f"第 {_n} 次连续失败，冷却 {_dl}s", "FEED")
         return None
+    # 同 firecrawl：ok 只记在解析成功处（与 fail 互斥）
+    if not probe:
+        _fb_stat("keenable", True)
     return d
 
 
@@ -5879,8 +5886,30 @@ def _hk_quotes_via_tencent(secids):
                       # 构造昨日时间戳，quotes(["124.HSTECH"]) 照原样返回。
                       # A股路径没这个问题 —— 它走 _fetch → _valid_quotes，
                       # 行里的 _ts 被保留。
-                      "_ts": row.get("_ts", "")}
+                      "_ts": row.get("_ts", ""),
+                      # ⚠️ 2026-12-17（复评 P1）：**`_ts_unknown` 也要透传**。
+                      # 上一轮给 from_tencent 补了这个标记，但港股只走本函数，
+                      # 构造行时把它丢了 —— 港股的新鲜度闸门于是仍静默放行
+                      # 空时间戳行，P1 在港股没闭环。
+                      **({"_ts_unknown": True} if row.get("_ts_unknown") else {})}
     return out or {}
+
+def _row_stale_verdict(row, now, hk=False):
+    """单行行情是否**陈旧**（`_row_stale` 的纯函数内核，2026-12-17 抽出）。
+
+    抽出理由：原先它是 `quotes()` 里的闭包，测试只能 `hasattr` 一下，
+    下游判据改坏也不会红（复评 P3）。
+    """
+    if not isinstance(row, dict):
+        return False
+    if row.get("_ts_unknown"):
+        return True
+    if not row.get("_ts"):
+        return False
+    return bool(_is_ts_stale(row["_ts"], now,
+                             market=("hk" if hk else None),
+                             cross_day_only=bool(row.get("_ts_crossday"))))
+
 
 def _valid_quotes(o, min_ratio=0.5):
     """数据合理性校验：返回过滤后的 dict，或 None 表示不可用。
@@ -6465,8 +6494,6 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                 _v = out.get(_k)
                 if not isinstance(_v, dict):
                     return False
-                if _v.get("_ts_unknown"):
-                    return True
                 if not _v.get("_ts"):
                     # ⚠️ 2026-11-07（复核 F5）：无时间戳的行**仍然放行**（方向不变），
                     # 但不再静默 —— 记一行日志。这是一个真实的深度缺口：
@@ -6476,12 +6503,10 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                     if _v.get("_ts_missing"):
                         log(f"行情 {_k} 无时间戳（主路径 f124 缺失/非数值）"
                             f"—— 新鲜度闸门无法判定，**放行**", "FEED")
-                    return False
-                return bool(_is_ts_stale(
-                    _v["_ts"], _now,
-                    market=("hk" if (_is_hk(_k) or _k in _hk_short) else None),
-                    # 东财主路径（`_fetch` 注入的 f124）只做跨日判据
-                    cross_day_only=bool(_v.get("_ts_crossday"))))
+                # 判据本体抽到模块级 `_row_stale_verdict`（纯函数，可直测）
+                return _row_stale_verdict(
+                    _v, _now,
+                    hk=bool(_is_hk(_k) or _k in _hk_short))
             _stale = []
             for _k in list(out.keys()):
                 try:
@@ -6947,6 +6972,18 @@ def _sync_total(fs, cur, inner):
     if cur is None:
         return _t
     if _t != cur:
+        # ⚠️ 2026-12-17（复评 P3）：不能**无条件**采纳任意一页的 total。
+        # 某一页若是截断/不一致响应（行数少、total 也跟着小），无条件采纳
+        # 会把残缺名单判成"完整"——既不重试、也不报缺口。
+        # 盘中名单增减是个位数（实测 495↔496），所以只接受**小幅**变化；
+        # 大跳变按坏响应处理：保留旧 total，让短页重试与缺口披露照旧跑。
+        if abs(_t - cur) > max(5, int(cur * 0.02)):
+            try:
+                log(f"clist({fs}) 服务端 total 跳变：{cur} -> {_t}"
+                    f"（幅度过大，按坏响应处理，仍以 {cur} 为准）", "FEED")
+            except Exception:
+                pass
+            return cur
         try:
             log(f"clist({fs}) 服务端 total 变了：{cur} -> {_t}"
                 f"（盘中名单增减，按新的算）", "FEED")

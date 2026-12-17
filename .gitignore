@@ -51,3 +51,8 @@ test-output-*/
 # 生产那份不在仓库里，别误提交（2026-12-17 评审 P1：它既不在仓库也没被忽略）
 compose.override.yaml
 compose.override.yaml.bak*
+
+# 生产覆盖模板要挂的宿主路径（凭据与 agent 私有状态）—— 绝不能进仓库
+secrets/
+agent-state/
+agent-memory.md

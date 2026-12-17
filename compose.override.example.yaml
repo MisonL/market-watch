@@ -1,7 +1,11 @@
 # 宿主私有的 compose 覆盖模板（生产用的那份**不入库**，已在 .gitignore）
 #
+#   # 先建宿主目录（属主 10001，与容器内用户一致）：
+#   mkdir -p secrets/firecrawl-cli secrets/keenable agent-state
+#   touch agent-memory.md
+#   chown -R 10001:10001 secrets agent-state agent-memory.md
 #   cp compose.override.example.yaml compose.override.yaml
-#   # 按实际镜像 tag / 目录 / secrets 改，然后 docker compose up -d
+#   # 按实际镜像 tag 改，然后 docker compose up -d
 #
 # 为什么需要它：`docker-compose.yml` 是"通用可复现"的那份（named volume、
 # 无 AI 层、无 secrets）。生产是**两层构建 + bind mount + 只读 secrets**，
@@ -13,6 +17,10 @@ services:
     # 只用 `docker-compose.yml` 的 `build: .` 得到的是**基础层**（无 AI /
     # 无 firecrawl / 无 keenable CLI）—— 那会让兜底链与 AI 段静默降级。
     image: market-watch:mw-sdk-YYYYMMDD.N
+    # ⚠️ 必须把 base 的 `build: .` 清掉（2026-12-17 复评 P2）：否则镜像缺失
+    # 或有人跑 `docker compose build` 时，会按**基础** Dockerfile 构建并打上
+    # 这个生产 tag —— 部署出一个没有 AI 层/没有兜底 CLI 的镜像。
+    build: !reset null
 
     environment:
       # SDK 驱动（回退开关 MW_AI_DRIVER=cli）
