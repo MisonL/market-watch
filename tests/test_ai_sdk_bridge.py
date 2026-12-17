@@ -400,7 +400,10 @@ try:
         time.sleep(0.1)
     _t_sig = time.monotonic()
     _st.send_signal(signal.SIGTERM)
-    _so, _se = _st.communicate(timeout=30)
+    # ⚠️ 2026-12-17：stub 子进程的收尾窗口从 30s 抬到 60s —— 它测的是
+    # 协议行为，不是速度；30s 在**并行构建/测试**抢 CPU 时会误杀成
+    # EnvironmentError（连续两天各出现一次，空载重跑都过）。
+    _so, _se = _st.communicate(timeout=60)
     _cost = time.monotonic() - _t_sig
     check(_st.returncode == 143,
           f"桥收到 SIGTERM 的退出码不是 143: {_st.returncode}")
@@ -417,7 +420,8 @@ try:
 finally:
     if _st.poll() is None:
         _st.kill()
-        _st.communicate(timeout=10)
+        # 同上：清理路径也给宽一点（10s → 20s）
+        _st.communicate(timeout=20)
     if _gpid2:
         try:
             os.kill(_gpid2, signal.SIGKILL)
