@@ -289,6 +289,31 @@ def _run(argv=None):
     M.cj = M.proxy_json
     M.set_data_deadline(None)
 
+    # ⚠️ 2026-12-18：板块**列表**优先走免费接口（`data.eastmoney.com`，
+    # 与 analyze 的免费路径同一条，见 marketlib._em_free_rows）。
+    # `[实测]` 12-17~12-18：出口机 `.190` 没了之后代理不可用，预热每天
+    # rc=1（「没取到任何板块代码」），自检跟着红「上次预热 rc=1」——
+    # 而免费接口在生产容器里 495/495、576/576 稳定全量。预热不该再为
+    # 「列表」这一步依赖代理。**成分股**仍走代理（免费接口只有列表）。
+    _free_codes = []
+    if os.environ.get("MW_FREE_SECTORS", "1") != "0":
+        try:
+            _f2, _f2ok = M._em_free_rows("m:90+t:2", keys="f12,f14")
+            _f3, _f3ok = M._em_free_rows("m:90+t:3", keys="f12,f14")
+            _free_codes = sorted(
+                {str(x.get("f12")) for x in (_f2 + _f3)
+                 if isinstance(x, dict) and x.get("f12")})
+        except Exception as _fe:
+            print(f"免费板块接口失败（{_fe}）—— 回退代理翻页", file=sys.stderr)
+            _free_codes = []
+    if len(_free_codes) >= 900:
+        print(f"板块代码（免费接口）{len(_free_codes)} 个，workers={a.workers}",
+              flush=True)
+        return _warm_all(_free_codes, a.workers, a.limit, incomplete=False)
+    if _free_codes:
+        print(f"免费接口只取到 {len(_free_codes)} 个板块（<900，疑似半途）"
+              f"—— 回退代理翻页", file=sys.stderr)
+
     _t2, _ok2 = _paged_codes(M.proxy_json, "m:90+t:2", with_meta=True)
     _t3, _ok3 = _paged_codes(M.proxy_json, "m:90+t:3", with_meta=True)
     codes = sorted(set(_t2) | set(_t3))
@@ -309,13 +334,23 @@ def _run(argv=None):
         print(f"板块代码只有 {len(codes)} 个（疑似列表/代理半途失败），"
               f"中止以免只预热一部分", file=sys.stderr)
         return 1
-    if a.limit:
-        codes = codes[:a.limit]
-    print(f"板块代码 {len(codes)} 个，workers={a.workers}", flush=True)
+    return _warm_all(codes, a.workers, a.limit, incomplete=_incomplete)
+
+
+def _warm_all(codes, workers, limit=0, incomplete=False):
+    """对给定的板块代码列表跑成分股预热。返回进程退出码。
+
+    两路（免费列表 / 代理翻页）共用这一段 —— 预热的失败判据只有一份，
+    避免"免费路径漏了完整性检查"这类分叉。
+    """
+    import hot               # 与 _run 同款延迟导入（要先设好 MW_DIR/M.cj）
+    if limit:
+        codes = codes[:limit]
+    print(f"板块代码 {len(codes)} 个，workers={workers}", flush=True)
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
     ok = miss = err = 0
-    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
         futs = {ex.submit(hot.members, c): c for c in codes}
         for i, f in enumerate(as_completed(futs), 1):
             try:
@@ -334,7 +369,7 @@ def _run(argv=None):
     print(f"DONE ok={ok} miss={miss} err={err}", flush=True)
     # 部分失败不能报成功（审查 P2）：列表分页未确认、抓取异常、或过多
     # 板块 miss（>3，容忍个别无成分股的板块）都按失败退出。
-    return 0 if (err == 0 and not _incomplete and miss <= 3) else 1
+    return 0 if (err == 0 and not incomplete and miss <= 3) else 1
 
 
 def _pick_proxy(env_value, cfg):

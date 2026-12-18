@@ -121,8 +121,11 @@ check(os.path.getsize(_p2) == 50 and not os.path.exists(_p2 + ".1"),
 WM._rotate(os.path.join(_td, "nope.out"), limit=100)   # 不抛异常
 check(True, "不存在的路径应静默")
 
-# ⑦a `--limit` 截断必须在完整性守卫之后（实跑发现：先截断会让
-# `--limit 5` 被当成“列表只有 5 个”而中止，调试路径根本走不通）。
+# ⑦a `--limit` 截断必须在完整性守卫**之后**（实跑发现：先截断会让
+# `--limit 5` 被当成"列表只有 5 个"而中止，调试路径根本走不通）。
+# 2026-12-18：截断随 `_warm_all` 抽取移进了共用函数，所以判据变成跨函数：
+# `_run` 里的 <900 完整性守卫必须早于 `_warm_all` 的调用（免费路径另有
+# 自己的 >=900 判定），而截断本身只在 `_warm_all` 里做。
 import ast as _ast2
 import inspect as _inspect2
 _t2 = _ast2.parse(_inspect2.getsource(WM._run))
@@ -130,13 +133,20 @@ _guard_l = [_n.lineno for _n in _ast2.walk(_t2)
             if isinstance(_n, _ast2.Compare)
             and any(isinstance(_c, _ast2.Constant) and _c.value == 900
                     for _c in [_n.left] + list(_n.comparators))]
-_lim_l = [_n.lineno for _n in _ast2.walk(_t2)
+_call_l = [_n.lineno for _n in _ast2.walk(_t2)
+           if isinstance(_n, _ast2.Call)
+           and isinstance(_n.func, _ast2.Name) and _n.func.id == "_warm_all"]
+_tw = _ast2.parse(_inspect2.getsource(WM._warm_all))
+_lim_l = [_n.lineno for _n in _ast2.walk(_tw)
           if isinstance(_n, _ast2.Assign)
           and isinstance(_n.value, _ast2.Subscript)
           and isinstance(_n.value.value, _ast2.Name)
           and _n.value.value.id == "codes"]
-check(_guard_l and _lim_l and min(_guard_l) < min(_lim_l),
-      "`--limit` 截断排在 <900 完整性守卫之前 —— 调试参数会被误判中止")
+check(_guard_l and _call_l and _lim_l,
+      f"⑦a 结构变了：守卫={_guard_l} _warm_all 调用={_call_l} 截断={_lim_l}")
+check(min(_guard_l) < max(_call_l),
+      "`_run` 里 `--limit` 截断（现在在 _warm_all 内）排到了完整性守卫"
+      "之前 —— 调试参数会被误判中止")
 
 # ⑦a2 非交易日跳过判据：只有“非交易日 + 缓存仍新鲜”才跳过
 _NOWT = 1_800_000_000.0
