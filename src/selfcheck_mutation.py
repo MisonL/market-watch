@@ -203,8 +203,10 @@ MUTANTS = [
      # 自检探针（`probe=True`）要能绕过死主机冷却做恢复检测；兜底调用
      # 同步透传 `probe=probe`（探针失败不记站点连击）。锚点同步；
      # 注入语义不变：把兜底调用换成 `return None`。
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)",
-     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        return None  # 注入：兜底链断",
+     # ⚠️ 2026-12-18：该分支里新增了 `cloud=False` 短路（量比 K 线只直连，
+     # 见 cj 头部 2026-12-18 注释）。锚点同步；注入语义不变。
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        if not cloud:\n            return None             # 只直连：主机判死就不再发（云端也不买）\n        return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)",
+     "if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):\n        if not cloud:\n            return None             # 只直连：主机判死就不再发（云端也不买）\n        return None  # 注入：兜底链断",
      "cj() 的 _host_dead 早退分支兜底调用被切断",
      "兜底链断"),
 
@@ -549,8 +551,9 @@ MUTANTS = [
      "marketlib.py",
      # ⚠️ 2026-12-03：签名新增 `probe=False`（自检探针绕过死主机冷却），
      # 锚点同步。注入语义不变：cj 恒返回合法空形状。
-     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):",
-     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):\n    return {'data': {'diff': []}}  # 注入：恒定返回空形状",
+     # ⚠️ 2026-12-18：签名新增 `cloud=True`（只直连开关，量比 K 线用）。
+     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False,\n       cloud=True):",
+     "def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False,\n       cloud=True):\n    return {'data': {'diff': []}}  # 注入：恒定返回空形状",
      "cj 恒返回合法空形状 → 掩盖真实失败"),
 
     # --- 安全闸门放行禁用词（[安全闸门] 应抓）---

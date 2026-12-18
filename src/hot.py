@@ -870,10 +870,17 @@ def kline_stats(code, today_amt, now=None, budget_s=None):
             _to = None
             if budget_s is not None:
                 _to = max(5, int(budget_s - (time.monotonic() - _kt0)))
+            # ⚠️⚠️ 2026-12-18：**cloud=False** —— K 线只走直连，绝不买云端。
+            #
+            # `[实测]` 容器出口被封后 `http://push2his.eastmoney.com` 必判死，
+            # 判死后 `cj` 按设计走代理/付费兜底（每次 5~9s）。10:03 那一轮
+            # 22 个板块逐个烧，80s 量比预算瞬间归零，全部白费 —— 因为量比
+            # 有免费的接口 `f10` 兜底（analyze 的三态 `_vr_src`）。
+            # 这类"有了更好"的精算不该按主数据链的强度兜底。
             d = _cj(f"{host}/stock/kline/get?secid=90.{code}"
                     f"&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57"
                     f"&klt=101&fqt=1&end=20500101&lmt=70&ut={UT}",
-                    **({"timeout": _to} if _to else {}))
+                    **({"timeout": _to} if _to else {}), cloud=False)
             _inner = _has_data(d, "klines")
             if _inner:
                 # 条目必须是 str 才能 split。_has_data 只证明了 klines 是

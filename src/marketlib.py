@@ -3931,7 +3931,8 @@ def _cloud_fallback_down():
     return _fc and _kc
 
 
-def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
+def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False,
+       cloud=True):
     """curl 取 JSON（python urllib 会被东财封，必须用 curl 子进程）。
     带限流、指数退避、熔断。直连全败时经 firecrawl 云端兜底。
 
@@ -3969,6 +3970,24 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     # 改为：跳过重试循环，但仍走兜底。
     # ⚠️ `PERMANENTLY_DEAD` 必须在这里也判一次 —— 原先只判 `_host_dead`，
     # 而 `_host_dead` 有 **30 分钟 TTL**（DEAD_TTL，会自愈），
+    # ⚠️ 2026-12-18：`cloud=False` = **只走直连（含重试），不碰代理与云端**。
+    #
+    # 为什么需要：量比自算的 K 线走 `http://push2his.eastmoney.com`，而容器
+    # 出口被封后它必判死；判死后 `cj` 会按设计走 `_fallback_get`（代理→
+    # firecrawl→keenable），**每次 5~9 秒且付费**。`[实测]` 12-18 10:03
+    # 那一轮 22 个板块逐个烧，80s 量比预算瞬间归零，日志刷出 22 条
+    # 「量比取数预算耗尽（剩 1.0s），板块 BKxxxx 放弃自算」—— 而这 22 次
+    # 付费调用最后全部白费（量比退回免费的接口 `f10`，见 analyze 的三态）。
+    #
+    # 调用方的语义是「有了更好、没有也有真值兜底」，所以这种"锦上添花"的
+    # 取数**不该**按主数据链的强度去兜底。`cloud=False` 把这条差异显式化：
+    # 直连拿不到就返回 None，让上层退回 `f10`，而不是花钱买一个它本来
+    # 就能免费拿到的近似值。
+    #
+    # ⚠️ 不要扩大用途：行情/板块/成分股这些**没有等价免费替代**的数据
+    # 必须保留云兜底，否则就是静默降级。它只给"有免费兜底物"的锦上添花
+    # 型取数用。
+    #
     # `PERMANENTLY_DEAD` 只在下方的 `_fallback_get` 里生效。
     # 于是每过 30 分钟 TTL 一过期，`_host_dead` 变 False，本函数就**重新直连
     # 那台按主机名被永久封锁的主机**，跑满 3 次重试 + 指数退避（0.5/1/2s），
@@ -4012,9 +4031,13 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
     # ⚠️ `probe=True` 也绕过这一层：自检探针要逐台验证，不能被本进程内
     # 由探针自身攒出的连击提前挡住（否则第三台恢复的主机永远不会被探到）。
     if limit and _bare_host and not probe and _site_down(host or _bare_host):
+        if not cloud:
+            return SITE_DOWN        # 只直连：判死即"站点不可用"，不买云端
         _sd = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
         return _sd if _sd is not None else SITE_DOWN
     if limit and host and (_bare_host in PERMANENTLY_DEAD or (not probe and _host_dead(host))):
+        if not cloud:
+            return None             # 只直连：主机判死就不再发（云端也不买）
         return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
     # ⚠️ 配额闸门在**重试循环之内** —— 这是刻意的，不要"优化"到循环外。
     #
@@ -4073,7 +4096,9 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
             # 原写法直接 `return RATE_LIMITED`，把不耗 IP 的兜底通道一并短路 ——
             # 生产 2026-11-10 13:15 配额耗尽后板块/港股整段失明，
             # 而那些数据本可由代理兜住。
-            _rl_fb = _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
+            _rl_fb = (_fallback_get(url, ref=ref, host=_bare_host,
+                                    timeout=timeout, probe=probe)
+                      if cloud else None)
             if _rl_fb is not None:
                 _daily_log_once(f"quota-fb-{host or ''}", "quota-fb",
                                 f"直连配额已耗尽，改走代理/firecrawl 兜底: {url[:60]}"
@@ -4171,6 +4196,8 @@ def cj(url, ref=REF_EM, retries=3, timeout=20, limit=True, probe=False):
                             f"{url[:60]}")
             return None
         # 同样必须传裸主机名（见上方 `_bare_host` 的说明）
+        if not cloud:
+            return None             # 只直连：直连重试用尽就收手
         return _fallback_get(url, ref=ref, host=_bare_host, timeout=timeout, probe=probe)
     return None
 
