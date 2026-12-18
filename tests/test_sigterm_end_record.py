@@ -75,6 +75,7 @@ def _fake_main():
     # 模拟 run() 已经写了 start（标志位是它置的）
     analyze._ROUND_STARTED[0] = True
     analyze._ROUND_ENDED[0] = False
+    print("READY", flush=True)
     time.sleep(60)
 
 analyze.main = _fake_main
@@ -84,7 +85,11 @@ _p = subprocess.Popen(
     [sys.executable, "-B", "-c", _CODE.format(src=_SRC, sb=_SB)],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     cwd=_ROOT)
-time.sleep(2.0)
+_line = _p.stdout.readline()
+if "READY" not in _line:
+    _p.kill()
+    raise SystemExit(f"FAIL: ② 子进程没进入 fake_main（实得 {_line!r}，"
+                     f"stderr={_p.stderr.read()[-300:]!r}）")
 _p.send_signal(signal.SIGTERM)
 try:
     _p.wait(timeout=15)
@@ -112,6 +117,7 @@ os.environ["MW_DIR"] = {sb!r}
 import collect
 
 def _fake_main():
+    print("READY", flush=True)
     time.sleep(60)
 
 collect.main = _fake_main
@@ -121,7 +127,11 @@ _p2 = subprocess.Popen(
     [sys.executable, "-B", "-c", _CODE2.format(src=_SRC, sb=_SB2)],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     cwd=_ROOT)
-time.sleep(2.0)
+_line2 = _p2.stdout.readline()
+if "READY" not in _line2:
+    _p2.kill()
+    raise SystemExit(f"FAIL: ③ 子进程没进入 fake_main（实得 {_line2!r}，"
+                     f"stderr={_p2.stderr.read()[-300:]!r}）")
 _p2.send_signal(signal.SIGTERM)
 try:
     _p2.wait(timeout=15)
@@ -153,6 +163,7 @@ _orig_main = analyze.main        # 先抓原件，否则递归调自己
 def _fake_main():
     analyze.trading = lambda *a, **k: False
     _orig_main()
+    print("READY", flush=True)
     time.sleep(60)                               # 收尾已写完，模拟"进程还活着"
 
 analyze.main = _fake_main
@@ -162,7 +173,11 @@ _p3 = subprocess.Popen(
     [sys.executable, "-B", "-c", _CODE3.format(src=_SRC, sb=_SB3)],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     cwd=_ROOT)
-time.sleep(2.0)
+_line3 = _p3.stdout.readline()
+if "READY" not in _line3:
+    _p3.kill()
+    raise SystemExit(f"FAIL: ④ 子进程没进入 fake_main（实得 {_line3!r}，"
+                     f"stderr={_p3.stderr.read()[-300:]!r}）")
 _p3.send_signal(signal.SIGTERM)
 try:
     _p3.wait(timeout=15)
