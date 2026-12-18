@@ -1331,9 +1331,29 @@ def _boot():
     （不记 start）—— 它是纯采集、无推送、失败模式单一，单条足够定位；
     双条会让文件增长快一倍（约 14MB/年 → 28MB/年）而没有额外信息量。
     """
-    import traceback, time as _time
+    import traceback, time as _time, signal as _sig
     _t0 = _time.time()
     _st = {"status": "error"}
+    # ⚠️ 2026-12-18：SIGTERM → 补一条「terminated」end 记录再退出。
+    # collect **只写 end 单条**（见 docstring），所以被杀掉的轮次原本
+    # 一条记录都不留 —— 面板上看起来跟"根本没启动"完全一样。
+    # 与 analyze 同款：先写一行，再恢复默认处置重发信号（退出码仍是
+    # 「被信号杀死」）。
+    _ended = [False]
+
+    def _on_term(signum, _frame):
+        try:
+            if not _ended[0]:
+                _rl.run("collect", "terminated", phase="end", t0=_t0,
+                        note=f"{_sig.Signals(signum).name}")
+        except Exception:
+            pass
+        _sig.signal(_sig.SIGTERM, _sig.SIG_DFL)
+        _sig.signal(_sig.SIGINT, _sig.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    _sig.signal(_sig.SIGTERM, _on_term)
+    _sig.signal(_sig.SIGINT, _on_term)
     # ⚠⚠ 2026-11-10：**由还活着的 collect 替 analyze 说话**。
     # analyze 停摆时它自己告警不了（循环依赖），自检一天只跑一次。
     # collect 是独立进程、每 5 分钟一轮（今日实测 183 次）。
@@ -1364,6 +1384,7 @@ def _boot():
         # 埋点失败绝不能影响主流程 —— runlog 内部已全吞异常
         _rl.run("collect", _st.get("status", "error"), phase="end",
                 t0=_t0, note=_st.get("note"))
+        _ended[0] = True
 
 
 if __name__ == "__main__":

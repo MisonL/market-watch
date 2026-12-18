@@ -9,7 +9,7 @@
 """
 import re
 import math
-import json, subprocess, sys, time, os, datetime, fcntl
+import json, subprocess, sys, time, os, datetime, fcntl, signal
 from typing import Any, NotRequired, TypedDict
 
 
@@ -6032,6 +6032,12 @@ LOCK_STALE = 8 * 3600
 # 供嵌套函数回写）—— 裸 [None] 会被推成 list[None]，于是
 # `_lock_fd[0] = fd` 报 "int 不能赋给 None"（实测 reportArgumentType）。
 _lock_fd: list[int | None] = [None]
+# 2026-12-18：SIGTERM 处理器要判"这一轮是否已写过 end 记录"。
+# 用 start 之后置位、end 之后置位的两个标志（而不是 `_lock_fd`）：
+# run() 的收尾顺序是 `release_lock()` → 写 end，中间存在窗口，
+# 只看锁会在窗口内重复写一条 terminated。
+_ROUND_STARTED: list[bool] = [False]
+_ROUND_ENDED: list[bool] = [False]
 
 def acquire_lock():
     """flock 排他锁。**持有 fd 到进程结束，由内核在进程死亡时自动释放。**
@@ -6136,6 +6142,8 @@ def main():
     _ROUND_AI_STALL.clear()
     _now=datetime.datetime.now()
     _st={"status":"error"}          # 兜底：任何未预期路径都记为 error
+    _ROUND_STARTED[0] = True
+    _ROUND_ENDED[0] = False
     _rl.run("analyze","ok",phase="start")
     try:
         now=_now
@@ -6239,6 +6247,7 @@ def main():
                 ai_fallback=bool(_ROUND_AI_FALLBACK),
                 struct_partial=bool(_ROUND_STRUCT_PARTIAL),
                 ai_stall=(_ROUND_AI_STALL[0] if _ROUND_AI_STALL else None))
+        _ROUND_ENDED[0] = True
 
 # 行列式复用：把 collect 写的快照还原成 quotes() 口径的行。
 #
@@ -10699,6 +10708,34 @@ def _boot():
     这里补一层：至少把错误写进我们自己在看的日志。
     """
     import traceback
+    # ⚠️ 2026-12-18：SIGTERM → 落「terminated」end 记录后按原退出码退出。
+    #
+    # 换镜像/重启这类正常运维（`docker compose up -d`、`_kill_group`）给
+    # 本进程发 SIGTERM，此前处理器不认识它 —— 默认行为直接终止，run()
+    # 的 finally 没机会跑，runs.jsonl 里留下只有 start 的孤儿。
+    # `[实测]` 全历史 7085 条 start 里 2 条孤儿，正是 2026-12-17 两次重启
+    # 杀掉的（11:33 那次让自检把 11:30 槽位判成漏投）。
+    #
+    # ⚠️ 只在拿到过执行锁之后才落「terminated」：抢锁失败的轮次（status
+    # 本来就是 skip_lock，由锁的赢家正常记录），这里不抢戏。
+    # ⚠️ 默认 SIG_DFL 语义是"立刻死"——我们改成"先写一行再死"，增量是
+    # 一次 O_APPEND（runlog 全吞异常），不会拖垮停止流程；调度器侧
+    # `_kill_group` 还有 10s 宽限 + SIGKILL 兜底，不会因这行卡住退出。
+    def _on_term(signum, _frame):
+        try:
+            if _ROUND_STARTED[0] and not _ROUND_ENDED[0]:
+                _rl.run("analyze", "terminated", phase="end",
+                        note=f"{signal.Signals(signum).name}")
+        except Exception:
+            pass          # 埋点失败不影响退出（runlog 内部也全吞）
+        # 恢复默认处置并重发，让退出码如实反映"被信号杀死"
+        # （docker/调度器据此知道是非正常退出）。
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
     # launchd 以 umask 022 重建 StandardOutPath/StandardErrorPath → 644；
     # 每次启动收敛一次（2026-10-08 安全审查 P2）。
     M.harden_logs("stdout.log", "stderr.log")

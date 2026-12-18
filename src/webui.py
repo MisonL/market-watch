@@ -2733,7 +2733,8 @@ const RMAP = {no_trigger:"无触发（监控正常运行）",skip_lock:"抢锁�
               push_ok:"已推送成功",push_fail:"尝试推送但失败（拦截/超时/缺 webhook）",
               no_data:"行情取数失败，本轮跳过",
               import_fail:"依赖导入失败（进程崩在日志代码之前）",
-              slot_expired:"内容已过失效时刻，按设计整条不发"};
+              slot_expired:"内容已过失效时刻，按设计整条不发",
+              terminated:"进程被信号终止（重启/超时被杀，未跑完收尾）"};
 
 /* HTTP 非 2xx 时不要假装拿到了数据：直接抛，调用方的 catch 会显示
    「读取失败」而不是把 500 的错误体当成空榜渲染（2026-12-03）。 */
@@ -2771,6 +2772,9 @@ function badge(s){
            // 不是故障）；不给它映射会落到默认的 b-missed，看着像漏推。
            skipped:"b-warn",
            out_of_window:"b-missed",not_trading_day:"b-missed",
+           // 被外部信号杀掉的轮次（重启/超时）。不是内容失败，但也不是
+           // 正常完成——给 warn 档，与"过期未发"同类。
+           terminated:"b-warn",
            "n/a":"b-na"};
   return `<span class="badge ${m[s]||"b-missed"}">${esc(s)}</span>`;
 }
