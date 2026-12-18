@@ -52,6 +52,19 @@ _orig_free = M._em_free_rows
 _orig_paged = WM._paged_codes
 _orig_warm = WM._warm_all
 _orig_proxy = M.proxy_json
+# ⚠️ 2026-12-19：`_run` 里有两条**日期相关**的早退：
+#   · 非交易日 + 缓存 <5 天 → 跳过（`_nontrading_skip`）
+#   · 今天已成功刷过 → 跳过（`_same_day_skip` + `_status_ok_today`）
+# 本用例测的是「列表走免费接口」的接线，不该随墙钟/机器上真实缓存文件
+# 变红：`[实测]` 2026-12-19 00:20（周六）全量跑 ① 报「非交易日…跳过」
+# —— 缓存读的是仓库真实 `state/cache/members`（`_run` 里写死 `_ROOT`）。
+# 这里把两条跳过判据钉成 False，只保留被测路径。
+_orig_skip_nt = WM._nontrading_skip
+_orig_skip_sd = WM._same_day_skip
+_orig_ok_td = WM._status_ok_today
+WM._nontrading_skip = lambda *a, **k: False
+WM._same_day_skip = lambda *a, **k: False
+WM._status_ok_today = lambda *a, **k: False
 
 _trace = {"paged": 0, "warm": None, "proxy": 0}
 
@@ -149,5 +162,8 @@ finally:
     M.proxy_json = _orig_proxy
     WM._paged_codes = _orig_paged
     WM._warm_all = _orig_warm
+    WM._nontrading_skip = _orig_skip_nt
+    WM._same_day_skip = _orig_skip_sd
+    WM._status_ok_today = _orig_ok_td
 
 print(f"ALL PASS (预热免费列表 {_ok} 个断言)")

@@ -3556,6 +3556,53 @@ def _assert_readonly():
     src = open(os.path.abspath(__file__), encoding="utf-8").read()
     banned = {"do_POST", "do_PUT", "do_DELETE", "do_PATCH"}
     tree = ast.parse(src)
+    # ⚠️ 2026-12-19（复审 P3 抓到的字符串拼接绕过）：原先 ④ 只认「字面量
+    # 字符串」和「裸名字」两种参数，于是下面这些全都能绕过：
+    #   setattr(H, "do_" + "POST", fn)        BinOp（不是 Constant）
+    #   H.__dict__["do_" + "POST"] = fn       下标切片是 BinOp
+    #   setattr(H, f"do_POS" f"T", fn)        相邻 f-string 解析成 JoinedStr
+    # `[实测]` 三种写法都让 `_assert_readonly()` 一声不吭地通过。
+    # 改法：加一个**小常量折叠器** `_fold_str`（只折叠字面量/`+`/f-string/
+    # 模块级字符串常量名），把参数还原成字符串再比对 banned。
+    # 折叠不出来的（变量、函数调用）保持原判据，不瞎猜 —— 误报比漏报更糟：
+    # 守卫生效的前提是它不会把正常代码拦下来。
+    _mod_strs = {}
+    for _n in getattr(tree, "body", []):
+        if (isinstance(_n, ast.Assign) and len(_n.targets) == 1
+                and isinstance(_n.targets[0], ast.Name)
+                and isinstance(_n.value, ast.Constant)
+                and isinstance(_n.value.value, str)):
+            _mod_strs[_n.targets[0].id] = _n.value.value
+
+    def _fold_str(node, depth=0):
+        """尽力把字符串表达式折叠成字面量；折不出来的返回 None（不猜）。"""
+        if depth > 8:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return _mod_strs.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            _l = _fold_str(node.left, depth + 1)
+            _r = _fold_str(node.right, depth + 1)
+            if _l is not None and _r is not None:
+                return _l + _r
+            return None
+        if isinstance(node, ast.JoinedStr):
+            _bits = []
+            for _v in node.values:
+                if isinstance(_v, ast.Constant) and isinstance(_v.value, str):
+                    _bits.append(_v.value)
+                elif isinstance(_v, ast.FormattedValue):
+                    _sv = _fold_str(_v.value, depth + 1)
+                    if _sv is None:
+                        return None
+                    _bits.append(_sv)
+                else:
+                    return None
+            return "".join(_bits)
+        return None
+
     # ① 先扫**全部**函数定义，以及它们的**装饰器**
     #
     # ⚠️ 2026-12-16（复评抓到的绕过）：`@_reg` 这种装饰器注册不产生
@@ -3612,11 +3659,15 @@ def _assert_readonly():
             for t in _targets(node):
                 if isinstance(t, ast.Subscript):
                     # `__dict__["do_POST"] = …` 这种：键是 banned 名字就拦
+                    # ⚠️ 2026-12-19：键可能是 `"do_" + "POST"` / f-string ——
+                    # 用 `_fold_str` 还原后再比对（常量折叠器定义在下文，
+                    # 这里用函数级的闭包名，见 `_fold_str` 的说明）。
                     _k = getattr(t, "slice", None)
-                    if (isinstance(_k, ast.Constant) and isinstance(_k.value, str)
-                            and _k.value in banned):
+                    _kv = None
+                    _kv = _fold_str(_k)
+                    if _kv is not None and _kv in banned:
                         raise SystemExit(
-                            f"webui 必须是只读的，但用下标赋值装了 {_k.value}")
+                            f"webui 必须是只读的，但用下标赋值装了 {_kv}")
                     continue
                 if isinstance(t, ast.Attribute):
                     _nm = t.attr
@@ -3674,6 +3725,10 @@ def _assert_readonly():
                     _hit = _a.value
             elif isinstance(_a, ast.Name) and _a.id in banned:
                 _hit = _a.id
+            if _hit is None:
+                _folded = _fold_str(_a)
+                if _folded and any(b in _folded for b in banned):
+                    _hit = _folded
             if _hit:
                 raise SystemExit(
                     f"webui 必须是只读的，但用 {_nm}() 动态装了 {_hit}"

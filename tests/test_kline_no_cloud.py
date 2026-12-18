@@ -120,6 +120,11 @@ finally:
     M._fallback_get = _orig_fb
 
 # ---------- ④ hot.kline_stats 真的传了 cloud=False ----------
+# ⚠️ 2026-12-19：必须显式传 `now=`（盘中时刻）—— `kline_stats` 在开盘
+# 30 分钟内/收盘后直接早退（`hm <= 9:30` / `elapsed < 15`），不传 now
+# 就依赖当前墙钟：半夜或周末跑全量时一次请求都不发，④ 假红。
+# `[实测]` 2026-12-19 00:20 全量跑：②③ 绿、④「应至少发一次 K 线请求」红。
+import datetime as _dt
 import hot
 
 _seen = []
@@ -134,7 +139,8 @@ _orig_hot_cj = hot._cj
 try:
     hot._cj = _fake_cj
     hot._VR_BASE.clear()
-    hot.kline_stats("BK9999", 1e8, budget_s=5)
+    hot.kline_stats("BK9999", 1e8, now=_dt.datetime(2026, 12, 18, 10, 30),
+                    budget_s=5)
 finally:
     hot._cj = _orig_hot_cj
 
