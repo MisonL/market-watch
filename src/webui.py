@@ -842,6 +842,41 @@ def parse_log():
     让后续维护者以为已有兜底而放松警惕。若日后要加，做法是：取
     runs.jsonl 里与末行同日同时刻的记录，用它的 t 校准 year。
     """
+    # ⚠️ 2026-12-18（复审 P2）：**mtime 缓存**。面板每次打开都打
+    # `/api/log`，原先每次全量重解析 watch.log(+.1) —— 生产实测
+    # 0.15~0.21s/次（2MB 日志、27334 行），且 `folds`/`stats` 在两次
+    # 刷新之间几乎不变（日志只在轮次落笔时增长）。
+    # 缓存键 = (两个日志文件的 mtime_ns, size)：日志**每轮都被追加**，
+    # TTL 缓存会把"刚写的错误"延迟到 TTL 之后才显示 —— 排障场景不可接受；
+    # mtime_ns/size 变了才重解析，日志没动就直接复用（比 TTL 严格：
+    # 内容一定与盘上完全一致）。
+    # ⚠️ 与 `_JSONL_CACHE` 同款：锁在**外层**（先取键再进锁），锁内只做
+    # "检查 + 解析 + 存"，不重入其它读函数（parse_log 只 open/read）。
+    try:
+        _sig = tuple(
+            (os.stat(_p).st_mtime_ns, os.stat(_p).st_size)
+            for _p in (LOG1, LOG) if os.path.exists(_p))
+    except OSError:
+        _sig = ()
+    with _LOGPARSE_LOCK:
+        _hit = _LOGPARSE_CACHE.get(_sig)
+        if _hit is not None:
+            return _hit
+        _res = _parse_log_impl()
+        _LOGPARSE_CACHE.clear()          # 单槽：只留最新签名，旧键即时淘汰
+        _LOGPARSE_CACHE[_sig] = _res
+    return _res
+
+
+_LOGPARSE_CACHE: dict = {}
+# 模块加载时就建（与 `_JSONL_LOCK` 同款理由：懒建双检在并发首用下会
+# 各建一把锁）。parse_log 的重解析在锁内串行 —— 最坏 0.2s，比两线程
+# 各解析一遍还快，也不会让响应乱序。
+_LOGPARSE_LOCK = threading.Lock()
+
+
+def _parse_log_impl():
+    """parse_log 的实际工作体（被 mtime 缓存包住）。见 parse_log docstring。"""
     files = [LOG1, LOG] if os.path.exists(LOG1) else [LOG]
     rows, cont, tags = [], 0, {}
     for path in files:
@@ -2382,9 +2417,25 @@ def api(path, q):
         # 提示**，页面看起来就像"日志只有这些"。附带总数/截断数，由
         # 前端显式说明（与 rows_truncated 同一原则：只截展示，不丢数据）。
         _all_folds = d["folds"]
+        # ⚠️ 2026-12-18（复审 P2）：`parse_log` 现在有 mtime 缓存，返回的是
+        # **共享对象** —— 原来这里直接给 `_f["rows_total"]`/`_f["rows"]`
+        # 赋值（就地改折叠组），第二次请求会看到已被截断的 rows（300 行），
+        # `rows_total` 被写成 300、`rows_truncated` 消失 —— 缓存把一次
+        # 截断放大成永久失真。这里改成**浅拷贝每个折叠组**后再截断。
+        # 不 deep copy：`rows` 里的行对象只读，共享没问题。
+        _CAP = 300
+        _folds_out = []
+        for _f in _all_folds[-600:]:
+            _rs = list(_f.get("rows") or [])
+            _nf = dict(_f)
+            _nf["rows_total"] = len(_rs)
+            if len(_rs) > _CAP:
+                _nf["rows"] = _rs[:_CAP]
+                _nf["rows_truncated"] = len(_rs) - _CAP
+            _folds_out.append(_nf)
         _resp: LogResponse = {
             "lines_count": len(d["lines"]),
-            "folds": _all_folds[-600:],
+            "folds": _folds_out,
             "stats": d["stats"],
             "folds_total": len(_all_folds),
             "folds_truncated": max(0, len(_all_folds) - 600),
@@ -2395,13 +2446,6 @@ def api(path, q):
         # 41943 行**，一次性进 DOM 会卡死浏览器。生产当前最大组 628 行。
         # 只截断**展示**，不丢数据：完整内容仍在 watch.log 里，
         # 且 rows_total 保留了真实条数。
-        _CAP = 300
-        for _f in _resp["folds"]:
-            _rs = _f.get("rows") or []
-            _f["rows_total"] = len(_rs)
-            if len(_rs) > _CAP:
-                _f["rows"] = _rs[:_CAP]
-                _f["rows_truncated"] = len(_rs) - _CAP
         return _resp
     if path == "/api/launchd":
         return {"jobs": list(launchd_info().values()),
