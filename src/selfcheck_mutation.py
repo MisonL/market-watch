@@ -2123,11 +2123,17 @@ MUTANTS = [
     # clist 是 hot.py（热点候选池）与 alert.py（板块数据）的**唯一来源**。
     # 本段合法地**不打 ❌**（缺热点池非致命），但**必须**计入未验证 ——
     # 故本变异体靠 runner 的第三种判据（基线差：新增未验证段）抓住。
+    # ⚠️ 2026-12-18：`clist_available` 改为免费接口优先（`with_source`
+    # 参数 + 免费分支），注入点同步：把**免费分支的命中返回**也改成 False，
+    # 让"免费接口有数据"也被判成不可用 —— 探测应退回"报未验证"的分支。
     ("clist-unavailable",
      "marketlib.py",
-     'def clist_available():\n    """探测 clist 是否可用。与 clist() 一致，含主机故障转移。"""',
-     'def clist_available():\n    """探测 clist 是否可用。与 clist() 一致，含主机故障转移。"""\n'
-     '    return False',
+     '            _fr, _ = _em_free_rows("m:90+t:2")\n'
+     '            if _fr:\n'
+     '                return (True, "free") if with_source else True',
+     '            _fr, _ = _em_free_rows("m:90+t:2")\n'
+     '            if _fr:\n'
+     '                return (False, "") if with_source else False  # 注入：免费命中也判不可用',
      "clist 探不通（非配额）→ [板块列表] 应记为未验证，不得报「全部已验证」"),
 
     # --- [AI 通道] 冒烟返回空 stdout（该段应报 AI 空输出并带出 stderr）---

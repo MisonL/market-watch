@@ -7855,14 +7855,31 @@ def sector_rows(fs, budget_s=None, max_pn=8, fill=True, fill_order=None):
     return (rows, total, complete)
 
 
-def clist_available():
-    """探测 clist 是否可用。与 clist() 一致，含主机故障转移。"""
+def clist_available(with_source=False):
+    """探测板块列表是否可用。与 `clist()` 同源：**免费接口优先**，再回退
+    云端（含主机故障转移）。返回 bool；`with_source=True` 返回
+    `(ok, source)`，source ∈ {"free", "clist", ""}。
+
+    ⚠️ 2026-12-18：原实现只探测 push2 云端，而生产容器里 push2*.eastmoney.com
+    被出口策略挡死（`code=000`），板块列表**实际走的是免费接口**（495/495）——
+    探测与生产路径脱节，自检 22:11 那轮因此多出一条
+    「clist 不可用 —— 本项本轮未验证」（`unverified` 1→2）。探测必须
+    与 `clist()` 一样先看免费源：否则"能取到板块列表"这一事实被
+    报成"未验证"，且每次探测还要在挡死的主机上白等 ~30s。
+    """
+    if (os.environ.get("MW_FREE_SECTORS") or "1") != "0":
+        try:
+            _fr, _ = _em_free_rows("m:90+t:2")
+            if _fr:
+                return (True, "free") if with_source else True
+        except Exception:
+            pass
     for host in _https_hosts():
         d = cj(f"{host}/clist/get?pn=1&pz=1&po=1&np=1&fltt=2&invt=2"
                f"&fid=f3&fs=m:90+t:2&fields=f12&ut={UT}")
         if _has_data(d, "diff"):
-            return True
-    return False
+            return (True, "clist") if with_source else True
+    return (False, "") if with_source else False
 
 def news_ths(limit=20, within_min=240):
     """同花顺 7x24 快讯（第二备用源，2026-12-17 加）。

@@ -4366,12 +4366,14 @@ def _main(ok_all):
     # 4) 板块（clist）
     print("\n[板块列表]")
     try:
-        ok = M.clist_available()
+        ok, _csrc = M.clist_available(with_source=True)
         # 同上：clist_available() 也走 cj()，配额耗尽时必然 False。
         # ⚠️ 两条**不可用**分支都要计入 `_unverified`（不只是配额那条）——
         # 「探不到」= 本项没验证成，绝不能让总体报「全部已验证」。
         if ok:
-            print("  ✅ clist 可用")
+            print("  ✅ 板块列表可用"
+                  + ("（data.eastmoney.com 免费接口）" if _csrc == "free"
+                     else "（云端 clist）"))
         elif M.RL.exhausted():
             _unverified[0] += 1
             print(f"  ⚠️  clist 不可用 —— 日配额已耗尽"

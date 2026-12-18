@@ -12,7 +12,9 @@ analyze/collect 没挂处理器 → 默认立即终止 → 写的 `end` 记录�
 （11:33 那次让自检把 11:30 槽位判成漏投，排查只能靠"start 有了 end 没有"
 人肉反推）。
 
-## 钉死的判据
+## 判据（超时给到 30s：全量跑时 4 份并发 + 满载 CPU，平时 4ms 就退出的
+收尾会被锁竞争 + 调度饿拉长；实测满载下 15s 会误报）
+
 
 1. `runlog.STATUS` 含 `terminated`（`is_status` 认它；不然 `_coerce_status`
    会收敛成 error，等于没加）
@@ -92,10 +94,10 @@ if "READY" not in _line:
                      f"stderr={_p.stderr.read()[-300:]!r}）")
 _p.send_signal(signal.SIGTERM)
 try:
-    _p.wait(timeout=15)
+    _p.wait(timeout=30)
 except subprocess.TimeoutExpired:
     _p.kill()
-    raise SystemExit("FAIL: ② analyze 收到 SIGTERM 后 15s 没退出")
+    raise SystemExit("FAIL: ② analyze 收到 SIGTERM 后 30s 没退出")
 check(_p.returncode != 0,
       f"② 被信号杀死的退出码应非 0，实得 {_p.returncode}")
 _rows = _runs(_SB)
@@ -134,10 +136,10 @@ if "READY" not in _line2:
                      f"stderr={_p2.stderr.read()[-300:]!r}）")
 _p2.send_signal(signal.SIGTERM)
 try:
-    _p2.wait(timeout=15)
+    _p2.wait(timeout=30)
 except subprocess.TimeoutExpired:
     _p2.kill()
-    raise SystemExit("FAIL: ③ collect 收到 SIGTERM 后 15s 没退出")
+    raise SystemExit("FAIL: ③ collect 收到 SIGTERM 后 30s 没退出")
 _rows2 = _runs(_SB2)
 _ends2 = [r for r in _rows2 if r.get("script") == "collect"
           and r.get("phase") == "end" and r.get("status") == "terminated"]
@@ -173,6 +175,7 @@ _p3 = subprocess.Popen(
     [sys.executable, "-B", "-c", _CODE3.format(src=_SRC, sb=_SB3)],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     cwd=_ROOT)
+_START3 = time.time()
 _line3 = _p3.stdout.readline()
 if "READY" not in _line3:
     _p3.kill()
@@ -180,10 +183,12 @@ if "READY" not in _line3:
                      f"stderr={_p3.stderr.read()[-300:]!r}）")
 _p3.send_signal(signal.SIGTERM)
 try:
-    _p3.wait(timeout=15)
+    _p3.wait(timeout=30)
 except subprocess.TimeoutExpired:
+    _diag = (f"READY 用时 {time.time() - _START3 - 2:.1f}s; "
+             f"stderr 尾部 {_p3.stderr.read()[-300:]!r}")
     _p3.kill()
-    raise SystemExit("FAIL: ④ analyze 收到 SIGTERM 后 15s 没退出")
+    raise SystemExit("FAIL: ④ analyze 收到 SIGTERM 后 30s 没退出 —— " + _diag)
 _rows3 = _runs(_SB3)
 _ends3 = [r for r in _rows3 if r.get("phase") == "end"]
 _terms3 = [r for r in _ends3 if r.get("status") == "terminated"]
