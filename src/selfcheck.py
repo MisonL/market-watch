@@ -1961,6 +1961,161 @@ def _rm_probe(*paths):
                 pass
 
 
+def _probe_shape_502(M):
+    """[JSON 形状契约] 的行为探针：把 502 页喂进 cj()，返回问题清单。
+
+    判据：cj() 对 502 页必须返回 None（不能当数据），且 `_mark_dead` 要留痕。
+    返回问题字符串列表，空 = 通过。
+
+    隔离（2026-12-19 P1）：探针走的是**真实** cj()/兜底链，而这条链会写
+    三份**生产**云端兜底状态 ——
+      · `keenable_usage.json`：进入 keenable_get 先扣一次当日额度
+      · `keenable_fail.json`：失败 -> `_kc_fail_bump` 武装最长 900s 冷却
+      · `fallback_stats.json`：`_fb_stat` 记一条 "keenable fail"
+    `[实测]` 2026-12-19 生产容器：`keenable_usage.json` 当日 3/3 次"用量"
+    正好等于 3 轮自检（00:38/08:30/10:43），`keenable_fail.json` n=11（连续
+    失败计数被每轮自检 +1、冷却封顶 900s），`fallback_stats.json` 的
+    "keenable fail" 全是探针写的。后果：每轮自检后 keenable 第三级兜底被
+    按停 15 分钟，且"云端兜底健康度"是假数字。
+    所以：三个云端入口（proxy_get/firecrawl_get/keenable_get）**全部桩掉**，
+    再把三份云端状态常量重定向到 `_sc_shape*` 探针文件（双保险）。
+    """
+    _bad = []
+    import subprocess as _sp2
+
+    class _Fake:
+        returncode = 0
+        stderr = ""
+        stdout = "502"
+
+    _orig_run = _sp2.run
+    _orig_log = M.log
+    _orig_px = M.proxy_get
+    _orig_fc = M.firecrawl_get
+    _orig_kg = M.keenable_get
+    _orig_rate = M.RL.RATE_FILE
+    _orig_hf = M.RL._HOST_FAIL_FILE
+    _orig_dead = M.DEAD_HOST_FILE
+    _orig_perm = M._PERM_DEAD_LOG_FILE
+    _orig_cnt, _orig_sync = M.RL.count, M.RL._synced
+    _probe_rate = os.path.join(CACHE_DIR, "_sc_shape_rate.json")
+    _probe_hf = os.path.join(CACHE_DIR, "_sc_shape_hf.json")
+    _probe_dead = os.path.join(CACHE_DIR, "_sc_shape_dead.json")
+    _probe_perm = os.path.join(CACHE_DIR, "_sc_shape_perm.json")
+    _probe_fb, _restore_fb = _redirect(M, "_FB_STATS_FILE", "shapefb")
+    _probe_kcf, _restore_kcf = _redirect(M, "_KC_FAIL_FILE", "shapekcf")
+    _probe_kcu, _restore_kcu = _redirect(M, "_KC_USAGE_FILE", "shapekcu")
+    _dead_logged = [None]
+    _n_fake = [0]
+    try:
+        # 抓「主机判死」那条日志：桩掉 log，只收 markdead 种类的
+        M.log = lambda msg, lvl="INFO", *a, **k: (
+            _dead_logged.__setitem__(0, msg)
+            if "主机判死" in str(msg) else None)
+        _sp2.run = lambda *a, **k: (_n_fake.__setitem__(0, _n_fake[0] + 1),
+                                    _Fake())[1]
+        # 三条云端入口全部桩掉：探针喂的是假 502 页，任何一级没桩都会让
+        # 假失败走进真实的额度/冷却/统计记账（见 docstring）。
+        M.proxy_get = lambda *a, **k: None
+        M.firecrawl_get = lambda *a, **k: None
+        M.keenable_get = lambda *a, **k: None
+        # 隔离副作用：配额（rate.json）/主机失败计数（host_fail.json）/
+        # 死亡戳（dead_hosts.json）/永久封锁日志（perm_dead_warn.json）
+        M.RL.RATE_FILE = _probe_rate
+        M.RL._HOST_FAIL_FILE = _probe_hf
+        M.DEAD_HOST_FILE = _probe_dead
+        M._PERM_DEAD_LOG_FILE = _probe_perm
+        M.RL.count = M.RL._synced = 0        # 保证配额不挡
+        _r502 = M.cj("https://shape-test.example/x", retries=1, timeout=1)
+    finally:
+        _sp2.run = _orig_run
+        M.proxy_get = _orig_px
+        M.firecrawl_get = _orig_fc
+        M.keenable_get = _orig_kg
+        M.log = _orig_log
+        M.RL.RATE_FILE = _orig_rate
+        M.RL._HOST_FAIL_FILE = _orig_hf
+        M.DEAD_HOST_FILE = _orig_dead
+        M._PERM_DEAD_LOG_FILE = _orig_perm
+        M.RL.count, M.RL._synced = _orig_cnt, _orig_sync
+        # `_rm_probe` 统一负责"主文件 + .lock 侧车"（2026-10-08）。
+        _rm_probe(_probe_rate, _probe_hf, _probe_dead, _probe_perm)
+        _restore_fb()
+        _restore_kcf()
+        _restore_kcu()
+    # 先证"探针真的跑了" —— 否则下面无论判什么都可能假绿。
+    if _n_fake[0] == 0:
+        _bad.append("502 探针未真正执行（subprocess.run 调用 0 次）"
+                    "—— 本项零覆盖，不是通过")
+    elif _r502 is not None and _r502 is not M.RATE_LIMITED:
+        _bad.append(f"cj() 对 502 页仍返回 {type(_r502).__name__}"
+                    f"（应为 None）—— 错误页会被当成取数成功")
+    if _n_fake[0] > 0 and not _dead_logged[0]:
+        _bad.append("_mark_dead 未留痕 —— 主机被判死却没有任何日志，"
+                    "事后无法回放「哪台、什么时候、为什么死」")
+    return _bad
+
+
+def _probe_cooldown(M):
+    """[跨进程冷却] 的行为探针：写一次冷却 -> 读回 -> 冷却期内不得发包。
+
+    返回问题清单（空 = 通过）。
+    隔离（2026-12-19 P1）：`_fc_fail_set` 除了写冷却文件，还会经 `_fb_stat`
+    给生产 `fallback_stats.json` 记一条 "firecrawl fail" —— 不重定向
+    `_FB_STATS_FILE` 的话每轮自检都往统计里写假失败（"云端兜底健康度"里
+    `[实测]` 12-19 firecrawl fail=6、其中含每轮 1 条来自本探针）。
+    """
+    _cd = []
+    if not hasattr(M, "_fc_fail_get") or not hasattr(M, "_fc_fail_set"):
+        return ["marketlib 缺少 _fc_fail_get/_fc_fail_set（冷却未落盘）"]
+    import ast as _astcd
+    _mb3 = open(os.path.join(SRC, "marketlib.py"), encoding="utf-8").read()
+    _t3 = _astcd.parse(_mb3)
+    _uses_file = False
+    for _n in _astcd.walk(_t3):
+        if (isinstance(_n, _astcd.FunctionDef)
+                and _n.name in ("_fc_fail_get", "_fc_fail_set")):
+            _seg = _astcd.get_source_segment(_mb3, _n) or ""
+            if "_FC_FAIL_FILE" in _seg:
+                _uses_file = True
+    if not _uses_file:
+        _cd.append("_fc_fail_get/_fc_fail_set 未读写落盘文件（跨进程失效）")
+    # 行为：真的写一次再读回来
+    _probe = os.path.join(CACHE_DIR, "_selfcheck_fc_probe.json")
+    _saved = M._FC_FAIL_FILE
+    _probe_stats = os.path.join(CACHE_DIR, "_selfcheck_fc_stats_probe.json")
+    _saved_stats = M._FB_STATS_FILE
+    try:
+        M._FC_FAIL_FILE = _probe
+        M._FB_STATS_FILE = _probe_stats
+        M._fc_fail_set(time.time() + 12345)
+        _back = M._fc_fail_get()
+        if abs(_back - (time.time() + 12345)) > 60:
+            _cd.append(f"冷却写读不一致（写 {time.time()+12345:.0f} 读 {_back:.0f}）")
+        if not os.path.exists(_probe):
+            _cd.append("冷却未真正落盘（文件不存在）")
+        # 光测"写读一致"**不够** —— 必须测行为：冷却期内调用 firecrawl_get
+        # 不应发起任何子进程（subprocess.run 调用次数必须是 0）。
+        _n_run = [0]
+        _orig_r2 = _subprocess.run
+        try:
+            def _cnt_run(*a, **k):
+                _n_run[0] += 1
+                raise OSError("不该被调用")
+            _subprocess.run = _cnt_run
+            M.firecrawl_get("https://cooling-test.example/x", timeout=1)
+        finally:
+            _subprocess.run = _orig_r2
+        if _n_run[0] != 0:
+            _cd.append(f"冷却期内仍发起了 {_n_run[0]} 次 firecrawl 调用"
+                       f"（冷却未真正生效）")
+    finally:
+        M._FC_FAIL_FILE = _saved
+        M._FB_STATS_FILE = _saved_stats
+        _rm_probe(_probe, _probe_stats)
+    return _cd
+
+
 #: 只可能来自探针/夹具的主机名特征（2026-12-03）。
 #: `.example`/`.invalid` 是 RFC 2606 保留 TLD，`127.0.0.1` 是本机回环，
 #: `shape-test` 是 [响应形状鲁棒性] 探针的专用主机前缀。
@@ -3392,7 +3547,7 @@ def _main(ok_all):
         # (1) 源码级：四处解析点必须带 isinstance(...dict)
         _mb2 = open(os.path.join(SRC, "marketlib.py"), encoding="utf-8").read()
         _t2 = _astfb.parse(_mb2)
-        for _fn in ("proxy_json", "firecrawl_json", "cj"):
+        for _fn in ("proxy_json", "firecrawl_json", "keenable_json", "cj"):
             for _n in _astfb.walk(_t2):
                 if isinstance(_n, _astfb.FunctionDef) and _n.name == _fn:
                     _src_seg = _astfb.get_source_segment(_mb2, _n) or ""
@@ -3421,90 +3576,9 @@ def _main(ok_all):
         #      配额耗尽是常态，等于这个检查项在那些天**完全不设防**。
         #      修法：探针期间把 RATE_FILE 指到临时文件并重置内存计数，
         #      保证一定走到解析路径；再断言 `_Fake` 确实被调用过。
-        _st = {}
-        for _k in ("subprocess.run",):
-            pass
-        import subprocess as _sp2
-        class _Fake:
-            returncode = 0
-            stderr = ""
-            stdout = "502"
-        _orig_run = _sp2.run
-        _orig_px = M.proxy_get
-        _orig_fc = M.firecrawl_get
-        _orig_rate = M.RL.RATE_FILE
-        _orig_hf = M.RL._HOST_FAIL_FILE
-        _orig_dead = M.DEAD_HOST_FILE
-        # `_mark_dead` 现在会经 `_daily_log_once` 打一行「主机判死」（2026-10-21），
-        # 而那会写 `_PERM_DEAD_LOG_FILE` —— 不隔离就会把
-        # `shape-test.example` 这个**根本不存在的主机**记进生产去重表，
-        # 且在 watch.log 里留一行假日志（`[自检对生产状态的副作用]` 会抓到）。
-        _orig_perm = M._PERM_DEAD_LOG_FILE
-        _orig_cnt, _orig_sync = M.RL.count, M.RL._synced
-        _probe_rate = os.path.join(CACHE_DIR, "_sc_shape_rate.json")
-        _probe_hf = os.path.join(CACHE_DIR, "_sc_shape_hf.json")
-        _probe_dead = os.path.join(CACHE_DIR, "_sc_shape_dead.json")
-        _probe_perm = os.path.join(CACHE_DIR, "_sc_shape_perm.json")
-        _dead_logged = [None]
-        _n_fake = [0]
-        try:
-            # 抓「主机判死」那条日志：桩掉 log，只收 markdead 种类的
-            _orig_log = M.log
-            M.log = lambda msg, lvl="INFO", *a, **k: (
-                _dead_logged.__setitem__(0, msg)
-                if "主机判死" in str(msg) else None)
-            _sp2.run = lambda *a, **k: (_n_fake.__setitem__(0, _n_fake[0] + 1),
-                                        _Fake())[1]
-            M.proxy_get = lambda *a, **k: None
-            M.firecrawl_get = lambda *a, **k: None
-            # 隔离三处副作用：探针绝不写生产
-            #   ① 配额（RL._reserve 会写 rate.json）
-            #   ② 主机失败计数（RL.fail 会写 host_fail.json）
-            #   ③ 主机死亡戳（cj() 失败时 _mark_dead 写 dead_hosts.json）
-            # ③ 是**第二次跑才暴露的**：首跑把 shape-test.example 标死后，
-            # 第二次 cj() 在 `_host_dead` 早退处直接返回，subprocess.run
-            # 调用 0 次 —— 被下面的零覆盖断言抓个正着。
-            # 生产里 TTL(1800s) < 自检间隔(86400s) 所以只污染一次，
-            # 但沙箱连跑、或将来改成更短间隔，就会静默退化成假绿。
-            M.RL.RATE_FILE = _probe_rate
-            M.RL._HOST_FAIL_FILE = _probe_hf
-            M.DEAD_HOST_FILE = _probe_dead
-            M._PERM_DEAD_LOG_FILE = _probe_perm
-            M.RL.count = M.RL._synced = 0        # 保证配额不挡
-            _r502 = M.cj("https://shape-test.example/x", retries=1, timeout=1)
-        finally:
-            _sp2.run = _orig_run
-            M.proxy_get = _orig_px
-            M.firecrawl_get = _orig_fc
-            M.log = _orig_log
-            M.RL.RATE_FILE = _orig_rate
-            M.RL._HOST_FAIL_FILE = _orig_hf
-            M.DEAD_HOST_FILE = _orig_dead
-            M._PERM_DEAD_LOG_FILE = _orig_perm
-            M.RL.count, M.RL._synced = _orig_cnt, _orig_sync
-            # ⚠️ 必须连 `.lock` 一起删 —— `RateLimiter._reserve()` 用
-            # `open(RATE_FILE + ".lock", "a")` 建锁文件，而它**不会被**
-            # 只删主文件的 `os.remove` 覆盖（名字多一个后缀）。
-            # `[实测]` 2026-10-03：生产 `cache/` 里躺着一个 0 字节的
-            # `_sc_shape_rate.json.lock`（mtime 10-01 18:13）——
-            # 自检每天跑一次，这个残留已经存在两天没人发现。
-            # `_rm_probe` 统一负责"主文件 + .lock 侧车"（2026-10-08）。
-            _rm_probe(_probe_rate, _probe_hf, _probe_dead, _probe_perm)
-        # ⚠️ 先证"探针真的跑了" —— 否则下面无论判什么都可能假绿。
-        # `_Fake` 没被调用 = 502 页没喂进去 = 本项没测到任何东西。
-        if _n_fake[0] == 0:
-            _shape.append("502 探针未真正执行（subprocess.run 调用 0 次）"
-                          "—— 本项零覆盖，不是通过")
-        elif _r502 is not None and _r502 is not M.RATE_LIMITED:
-            _shape.append(f"cj() 对 502 页仍返回 {type(_r502).__name__}"
-                          f"（应为 None）—— 错误页会被当成取数成功")
-        # 判死必须留痕（2026-10-21）：`_mark_dead` 此前是**静默**的，
-        # 15:36 两台 EM 主机被判死时 watch.log 一条记录都没有，
-        # 只能靠 dead_hosts.json 的 mtime 反推。这里复用上面那次
-        # 必然失败的真实 cj()（它走完重试后会调 _mark_dead）。
-        if _n_fake[0] > 0 and not _dead_logged[0]:
-            _shape.append("_mark_dead 未留痕 —— 主机被判死却没有任何日志，"
-                          "事后无法回放「哪台、什么时候、为什么死」")
+        # 行为级探针（隔离与断言都在 `_probe_shape_502` 里，见其 docstring：
+        # 假 502 页不许写生产云端额度/冷却/统计）。
+        _shape.extend(_probe_shape_502(M))
         if _shape:
             for _x in _shape:
                 print(f"  ❌ {_x}")
@@ -3526,53 +3600,7 @@ def _main(ok_all):
         # 判据 = **行为测试**：调两次 _fc_fail_set/get，中间夹一次真实读取，
         # 且必须落在**文件**上（进程内变量在同一个进程里也能"通过"，
         # 所以必须断言落盘文件真的存在）。
-        _cd = []
-        if not hasattr(M, "_fc_fail_get") or not hasattr(M, "_fc_fail_set"):
-            _cd.append("marketlib 缺少 _fc_fail_get/_fc_fail_set（冷却未落盘）")
-        else:
-            _mb3 = open(os.path.join(SRC, "marketlib.py"), encoding="utf-8").read()
-            _t3 = _astfb.parse(_mb3)
-            _uses_file = False
-            for _n in _astfb.walk(_t3):
-                if isinstance(_n, _astfb.FunctionDef) and _n.name in ("_fc_fail_get", "_fc_fail_set"):
-                    _seg = _astfb.get_source_segment(_mb3, _n) or ""
-                    if "_FC_FAIL_FILE" in _seg:
-                        _uses_file = True
-            if not _uses_file:
-                _cd.append("_fc_fail_get/_fc_fail_set 未读写落盘文件（跨进程失效）")
-            # 行为：真的写一次再读回来
-            _probe = os.path.join(CACHE_DIR, "_selfcheck_fc_probe.json")
-            _saved = M._FC_FAIL_FILE
-            try:
-                M._FC_FAIL_FILE = _probe
-                M._fc_fail_set(time.time() + 12345)
-                _back = M._fc_fail_get()
-                if abs(_back - (time.time() + 12345)) > 60:
-                    _cd.append(f"冷却写读不一致（写 {time.time()+12345:.0f} 读 {_back:.0f}）")
-                if not os.path.exists(_probe):
-                    _cd.append("冷却未真正落盘（文件不存在）")
-                # ⚠️ 光测"写读一致"**不够** —— `[实测]` 反向测试：
-                # 把 `if time.time() < _fc_fail_get():` 改成 `if False:`，
-                # 冷却永不生效，但写读仍然一致，本项照样 ✅。
-                # 必须测**行为**：冷却期内调用 firecrawl_get，不应发起任何
-                # 子进程（subprocess.run 调用次数必须是 0）。
-                # 这一条才是"冷却真的挡住了调用"的证据。
-                _n_run = [0]
-                _orig_r2 = _sp2.run
-                try:
-                    def _cnt_run(*a, **k):
-                        _n_run[0] += 1
-                        raise OSError("不该被调用")
-                    _sp2.run = _cnt_run
-                    M.firecrawl_get("https://cooling-test.example/x", timeout=1)
-                finally:
-                    _sp2.run = _orig_r2
-                if _n_run[0] != 0:
-                    _cd.append(f"冷却期内仍发起了 {_n_run[0]} 次 firecrawl 调用"
-                               f"（冷却未真正生效）")
-            finally:
-                M._FC_FAIL_FILE = _saved
-                _rm_probe(_probe)
+        _cd = _probe_cooldown(M)
         if _cd:
             for _x in _cd:
                 print(f"  ❌ {_x}")
@@ -22566,6 +22594,18 @@ def _main(ok_all):
                 # 假快照会覆盖生产 pending.json（2026-12-03 Codex P1）。
                 ("collect.OUT",
                  (("assign", "_C5.OUT = _out5"),)),
+                # ⚠️ 云端兜底的**生产状态**（2026-12-19 P1）：探针走真实兜底链
+                # 时会把假失败写进去 —— `_fb_stat` 记 "firecrawl/keenable fail"、
+                # `_kc_fail_bump` 武装最长 900s 的真实冷却并扣当日额度
+                # （keenable_usage.json）。两处消费点都要重定向：
+                #   · `[JSON 形状契约]` 三份全隔离（`_redirect`）
+                #   · `[跨进程冷却]` 的 `_fc_fail_set` 会经 `_fb_stat` 记一条
+                #     firecrawl fail → 直接赋值重定向 `_FB_STATS_FILE`
+                ("_FB_STATS_FILE",
+                 (("redirect", "_FB_STATS_FILE"),
+                  ("assign", "M._FB_STATS_FILE = _probe_stats"))),
+                ("_KC_FAIL_FILE", (("redirect", "_KC_FAIL_FILE"),)),
+                ("_KC_USAGE_FILE", (("redirect", "_KC_USAGE_FILE"),)),
         ):
             if _assigns is None:
                 break
@@ -22587,6 +22627,24 @@ def _main(ok_all):
                 _bad_sc.append(f"{_const} 的探针没有重定向到临时文件"
                                f"（AST 里找不到 {'、'.join(_missing)}）"
                                f"—— 会原地改生产文件，且还原分支一漏就留下污染")
+        # ①d 云端兜底**入口**必须在自检探针里被桩掉（2026-12-19 P1）。
+        # `[JSON 形状契约]` 喂的是假 502 页，原先只桩了 proxy_get/firecrawl_get
+        # —— 第三级 keenable_get 没桩 → 假页真的走进 keenable 的失败记账：
+        # 扣当日额度、武装 900s 冷却、往生产 fallback_stats 写假 fail。
+        # `[实测]` 12-19 生产容器：`keenable_usage.json` 的 3/3 次"用量"全来自
+        # 3 轮自检，`keenable_fail.json` n=11（冷却封顶 900s＝每轮自检后 keenable
+        # 第三级兜底被按停 15 分钟），`fallback_stats.json` 的 keenable fail 全是假。
+        # AST 归一后 lambda 赋值的 RHS 是 "?"，故锚 `M.<getter> = ?`。
+        if _assigns is not None:
+            for _fn0, _pat0 in (("proxy", "M.proxy_get = ?"),
+                                ("firecrawl", "M.firecrawl_get = ?"),
+                                ("keenable", "M.keenable_get = ?")):
+                if _pat0 not in _assigns:
+                    _bad_sc.append(
+                        f"云端兜底通道 {_fn0} 在自检探针里没被桩掉"
+                        f"（AST 里找不到 `{_pat0}`）—— 探针造的假失败会走"
+                        f"真实通道记账：扣 keenable 当日额度、武装真实冷却、"
+                        f"写假 fail 进 fallback_stats")
         # ①b 函数级"必须挂隔离"锚：`_isolate_run_deps()` 里必须有
         #    `_isolate_dcache()` 调用（2026-10-30 补，R36 实测的真漏网）。
         #
@@ -22694,6 +22752,11 @@ def _main(ok_all):
             # （见该项的 finally），这里再加一道**跑完后必须指回生产**的
             # 兜底断言 —— 只改探针不加断言，将来新探针同样会漏。
             "_AI_FAIL_FILE": _Msc._AI_FAIL_FILE,
+            # 云端兜底三份生产状态（2026-12-19 P1）：探针跑完后必须指回生产，
+            # 否则后续检查项/面板读到的都是探针里的假数据。
+            "_FB_STATS_FILE": _Msc._FB_STATS_FILE,
+            "_KC_FAIL_FILE": _Msc._KC_FAIL_FILE,
+            "_KC_USAGE_FILE": _Msc._KC_USAGE_FILE,
         }
         _const_want = {
             "M.PENDING": p_state("pending.json"),
@@ -22709,6 +22772,9 @@ def _main(ok_all):
             "collect.FEED_HEALTH": p_state("feed_health.json"),
             "collect.OUT": p_state("pending.json"),
             "_AI_FAIL_FILE": p_cache("ai_fail.json"),
+            "_FB_STATS_FILE": p_cache("fallback_stats.json"),
+            "_KC_FAIL_FILE": p_cache("keenable_fail.json"),
+            "_KC_USAGE_FILE": p_cache("keenable_usage.json"),
         }
         for _cn, _cv in _const_now.items():
             if _cv != _const_want[_cn]:
