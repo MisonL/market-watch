@@ -6,6 +6,34 @@
 
 ### Fixed
 
+- **自检探针不再污染云端兜底的生产状态**（2026-12-19）：`[JSON 形状契约]`
+  的 502 探针只桩了 `proxy_get`/`firecrawl_get`，漏桩第三级 `keenable_get`
+  —— 假 502 页于是走进 keenable 的真实失败记账：`_kc_usage_take()` 扣当日
+  额度、`_kc_fail_bump()` 武装最长 900s 冷却、`_fb_stat()` 写一条假失败；
+  `[跨进程冷却]` 的探针调 `_fc_fail_set()` 时也没管它内部的
+  `_fb_stat("firecrawl", False)`。`[实测]` 12-19 生产容器：
+  `keenable_usage.json` 当日 3/3 次"用量"正好等于 3 轮自检（生产取数一次都没
+  调用 keenable），`keenable_fail.json` n=11 / `until`=now+900s（**每轮自检后
+  keenable 第三级兜底被按停 15 分钟**），`fallback_stats.json` 里 keenable
+  fail=4、firecrawl fail=6 全是探针写的假数 —— 面板与自检末尾那行
+  「云端兜底（今日）」显示的健康度因此不可信。两个探针抽成模块级
+  `_probe_shape_502()` / `_probe_cooldown()`（可被回归直接驱动）：三条云端
+  入口全桩 + `_FB_STATS_FILE`/`_KC_FAIL_FILE`/`_KC_USAGE_FILE` 重定向到探针
+  文件；`[自检对生产状态的副作用]` 增加这三份状态的静态锚与"跑完必须指回
+  生产"的动态对账，并新增"云端兜底入口必须被桩掉"的 AST 锚（13 → 16 类）；
+  `[数据源]` 的源码级形状检查补上 `keenable_json`。新回归
+  `tests/test_selfcheck_cloud_probe_isolation.py`。
+- **AI 层镜像的 claude-code 安装不再产出"看起来成功"的坏层**（2026-12-19）：
+  原生二进制来自**可选依赖** `@anthropic-ai/claude-code-linux-x64`
+  （unpackedSize 420MB），npm 对可选依赖的下载失败是**静默跳过**的 ——
+  `npm i -g` 照样报 "added 63 packages"、postinstall 也不报错
+  （`install.cjs` 里 `FAIL_ON_MISSING_NATIVE=false`），直到最后一层
+  `claude --version` 才炸，而坏层已被 BuildKit 缓存，后续 9 次重试全部复用
+  同一坏层、零进展。现在 `Dockerfile.ai` 显式放大
+  `--fetch-retries/--fetch-retry-maxtimeout/--fetch-timeout`，装完**就地**验
+  `claude --version`，不通过就 `npm rm -g` 重装（最多 3 轮），3 轮全败即
+  exit 1。
+
 - **面板对"被信号杀掉的轮次"的归因不再退化成"没执行"**（2026-12-19）：
   新增 `runlog` 状态 `terminated`（进程被 SIGTERM 杀掉后补写的收尾记录）后，
   面板槽位表按 `analyze` 的 start/end **计数差**判孤儿轮次，那条 terminated

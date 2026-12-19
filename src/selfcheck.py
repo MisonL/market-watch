@@ -1581,6 +1581,18 @@ def _snap_stubs():
                                     # 2026-12-03：[取数全局上限] 的兜底探针
                                     # 桩掉它，防真实云端调用/写生产用量。
                                     "keenable_json",
+                                    # ⚠️ 2026-12-19（P1）：[JSON 形状契约] 的
+                                    # 502 探针补桩 keenable_get（原先漏桩 →
+                                    # 假 502 页走进 keenable 失败记账：扣当日
+                                    # 额度、武装 900s 冷却、写假 fail）；
+                                    # [跨进程冷却] 探针重定向 _FB_STATS_FILE
+                                    # （否则 _fc_fail_set 里的 _fb_stat 每轮
+                                    # 往生产 stats 记一条假 firecrawl 失败）。
+                                    # 桩了就必须进名单 — 本条由 [桩泄漏] 的
+                                    # AST 覆盖面扫描当场抓出（「2 个被桩符号
+                                    # 不在 _snap_stubs 名单里」）。
+                                    "keenable_get", "_FB_STATS_FILE",
+                                    "_KC_FAIL_FILE", "_KC_USAGE_FILE",
                                     "PENDING", "DCACHE_FILE", "DEAD_HOST_FILE",
                                     "_FC_FAIL_FILE", "_PERM_DEAD_LOG_FILE",
                                     "_LEVELS_NONE_FILE",
