@@ -28,7 +28,10 @@
   探针文件无残留、常量指回生产；
 · 探针本身仍非空转（`_probe_shape_502` 真调了 subprocess、返回空问题清单）；
 · 探针期间**不得真的进入**三个云端 getter（用例装 spy 验证）；
-· AST 接线：`_main` 真的调用这两个函数、`_probe_shape_502` 里有三条重定向。
+· 行为级绊线 `_cloud_state_guard()`：不看常量、只看结果 —— 生产那四份
+  云端状态文件在探针前后必须逐字节一致；故意写生产文件时绊线点名那个文件；
+· AST 接线：`_main` 真的调用这两个函数、`_probe_shape_502` 里有三条重定向、
+  两个探针函数体里都调了 `_cloud_state_guard()`。
 """
 import ast
 import json
@@ -154,6 +157,46 @@ check(M._FC_FAIL_FILE == os.path.join(_CACHE, "firecrawl_fail.json")
 for _attr, _v in _orig.items():
     setattr(M, _attr, _v)
 
+# 3b. 行为级绊线 `_cloud_state_guard()`：只看生产文件动没动
+_g0 = SC._cloud_state_guard()
+check(_g0.check() == [], f"生产文件未改动时绊线误报：{_g0.problems}")
+
+#   故意改一次生产 fallback_stats：绊线必须点名那个文件
+_sentinel = os.path.join(_CACHE, "fallback_stats.json")
+with open(_sentinel, "w", encoding="utf-8") as _f:
+    _f.write('{"day": "2026-12-19", "sentinel": 1}')
+_g1 = SC._cloud_state_guard()
+with open(M._FB_STATS_FILE, "w", encoding="utf-8") as _f:
+    _f.write('{"day": "2026-12-19", "sentinel": 1, "firecrawl": {"fail": 1}}')
+_probs = _g1.check()
+check(len(_probs) == 1 and "fallback_stats.json" in _probs[0],
+      f"绊线没抓到生产 fallback_stats 被改：{_probs}")
+
+#   种下生产哨兵后再跑两个探针：哨兵必须逐字节不变（这是"重定向清单漏了"
+#   也兜得住的那一层：不看常量，只看文件）
+for _n in _CLOUD_FILES:
+    try:
+        os.remove(os.path.join(_CACHE, _n))
+    except OSError:
+        pass
+with open(_sentinel, "w", encoding="utf-8") as _f:
+    _f.write('{"day": "2026-12-19", "firecrawl": {"fail": 0}}')
+with open(os.path.join(_CACHE, "keenable_usage.json"), "w",
+          encoding="utf-8") as _f:
+    _f.write('{"date": "2026-12-19", "n": 5}')
+_seed = _snap()
+_sh_probs = SC._probe_shape_502(M)
+_cd_probs = SC._probe_cooldown(M)
+check(_sh_probs == [] and _cd_probs == [],
+      f"有生产哨兵时探针报问题：{_sh_probs} / {_cd_probs}")
+check(_snap() == _seed,
+      f"探针改动了生产云端状态哨兵：{ {k: v[:80] for k, v in _snap().items()} }")
+for _n in _CLOUD_FILES:
+    try:
+        os.remove(os.path.join(_CACHE, _n))
+    except OSError:
+        pass
+
 # 4. AST 接线：`_main` 真的调用这两个函数（纯函数测试抓不到「没接线」）
 _src = open(os.path.join(_ROOT, "src", "selfcheck.py"), encoding="utf-8").read()
 _tree = ast.parse(_src)
@@ -180,5 +223,17 @@ _redir_in_shape = {_n.args[1].value for _n in ast.walk(_shape_fn)
                    and isinstance(_n.args[1], ast.Constant)}
 check({"_FB_STATS_FILE", "_KC_FAIL_FILE", "_KC_USAGE_FILE"} <= _redir_in_shape,
       f"形状探针缺少云端状态重定向：{_redir_in_shape}")
+_cooldown_fn = None
+for _n in _tree.body:
+    if isinstance(_n, ast.FunctionDef) and _n.name == "_probe_cooldown":
+        _cooldown_fn = _n
+check(_cooldown_fn is not None, "selfcheck 源码结构变了（没有 _probe_cooldown）")
+for _fn, _nm in ((_shape_fn, "_probe_shape_502"),
+                 (_cooldown_fn, "_probe_cooldown")):
+    _wired = any(isinstance(_n, ast.Call)
+                 and isinstance(_n.func, ast.Name)
+                 and _n.func.id == "_cloud_state_guard"
+                 for _n in ast.walk(_fn))
+    check(_wired, f"{_nm} 没挂 _cloud_state_guard()（行为级绊线断了）")
 
 print(f"ALL PASS ({_ok} 断言)")

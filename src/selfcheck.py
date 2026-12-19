@@ -1973,6 +1973,65 @@ def _rm_probe(*paths):
                 pass
 
 
+#: 云端兜底的**生产**状态文件（2026-12-19 P1 的行为级绊线用）。
+#: 这里存的是**文件名**，路径按 `p_cache()` 现算 —— 与 `marketlib` 里那些
+#: 常量当前指向哪儿**无关**：探针把常量重定向了，这里照样盯着生产那一份。
+_CLOUD_STATE_NAMES = ("fallback_stats.json", "keenable_fail.json",
+                      "keenable_usage.json", "firecrawl_fail.json")
+
+
+def _cloud_state_snapshot():
+    """生产云端状态文件的 (字节数, sha256) 快照；文件不存在记 None。"""
+    import hashlib as _hl_csg
+    _snap = {}
+    for _nm in _CLOUD_STATE_NAMES:
+        _pth = p_cache(_nm)
+        try:
+            with open(_pth, "rb") as _fh_csg:
+                _data = _fh_csg.read()
+            _snap[_nm] = (len(_data), _hl_csg.sha256(_data).hexdigest())
+        except OSError:
+            _snap[_nm] = None
+    return _snap
+
+
+def _cloud_state_guard():
+    """探针绊线：进出对比**生产**云端状态，动过就出问题清单。
+
+    为什么在"常量重定向 + 还原对账"之外还要这一层：那两层都是**手写清单**。
+    `[实测]` 2026-12-19 的 P1 就是清单短了一截 —— 形状探针只桩了
+    `proxy_get`/`firecrawl_get`，漏了 `keenable_get`，于是假 502 页真的走进
+    keenable 的额度/冷却/统计记账（生产 `keenable_usage.json` 当日 3/3 次
+    全来自自检、`keenable_fail.json` n=11 且冷却封顶 900s）。清单没写到的
+    那一份状态，**永远免检**。
+    本绊线不问"哪个常量、哪条调用链"写的，只看结果：探针跑前跑后，生产那
+    四份云端状态文件必须逐字节一致。将来新增一份云端状态，只要它还叫
+    `p_cache("<名字>")` 并加进 `_CLOUD_STATE_NAMES`，任何探针漏隔离都会当场
+    变红 —— 判据从"我记得列了哪些"变成"文件到底动没动"。
+
+    误报面：真实的 collect/watch 轮次可能在探针窗口内写这几份文件（并发）。
+    窗口是毫秒级（探针全桩、不发网络包），撞上的概率极低；真撞上了提示语会
+    点名是哪个文件、前后各是什么，读者一眼能分清"探针写的"还是"并发写的"。
+    """
+    class _CloudStateGuard:
+        def __init__(self):
+            self.before = _cloud_state_snapshot()
+            self.problems = []
+
+        def check(self):
+            _after = _cloud_state_snapshot()
+            for _nm in _CLOUD_STATE_NAMES:
+                if self.before.get(_nm) != _after.get(_nm):
+                    self.problems.append(
+                        f"探针改动了生产 {_nm}（{self.before.get(_nm)!r} → "
+                        f"{_after.get(_nm)!r}）—— 假数据已落进云端兜底"
+                        f"生产状态；若是并发的真实轮次写的，查 "
+                        f"state/cache/{_nm}")
+            return self.problems
+
+    return _CloudStateGuard()
+
+
 def _probe_shape_502(M):
     """[JSON 形状契约] 的行为探针：把 502 页喂进 cj()，返回问题清单。
 
@@ -1993,6 +2052,7 @@ def _probe_shape_502(M):
     再把三份云端状态常量重定向到 `_sc_shape*` 探针文件（双保险）。
     """
     _bad = []
+    _csg = _cloud_state_guard()      # 生产云端状态的绊线（见其 docstring）
     import subprocess as _sp2
 
     class _Fake:
@@ -2055,6 +2115,7 @@ def _probe_shape_502(M):
         _restore_fb()
         _restore_kcf()
         _restore_kcu()
+        _csg.check()                 # 还原之后再比对：绊线只关心生产文件
     # 先证"探针真的跑了" —— 否则下面无论判什么都可能假绿。
     if _n_fake[0] == 0:
         _bad.append("502 探针未真正执行（subprocess.run 调用 0 次）"
@@ -2065,6 +2126,7 @@ def _probe_shape_502(M):
     if _n_fake[0] > 0 and not _dead_logged[0]:
         _bad.append("_mark_dead 未留痕 —— 主机被判死却没有任何日志，"
                     "事后无法回放「哪台、什么时候、为什么死」")
+    _bad.extend(_csg.problems)
     return _bad
 
 
@@ -2080,6 +2142,7 @@ def _probe_cooldown(M):
     _cd = []
     if not hasattr(M, "_fc_fail_get") or not hasattr(M, "_fc_fail_set"):
         return ["marketlib 缺少 _fc_fail_get/_fc_fail_set（冷却未落盘）"]
+    _csg = _cloud_state_guard()      # 生产云端状态的绊线（见其 docstring）
     import ast as _astcd
     _mb3 = open(os.path.join(SRC, "marketlib.py"), encoding="utf-8").read()
     _t3 = _astcd.parse(_mb3)
@@ -2125,6 +2188,8 @@ def _probe_cooldown(M):
         M._FC_FAIL_FILE = _saved
         M._FB_STATS_FILE = _saved_stats
         _rm_probe(_probe, _probe_stats)
+    _csg.check()
+    _cd.extend(_csg.problems)
     return _cd
 
 
@@ -22657,6 +22722,46 @@ def _main(ok_all):
                         f"（AST 里找不到 `{_pat0}`）—— 探针造的假失败会走"
                         f"真实通道记账：扣 keenable 当日额度、武装真实冷却、"
                         f"写假 fail 进 fallback_stats")
+        # ①e 探针必须挂**行为级**云端状态绊线 `_cloud_state_guard()`
+        # （2026-12-19 P1 的补强）。上面 ①d/① 与动态对账表都是**手写清单**，
+        # 清单短一截 = 那一份生产状态永远免检（12-19 的 P1 就是这个形态：
+        # 漏桩 keenable_get，假 502 页扣真额度、武装真冷却、写假 fail）。
+        # 绊线不问"哪个常量写的"，只比对探针进出前后生产那四份云端状态文件
+        # 是否逐字节一致 —— 但**探针不挂它就没有这层结果校验**，所以这里
+        # 用 AST 锚住"两个探针函数体里都调了 _cloud_state_guard"。
+        # 判据走 AST（不用子串）：本项自己的注释里就写着这些名字，
+        # 子串匹配会恒命中（[[market-watch-selfcheck-false-green]]）。
+        if _assigns is not None:
+            try:
+                _csg_tree = _ast_sc.parse(_sc_src)
+                for _fn_csg in ("_probe_shape_502", "_probe_cooldown"):
+                    _node_csg = None
+                    for _nd in _ast_sc.walk(_csg_tree):
+                        if (isinstance(_nd, _ast_sc.FunctionDef)
+                                and _nd.name == _fn_csg):
+                            _node_csg = _nd
+                            break
+                    if _node_csg is None:
+                        _bad_sc.append(
+                            f"探针函数 {_fn_csg} 找不到了 —— 云端状态的"
+                            f"行为级绊线随之消失（本项零覆盖）")
+                        continue
+                    _has_csg = False
+                    for _nd in _ast_sc.walk(_node_csg):
+                        if (isinstance(_nd, _ast_sc.Call)
+                                and isinstance(_nd.func, _ast_sc.Name)
+                                and _nd.func.id == "_cloud_state_guard"):
+                            _has_csg = True
+                            break
+                    if not _has_csg:
+                        _bad_sc.append(
+                            f"探针 {_fn_csg} 没挂 _cloud_state_guard() —— "
+                            f"它有没有改动生产云端状态将无人可查"
+                            f"（重定向清单是手写的，漏一项就免检一项）")
+            except Exception as _e_csg:
+                _unverified[0] += 1
+                print(f"  ⚠️  无法校验探针的云状态绊线: "
+                      f"{type(_e_csg).__name__}: {_e_csg}（计入未验证）")
         # ①b 函数级"必须挂隔离"锚：`_isolate_run_deps()` 里必须有
         #    `_isolate_dcache()` 调用（2026-10-30 补，R36 实测的真漏网）。
         #

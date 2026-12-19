@@ -6,6 +6,18 @@
 
 ### Fixed
 
+- **自检探针加了「生产云状态零改动」行为绊线**（2026-12-19）：上一轮把两条
+  探针的泄漏逐个补了桩/重定向，但那是**手写清单** —— 清单短一截，那份生产
+  状态就永远免检（12-19 的 P1 正是漏了 `keenable_get` 与 `_FB_STATS_FILE`）。
+  现在两个探针（`_probe_shape_502` / `_probe_cooldown`）进出时对生产
+  `fallback_stats.json` / `keenable_fail.json` / `keenable_usage.json` /
+  `firecrawl_fail.json` 做 `(大小, sha256)` 快照比对，改了就在问题清单里点名
+  是哪个文件、前后各是什么；`[自检对生产状态的副作用]` 再用 AST 锚住"两个
+  探针函数体里都调了 `_cloud_state_guard()`"，把绊线本身也纳入守卫。
+  判据从"我记得列了哪些常量"变成"文件到底动没动"，将来新增云端状态文件时
+  漏隔离会当场变红。`[实测]` 变异：把冷却探针的 `_FB_STATS_FILE` 重定向拿掉
+  → `FAIL: 冷却探针在沙箱里报问题：["探针改动了生产 fallback_stats.json
+  （None → (67, '8fe7...')）…"]`。
 - **自检探针不再污染云端兜底的生产状态**（2026-12-19）：`[JSON 形状契约]`
   的 502 探针只桩了 `proxy_get`/`firecrawl_get`，漏桩第三级 `keenable_get`
   —— 假 502 页于是走进 keenable 的真实失败记账：`_kc_usage_take()` 扣当日
