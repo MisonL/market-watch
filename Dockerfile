@@ -9,7 +9,13 @@
 # 测试通过的行为在生产大概率也一致。
 #
 # 体积代价约 +40MB，换取"和 CI 同构"，值得。
-FROM python:3.12-slim-bookworm
+# ⚠️ 2026-12-19（供应链/可重复构建）：基础镜像**钉到 digest**（原先只钉 tag）。
+# tag 是可变引用，同一条 FROM 今天和明天可能拉到不同内容 ——「构建一次、
+# 产物不可变」就少一块。digest 取自本机已验证过的镜像（与它 image id 一致）：
+#   docker image inspect python:3.12-slim-bookworm --format '{{json .RepoDigests}}'
+# 升级基础镜像时：docker pull 后重新取 digest 替换本行，并走一遍构建 + 自检；
+# 别只改 tag（那等于把「当前 tag 指向什么」这个外部状态又放回构建里）。
+FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 
 # 时区数据：调度器会校验 TZ=Asia/Shanghai，缺 tzdata 时无法正确定位
 RUN apt-get update \

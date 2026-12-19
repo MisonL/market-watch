@@ -42,6 +42,20 @@
 - **保留** `mw-socks190.service` 为 disabled：上游主机已下线，让它保持
   restart 循环只会刷 journal（已累计 2 万多次重启）。
 
+## 本轮附带做的两处硬化
+
+- **`mw-socks190.service` 的重启策略**：原 `Restart=always` + 上游下线
+  → journal 里累计 **21687** 次重启（每次一条 `ssh: No route to host`）。
+  已改为 `Restart=on-failure` + `StartLimitIntervalSec=300` /
+  `StartLimitBurst=5`：上游再挂时最多试 5 次/5 分钟就停在 failed，
+  不再刷 journal。unit 仍是 `disabled`/`inactive`（上游没回来就不该起）。
+- **基础镜像钉 digest**：`Dockerfile` 的 `FROM python:3.12-slim-bookworm`
+  改成 `FROM python:3.12-slim-bookworm@sha256:935c3c5b1235...`（digest 取自
+  本机已验证的镜像，与 image id 一致）。tag 是可变引用，钉住 digest 才算
+  「构建一次、产物不可变」。`[实测]` 用同一份源码构建后
+  **RootFS 层摘要逐层一致**（md5 相同、diff 0 行）→ 内容零变化，
+  **本次不需要重建部署**，下一个构建批次自然生效。
+
 ## 复评条件
 
 出现下列任一情况，本记录作废、重新评估免费通道：
