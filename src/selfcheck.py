@@ -1989,6 +1989,8 @@ def _rm_probe(*paths):
 #: · `feed_health.json` —— 面板显示的板块源状态（2026-12-02：自检把生产
 #:   覆盖成虚构的 21/21，面板显示"板块 ok 12/12"，真实是 0/12）。
 #: · `pending.json` —— 业务状态（盯盘/采集的待办）。
+#: `history/` 下三份也是生产状态：`runs.jsonl`（轮次流水）、`pushes.jsonl`
+#: （**推送全文记录** —— 假行会被面板当成真投递）、`beat.json`（心跳）。
 #: **不含** `rate.json`（配额计数：自检真实发包就该计数）、`dead_hosts.json`
 #: 与 `host_fail.json`（网络健康度：探针真发包真失败，理应照实记录）、
 #: `host_stat.json`（滚动成功率，同理）、`state.json`（main() 已装生产写
@@ -2000,12 +2002,19 @@ _PROD_STATE_FILES = (("cache", "fallback_stats.json"),
                      ("cache", "none_ts.json"),
                      ("cache", "ai_fail.json"),
                      ("state", "feed_health.json"),
-                     ("state", "pending.json"))
+                     ("state", "pending.json"),
+                     ("hist", "runs.jsonl"),
+                     ("hist", "pushes.jsonl"),
+                     ("hist", "beat.json"))
 
 
 def _prod_state_path(kind, name):
     """生产状态文件的规范路径（按目录类别现算，与模块常量无关）。"""
-    return p_cache(name) if kind == "cache" else p_state(name)
+    if kind == "cache":
+        return p_cache(name)
+    if kind == "hist":
+        return p_hist(name)
+    return p_state(name)
 
 
 def _cloud_state_snapshot():
@@ -2053,12 +2062,12 @@ def _cloud_state_guard():
             _after = _cloud_state_snapshot()
             for _kind, _nm in _PROD_STATE_FILES:
                 if self.before.get(_nm) != _after.get(_nm):
+                    _dir = {"cache": "state/cache", "hist": "state/history",
+                            "state": "state"}[_kind]
                     self.problems.append(
                         f"探针改动了生产 {_nm}（{self.before.get(_nm)!r} → "
                         f"{_after.get(_nm)!r}）—— 假数据已落进生产状态；"
-                        f"若是并发的真实轮次写的，查 "
-                        f"{'state/cache' if _kind == 'cache' else 'state'}"
-                        f"/{_nm}")
+                        f"若是并发的真实轮次写的，查 {_dir}/{_nm}")
             return self.problems
 
     return _CloudStateGuard()

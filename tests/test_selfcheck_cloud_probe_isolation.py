@@ -61,7 +61,8 @@ import selfcheck as SC  # noqa: E402
 
 _CACHE = os.path.join(_SANDBOX, "state", "cache")
 _STATE = os.path.join(_SANDBOX, "state")
-# 与源码 `_PROD_STATE_FILES` 同口径（缓存目录 + 状态目录）。
+_HIST = os.path.join(_SANDBOX, "state", "history")
+# 与源码 `_PROD_STATE_FILES` 同口径（缓存目录 + 状态目录 + 流水目录）。
 _CLOUD_FILES = (("cache", "fallback_stats.json"),
                 ("cache", "firecrawl_fail.json"),
                 ("cache", "keenable_fail.json"),
@@ -69,12 +70,16 @@ _CLOUD_FILES = (("cache", "fallback_stats.json"),
                 ("cache", "none_ts.json"),
                 ("cache", "ai_fail.json"),
                 ("state", "feed_health.json"),
-                ("state", "pending.json"))
+                ("state", "pending.json"),
+                ("hist", "runs.jsonl"),
+                ("hist", "pushes.jsonl"),
+                ("hist", "beat.json"))
 _CACHE_NAMES = tuple(_n for _k, _n in _CLOUD_FILES if _k == "cache")
 
 
 def _path(kind, name):
-    return os.path.join(_CACHE if kind == "cache" else _STATE, name)
+    return os.path.join({"cache": _CACHE, "state": _STATE,
+                         "hist": _HIST}[kind], name)
 
 
 def _snap():
@@ -214,16 +219,18 @@ for _kind, _n in _CLOUD_FILES:
 #     这四份在项目历史上都被探针写脏过（2026-10-26 / 10-30 / 12-02），
 #     现在也要被绊线看着。
 _g2 = SC._cloud_state_guard()
-for _kind, _n in (("cache", "none_ts.json"), ("cache", "ai_fail.json"),
-                  ("state", "feed_health.json"), ("state", "pending.json")):
+_EXTRA = (("cache", "none_ts.json"), ("cache", "ai_fail.json"),
+          ("state", "feed_health.json"), ("state", "pending.json"),
+          ("hist", "runs.jsonl"), ("hist", "pushes.jsonl"),
+          ("hist", "beat.json"))
+for _kind, _n in _EXTRA:
     with open(_path(_kind, _n), "w", encoding="utf-8") as _f:
         _f.write('{"probe": 1}')
 _p2 = _g2.check()
-check(len(_p2) == 4
-      and all(_n in _p2[0] or _n in " ".join(_p2) for _n in
-              ("none_ts.json", "ai_fail.json", "feed_health.json",
-               "pending.json")),
-      f"绊线没覆盖到告警静默戳/AI 熔断/板块源状态/业务状态：{_p2}")
+_p2txt = " ".join(_p2)
+check(len(_p2) == len(_EXTRA)
+      and all(_n in _p2txt for _k, _n in _EXTRA),
+      f"绊线没覆盖到告警静默戳/AI 熔断/板块源/业务状态/流水：{_p2}")
 for _kind, _n in _CLOUD_FILES:
     try:
         os.remove(_path(_kind, _n))
