@@ -96,6 +96,13 @@ rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过�
 > · 代价：无。隧道没起来时 `11080` 直接拒连（实测 0.04s），容器里
 >   `MW_PROXY` 仍指向它也不拖慢取数；应用侧已有"代理连续失败 → 冷却
 >   600s"的熔断。板块列表等走 `data.eastmoney.com` 免费接口，不依赖隧道。
+> · 顺带收了这台机器的 journal：原先没有任何上限配置（`SystemMaxUse`
+>   默认取容量的 15% ≈ 29G，等于永不回收），一次空转就堆到 683M。
+>   现加 drop-in `/etc/systemd/journald.conf.d/50-mw-cap.conf`：
+>   `SystemMaxUse=200M`、`SystemMaxFileSize=32M`、`MaxRetentionSec=1month`，
+>   回收后实际 181M。`docker` 单元近 14 天的记录清理前留了一份
+>   `/home/qdm/journal-keep/docker-14d-before-vacuum-20261219.gz`（176K）；
+>   容器自身日志是 `json-file`（50m×3 轮转），不受 journald 影响。
 > · 恢复（替换机就绪后）：改 unit 里的目标 IP，再
 >   `sudo systemctl daemon-reload && sudo systemctl enable --now mw-socks190`，
 >   然后 `ss -ltn | grep 11080` 应见监听、容器内
