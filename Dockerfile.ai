@@ -23,8 +23,30 @@ RUN cd /tmp \
  && echo "69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec  node-v22.14.0-linux-x64.tar.xz" | sha256sum -c - \
  && tar -xJf node-v22.14.0-linux-x64.tar.xz -C /usr/local --strip-components=1 \
  && rm -f node-v22.14.0-linux-x64.tar.xz
-RUN npm i -g @anthropic-ai/claude-code@2.1.335 firecrawl-cli@1.30.0 \
- && npm cache clean --force
+# ⚠️ 2026-12-19（P1，构建可重复性）：claude-code 的原生二进制来自**可选依赖**
+# `@anthropic-ai/claude-code-linux-x64@2.1.335`（解包 420MB，走代理几分钟）。
+# npm 对**可选依赖**的下载失败是**静默跳过**的：`npm i -g` 照样报
+# "added 63 packages" 成功，postinstall 发现二进制缺失也不报错
+# （FAIL_ON_MISSING_NATIVE=false），直到最后一层 `claude --version` 才炸
+# `Error: claude native binary not installed.` —— `[实测]` 12-19 14:33
+# 构建 v39 时连续 10 次重试全挂在最后一层，每轮都复用了这个坏层。
+# 修法三件套（坏必须坏在本层，不能留给下游）：
+#   ① 显式放大 fetch 超时/重试（默认 5 分钟 fetch-timeout 对 420MB 大包太紧）；
+#   ② 装完**就地**验 `claude --version`，不通过就清掉重装（最多 3 次）；
+#   ③ 循环结束后再验一次，3 次都失败就让本层 exit 1。
+RUN set -u; _try=0; _ok=0; \
+    while [ "$_try" -lt 3 ]; do \
+      _try=$((_try+1)); \
+      if npm i -g --fetch-retries=5 --fetch-retry-maxtimeout=120000 \
+                   --fetch-timeout=900000 \
+                   @anthropic-ai/claude-code@2.1.335 firecrawl-cli@1.30.0 \
+         && claude --version; then _ok=1; break; fi; \
+      echo "claude-code 安装第 ${_try} 次失败（多为原生可选依赖被静默跳过），重试" >&2; \
+      npm rm -g @anthropic-ai/claude-code firecrawl-cli >/dev/null 2>&1 || true; \
+      sleep 10; \
+    done; \
+    [ "$_ok" = "1" ] || { echo "claude-code 原生二进制 3 次安装均失败" >&2; exit 1; }; \
+    npm cache clean --force
 RUN curl -fsSL -o /tmp/keenable-installer.sh https://github.com/keenableai/keenable-cli/releases/download/v0.9.0/keenable-cli-installer.sh \
  && echo "f42315e9913d8096aa2c33382e7c06df9f3bed345704e42c22df9d95bb10fe8c  /tmp/keenable-installer.sh" | sha256sum -c - \
  && sh /tmp/keenable-installer.sh \
