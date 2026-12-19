@@ -65,19 +65,60 @@ MW_SKIP_AI_PROBE=1 MW_FULL=1 MW_JOBS=3 nohup python3 src/selfcheck_mutation.py \
   > /home/qdm/mw-mut/mut.log 2>&1 &
 ```
 
-## 已知未决：空操作对照（null control）会被误判
+## 空操作对照被误判 —— 根因已查明（不必等整轮跑完）
 
-本次 22:11 起的那轮，基线是干净的，但**空操作对照被判"误判"**
-（`❌空操作对照被误判 (rc=0, ❌行=0)`）→ 按脚本规则本轮结论作废
-（退出码 3、不回写基线）。
+现象：基线干净（rc=0、❌=0），但对照被判 `❌空操作对照被误判 (rc=0, ❌行=0)`
+→ 按脚本规则整轮结论作废（退出码 3、不回写基线）。
 
-判据是"相对基线新增了 ❌ 行或未验证行"。对照与基线相隔几分钟，且与
-3 个变异体**并行**跑（`MW_JOBS=3`），此时依赖时钟/网络的检查项可能翻转
-（脚本文档里记过两次同类事故：2026-10-31 的"实测毫秒数漂移"、
-2026-11-16 的"并发把时钟相关分支走成另一条"）。等这轮跑完，脚本报错
-段落会打印**具体新增了哪几行**（`_ctrl_res["line"]`），据此再决定：
-- 若是某个网络/时钟项偶发 → 串行复跑（`MW_JOBS=1`，代价是十几小时）；
-- 若是某类文本漂移 → 给 `_fail_lines()` 的归一化补一条规则。
+**根因：`_fail_lines()` 的比对文本没有归一化"临时路径"。**
+`[鲁棒性守卫]` 的 HOT_TTL 判据在非 macOS 宿主机上读不到沙箱 plist，抛的
+`FileNotFoundError` 把**沙箱目录名原文**带进了未验证行：
 
-**别在基线不干净时硬跑**：脚本已经明确"基线带 ❌ 时，判据（相对增量）
-会把「真漏网」也判成「抓住」，于是「漏网 0」这条结论失去意义"。
+```
+⚠️  HOT_TTL 判定无法完成（本轮未验证）: FileNotFoundError: [Errno 2]
+    No such file or directory: '/tmp/mw_mut_td8s536p/LaunchAgents/com.mison.marketwatch.plist'
+```
+
+每次运行的沙箱目录都不同 → 行文本一字不差、只有路径在变 → 差集把它当成
+「新增未验证行」→ 对照必判污染。与 2026-10-31 的"墙钟时长漂移"同型，
+**在 Linux 宿主机上是 100% 复现**（Mac 上不会，因为 plist 存在、那行走的是
+另一条分支）—— 这也是"以前从没在 Linux 上跑过全量"才会遇到的坑。
+
+修法：`_fail_lines()` 的比对文本同时归一化墙钟时长与临时路径
+（`/tmp/…`、`/private/var/folders/…` → 占位符）；
+`tests/test_mutation_ctrl_diag.py` 用例 6 守住它（只有路径不同 → 仍判
+clean；撤掉归一化即变红）。
+
+### 诊断方法（下次直接照做）
+
+不用等整轮跑完。写个 20 行的脚本复用 harness 自己的部件，把"基线 vs 对照"
+的差集直接打出来：
+
+```python
+import sys, shutil
+sys.path.insert(0, "/path/to/repo/src")
+import selfcheck_mutation as M
+S = M.make_sandbox(); rc, out = M.run(S); shutil.rmtree(S, ignore_errors=True)
+b_bad, b_unv = M._fail_lines(out, "❌"), M._fail_lines(out, "未验证")
+S2 = M.make_sandbox(); rc2, out2 = M.run(S2); shutil.rmtree(S2, ignore_errors=True)
+print("NEW_BAD:", M._fail_lines(out2, "❌") - b_bad)
+print("NEW_UNV:", M._fail_lines(out2, "未验证") - b_unv)
+```
+
+⚠️ 跑这个时**必须先把全量回归停掉**：`make_sandbox()` 首次会扫
+`/tmp/mw_mut_*` 这类目录，并发时可能把对方的沙箱连 plist 一起删掉，
+产出的差集是假证据（本次第一次诊断就是这样，看着像"沙箱被删"）。
+
+## Linux 宿主机上有一批变异体**原理上抓不到**
+
+`[定时任务]`/`[调度方式]` 的 launchd 判据需要沙箱里有生产 plist
+（`make_sandbox` 从宿主 `~/Library/LaunchAgents/` 拷）。Linux 宿主机上没有
+这个目录 → 这些判据在沙箱里根本不运行 → 针对它们的**源码变异体**报漏网
+（实测：`harden-log-underlist`、`harden-log-overlist`、`sched-phantom-job`）。
+这是平台形态差异，不是检查项盲区 —— 生产（容器）里这几项同样是"不适用"。
+**数据注入型**的那几条（`sched-calendar-dead` / `sched-wrong-script` /
+`sched-selfcheck-no-runatload`）不受影响：注入器发现没有 plist 就返回 False
+→ 记「锚点未匹配，跳过」而不是漏网 ✅（这个设计是对的）。
+
+要覆盖 launchd 形态，得在 **macOS** 上跑（Mac 的 `~/Library/LaunchAgents/`
+里 6 个 plist 齐全）。用 `MW_ONLY=a|b|c` 单跑那几条即可，不必重跑全量。

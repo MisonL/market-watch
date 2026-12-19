@@ -92,6 +92,22 @@ assert r["status"] == "polluted", r
 assert r["line"] and "rc" in r["line"], r["line"]
 print("PASS 4 polluted-rc-only")
 
+# 6) 仅**临时路径**不同 → 仍算干净（2026-12-19 Linux 实测：HOT_TTL 判据的
+#    FileNotFoundError 把沙箱路径原文带进未验证行，每次运行目录名都不同 →
+#    差集把它当成「新增未验证行」→ 空操作对照被误判、整轮回归作废）
+# 基线集必须**由 `_fail_lines()` 生成**（生产里就是这样：基线与对照两侧
+# 都过同一套归一化；手写原文会绕过归一化，那是测试自身造出来的差异）。
+_base_txt = ("[甲]\n ⚠️ 判据无法完成: FileNotFoundError: "
+             "'/tmp/mw_mut_aaa/LaunchAgents/x.plist' 未验证\n")
+_ctrl_txt = ("[甲]\n ⚠️ 判据无法完成: FileNotFoundError: "
+             "'/tmp/mw_mut_bbb/LaunchAgents/x.plist' 未验证\n")
+_r = _with((set(), SM._fail_lines(_base_txt, "未验证"), 0),
+           (0, _ctrl_txt))
+_restore()
+assert _r["status"] == "clean", _r
+assert _r["line"] is None, _r["line"]
+print("PASS 6 tmp-path-drift-is-not-pollution")
+
 # 5) `_INJECTORS_SRC` 注册必须真被 apply_mutant 分派（2026-12-07 实测回归）
 # 缺陷：apply_mutant 的分派原为**硬编码 3 个名字的元组**，新注入器注册进
 # `_INJECTORS_SRC` 后从未被调用 —— apply 落到裸逐字替换返回 True，注入器

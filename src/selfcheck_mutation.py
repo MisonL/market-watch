@@ -7076,12 +7076,12 @@ def _fail_lines(out, marker):
                 if (_last_i == _i - 1 and line[:1].isspace() and s
                         and not s.startswith("总体:")):
                     _t = " ".join(s.split())
-                    _t = _DUR_RE.sub("<时长>", _t)
+                    _t = _norm_diff_text(_t)
                     hit.add((cur, _t))
                     _last_i = _i
                 continue
             _t = " ".join(s.split())
-            _t = _DUR_RE.sub("<时长>", _t)
+            _t = _norm_diff_text(_t)
             hit.add((cur, _t))
             _last_i = _i
             continue
@@ -7089,7 +7089,7 @@ def _fail_lines(out, marker):
         if (_last_i == _i - 1 and cur and line[:1].isspace()
                 and s and marker not in line and not s.startswith("总体:")):
             _t = " ".join(s.split())
-            _t = _DUR_RE.sub("<时长>", _t)
+            _t = _norm_diff_text(_t)
             hit.add((cur, _t))
             # 允许连续多行续行：把索引前移，下一行仍可并入同一失败项
             _last_i = _i
@@ -7115,6 +7115,23 @@ def _n_fail_lines(out):
 # 「分钟漂移」同型，只是单位换成了 ms。全库 must_contain 无一条含
 # 「数字 + ms/毫秒」（已 grep 核对），加单位不影响锚比对。
 _DUR_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:分钟|小时|秒钟|秒|毫秒|ms)")
+# ⚠️ 2026-12-19（Linux 上实测，空操作对照被误判的根因）：**临时路径**也必须
+# 归一化。`[鲁棒性守卫]` 的「HOT_TTL 判定无法完成」把沙箱路径原文带进了
+# 未验证行：
+#   FileNotFoundError: [Errno 2] No such file or directory:
+#   '/tmp/mw_mut_td8s536p/LaunchAgents/com.mison.marketwatch.plist'
+# 每次运行的沙箱目录名都不同 → 行文本一字不差、只有路径在变 → 差集照样把它
+# 当成「新增未验证行」→ 空操作对照被误判（rc=0、❌数=0）。与时长归一化同理：
+# 判据关心的是「这条行有没有新冒出来」，不是临时目录叫什么。
+_TMP_PATH_RE = re.compile(
+    r"/tmp/[^\s'\":,)、。]+"
+    r"|(?:/private)?/var/folders/[^\s'\":,)、。]+")
+
+
+def _norm_diff_text(t):
+    """比对用的行归一化：墙钟时长数字 + 临时路径占位符。"""
+    t = _DUR_RE.sub("<时长>", t)
+    return _TMP_PATH_RE.sub("<临时路径>", t)
 
 # 沙箱**基线**本来就有的未验证段（休市日新鲜度、AI 冒烟被 MW_SKIP_AI_PROBE
 # 跳过…）。判「新增加了的未验证」时必须减掉它，否则全员假绿。
