@@ -13,7 +13,9 @@
 ## 钉死的判据
 
 1. 锁被占时 `main()` 返回 1，且输出里**有** `^RESULT ` 行
-2. 该行 `rc=1 fails=0 unverified=0`（"让位"不是故障，不能污染计数）
+2. 该行 `rc=3 fails=0 unverified=0`（"让位"不是故障，不能污染计数；
+   2026-12-19 复审：让位**不再复用 rc=1** —— rc=1 的既有语义是"有异常"，
+   混用会让 `grep '^RESULT ' | tail -1` 的人/CI 把"没跑"读成"失败"）
 """
 import io
 import os
@@ -75,7 +77,9 @@ _m = re.search(r"^RESULT rc=(\d+) fails=(\d+) unverified=(\d+)", _out, re.M)
 check(_m is not None,
       f"锁竞争路径必须打一行 RESULT（机读消费者要能区分「让位」与"
       f"「崩了」），实得输出尾部：{_out[-200:]!r}")
-check(_m.group(1) == "1" and _m.group(2) == "0" and _m.group(3) == "0",
-      f"RESULT 应为 rc=1 fails=0 unverified=0，实得 {_m.group(0)!r}")
+check(_m.group(1) == "3" and _m.group(2) == "0" and _m.group(3) == "0",
+      f"RESULT 应为 rc=3 fails=0 unverified=0（让位），实得 {_m.group(0)!r}")
+check(_m.group(1) != "1",
+      "让位不得复用 rc=1（有异常的语义），否则人工/CI 读成自检失败")
 
 print(f"ALL PASS (自检锁竞争 {_ok} 个断言)")

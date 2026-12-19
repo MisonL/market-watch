@@ -1345,7 +1345,8 @@ def _boot():
         try:
             if not _ended[0]:
                 _rl.run("collect", "terminated", phase="end", t0=_t0,
-                        note=f"{_sig.Signals(signum).name}")
+                        note=f"{_sig.Signals(signum).name}",
+                        with_beat=False)
         except Exception:
             pass
         _sig.signal(_sig.SIGTERM, _sig.SIG_DFL)

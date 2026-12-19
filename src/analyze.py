@@ -6247,6 +6247,10 @@ def main():
                 ai_fallback=bool(_ROUND_AI_FALLBACK),
                 struct_partial=bool(_ROUND_STRUCT_PARTIAL),
                 ai_stall=(_ROUND_AI_STALL[0] if _ROUND_AI_STALL else None))
+        # ⚠️ 2026-12-19（复审 P3）：置位必须**紧贴**上面那次 end 写入之后、
+        # 且在同一个 finally 里 —— 若 SIGTERM 落在 end 写入的过程中，
+        # 处理器会再补一条 terminated，runs.jsonl 里出现两条 end。
+        # 窗口是微秒级，但重复 end 会让面板的 start/end 计数失真。
         _ROUND_ENDED[0] = True
 
 # 行列式复用：把 collect 写的快照还原成 quotes() 口径的行。
@@ -10729,7 +10733,8 @@ def _boot():
         try:
             if _ROUND_STARTED[0] and not _ROUND_ENDED[0]:
                 _rl.run("analyze", "terminated", phase="end",
-                        note=f"{signal.Signals(signum).name}")
+                        t0=_ROUND_T0, note=f"{signal.Signals(signum).name}",
+                        with_beat=False)
         except Exception:
             pass          # 埋点失败不影响退出（runlog 内部也全吞）
         # 恢复默认处置并重发，让退出码如实反映"被信号杀死"

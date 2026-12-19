@@ -144,9 +144,15 @@ _lim_l = [_n.lineno for _n in _ast2.walk(_tw)
           and _n.value.value.id == "codes"]
 check(_guard_l and _call_l and _lim_l,
       f"⑦a 结构变了：守卫={_guard_l} _warm_all 调用={_call_l} 截断={_lim_l}")
-check(min(_guard_l) < max(_call_l),
-      "`_run` 里 `--limit` 截断（现在在 _warm_all 内）排到了完整性守卫"
-      "之前 —— 调试参数会被误判中止")
+# ⚠️ 2026-12-19（复审 P3-8）：原先写成 `min(_guard_l) < max(_call_l)`，
+# 而 `_run` 里现在有两处 900 守卫（免费路径 `>=900` / 代理路径 `<900`）和
+# 两处 `_warm_all` 调用 —— 这个不等式几乎恒成立，把代理路径的调用挪到
+# 它自己的守卫**之前**（正是本项要防的回归）也不会变红。改成成对检查：
+# **每一个** `_warm_all` 调用之前都必须已经过一道 900 守卫。
+_orphan = [c for c in _call_l if not any(g < c for g in _guard_l)]
+check(not _orphan,
+      f"⑦a 有 `_warm_all` 调用排在任何完整性守卫之前（调试参数会被误判"
+      f"中止 / 半途列表被当成功）：调用行={_orphan} 守卫行={_guard_l}")
 
 # ⑦a2 非交易日跳过判据：只有“非交易日 + 缓存仍新鲜”才跳过
 _NOWT = 1_800_000_000.0

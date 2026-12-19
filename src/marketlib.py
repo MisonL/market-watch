@@ -7115,6 +7115,12 @@ def _em_free_rows(fs, keys=None, budget_s=None):
     # 读的人分不清（第一天上线就实测：天天报 ['f20','f21']，纯属噪音）。
     if not fs.startswith("m:90"):
         return out, _tot          # 成分股等其它宇宙：不做板块字段自检
+    if keys is not None:
+        # ⚠️ 2026-12-19（复审 P3-10）：**显式指定了 keys 就不做字段自检**。
+        # 调用方说清了自己只要哪几列（预热只要 f12/f14），此时"缺 f2/f62…"
+        # 不是缺字段，是按需裁剪 —— 报出来是假告警（`[实测]` 预热每次都报
+        # 「缺 13 个被下游消费的字段」）。默认 keys（None）才代表"要全量"。
+        return out, _tot
     try:
         _need = [k for k in SECTOR_FIELDS.split(",") if k]
         _miss = [k for k in _need if k not in out[0]]

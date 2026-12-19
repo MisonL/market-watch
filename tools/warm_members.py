@@ -15,9 +15,12 @@
 
     python3 tools/warm_members.py [--workers 6] [--limit N]
 
-要求 `conf/config.json` 的 `proxy`（或 `MW_PROXY`）已配置 —— 本工具
-**只走代理**（绕开直连探测与本地限流），没有代理会直接退出，避免拿
-本机 IP 硬撞东财、把配额/风控打得更深。
+取数路径（2026-12-18 起）：**板块列表优先走免费接口**
+（`data.eastmoney.com`，`MW_FREE_SECTORS=0` 可关），免费接口不可用或
+只拿到 <900 个时才回退代理翻页；**成分股同样先走免费接口**（`clist()`
+对 `b:BKxxxx` 的免费分支），代理/云端只是兜底 —— 所以 `proxy` 不是
+必需项（只有回退路径需要）。代理取数走 `proxy_json`（绕开直连探测与
+本地限流）；没有代理时回退路径会失败退出，避免拿本机 IP 硬撞东财。
 
 ## 状态边界
 
@@ -294,8 +297,13 @@ def _run(argv=None):
     # `[实测]` 12-17~12-18：出口机 `.190` 没了之后代理不可用，预热每天
     # rc=1（「没取到任何板块代码」），自检跟着红「上次预热 rc=1」——
     # 而免费接口在生产容器里 495/495、576/576 稳定全量。预热不该再为
-    # 「列表」这一步依赖代理。**成分股**仍走代理（免费接口只有列表）。
+    # 「列表」这一步依赖代理。
+    # ⚠️ 2026-12-19（复审 P3-11 订正）：**成分股也走免费接口** ——
+    # `marketlib.clist()` 对 `b:BKxxxx` 同样先走免费源，代理只是兜底
+    # （`marketlib.py` 的 `_free_ok` 判据）。早先"成分股仍走代理"的注释
+    # 与实现相反，照它排障会查错地方。
     _free_codes = []
+    _free_incomplete = False
     if os.environ.get("MW_FREE_SECTORS", "1") != "0":
         try:
             _f2, _f2ok = M._em_free_rows("m:90+t:2", keys="f12,f14")
@@ -303,13 +311,27 @@ def _run(argv=None):
             _free_codes = sorted(
                 {str(x.get("f12")) for x in (_f2 + _f3)
                  if isinstance(x, dict) and x.get("f12")})
+            # ⚠️ 2026-12-19（复审 P2-2）：**免费路径也要有完整性判据**。
+            # 代理翻页那条有（total 对不上 → 退出码按失败计），免费这条
+            # 原先只靠"≥900 个"这个魔数：服务端说 t:3 有 576 行、实际只
+            # 回 450 行时，1076→945 仍 ≥900 → 报成功，但约 126 个板块的
+            # 成分股缓存没刷新，热点榜残缺而**无人知情**。
+            # 判据与服务端口径一致：拿到了 total 就得对得上。
+            for _rows, _tot, _fs in ((_f2, _f2ok, "m:90+t:2"),
+                                     (_f3, _f3ok, "m:90+t:3")):
+                if _tot and len(_rows) < _tot:
+                    _free_incomplete = True
+                    print(f"警告：免费板块接口 {_fs} 只回了 {len(_rows)}/"
+                          f"{_tot} 行（服务端说更多）—— 仍预热已取到的部分，"
+                          "但退出码按失败计", file=sys.stderr)
         except Exception as _fe:
             print(f"免费板块接口失败（{_fe}）—— 回退代理翻页", file=sys.stderr)
             _free_codes = []
     if len(_free_codes) >= 900:
         print(f"板块代码（免费接口）{len(_free_codes)} 个，workers={a.workers}",
               flush=True)
-        return _warm_all(_free_codes, a.workers, a.limit, incomplete=False)
+        return _warm_all(_free_codes, a.workers, a.limit,
+                         incomplete=_free_incomplete)
     if _free_codes:
         print(f"免费接口只取到 {len(_free_codes)} 个板块（<900，疑似半途）"
               f"—— 回退代理翻页", file=sys.stderr)

@@ -197,4 +197,109 @@ check(len(_ends3) == 1,
 check(not _terms3,
       f"④ 已写过 end 的轮次不该多写一条 terminated，实得 {_terms3}")
 
+# ---------- ⑤ 心跳锁被持有时，收尾路径不得去等 beat 的 10s 锁 ----------
+# 复审 P2-1 现场：处理器里调 `_rl.run(...)`，而 `run()` 先 `beat()`；
+# `beat()` 对 `beat.json.lock` 的等待上限是 **10s**，恰好等于调度器
+# `_kill_group` 的宽限 —— 持锁时处理器会被 SIGKILL 抢掉、terminated 写不进。
+# 契约：`with_beat=False` 跳过心跳（只剩 `_append` 的 3s 共享锁等待），
+# 且 analyze/collect 的信号处理器都必须这么传。
+import fcntl as _fc5
+import ast as _ast5
+import runlog as _rl5
+
+_bf5 = _rl5.BEAT_FILE + ".lock"
+os.makedirs(os.path.dirname(_bf5), exist_ok=True)
+_fd5 = os.open(_bf5, os.O_CREAT | os.O_RDWR, 0o600)
+_fc5.flock(_fd5, _fc5.LOCK_EX)          # 测试进程自己持锁（同进程另一 fd 也会被挡）
+try:
+    _before5 = len(_runs(os.environ["MW_DIR"]))
+    _t5 = time.monotonic()
+    _rl5.run("analyze", "terminated", phase="end", with_beat=False,
+             note="test")
+    _cost5 = time.monotonic() - _t5
+finally:
+    os.close(_fd5)
+check(_cost5 < 2.0,
+      f"⑤ 心跳锁被持有时 with_beat=False 仍等了 {_cost5:.1f}s"
+      " —— 它去等 beat 的 10s 锁了（生产里会被调度器 SIGKILL 抢掉记录）")
+_after5 = _runs(os.environ["MW_DIR"])[_before5:]
+check(len(_after5) == 1 and _after5[0].get("status") == "terminated",
+      f"⑤ 收尾记录没写进去，实得 {_after5}")
+
+# 默认（不带 with_beat=False）必须仍然落心跳 —— 别把心跳一起关了
+_beat_calls = []
+_ob5 = _rl5.beat
+_rl5.beat = lambda job: _beat_calls.append(job)
+try:
+    _rl5.run("analyze", "terminated", phase="end", with_beat=False)
+    check(_beat_calls == [], f"⑤ with_beat=False 仍调了 beat: {_beat_calls}")
+    _rl5.run("analyze", "ok", phase="end")
+    check(_beat_calls == ["analyze"],
+          f"⑤ 默认路径必须仍落心跳，实得 {_beat_calls}")
+finally:
+    _rl5.beat = _ob5
+
+# 接线：analyze/collect 的 _on_term 里 `_rl.run(... "terminated" ...)` 必须带
+# `with_beat=False`（AST 查关键字实参，不是查字面量在不在）
+def _term_calls(path):
+    _t = _ast5.parse(open(path, encoding="utf-8").read())
+    out = []
+    for _n in _ast5.walk(_t):
+        if isinstance(_n, _ast5.Call) and isinstance(_n.func, _ast5.Attribute)                 and _n.func.attr == "run" and _n.args \
+                and isinstance(_n.args[0], _ast5.Constant) \
+                and _n.args[0].value in ("analyze", "collect"):
+            _lits = [a.value for a in _n.args
+                     if isinstance(a, _ast5.Constant)]
+            if "terminated" in _lits:
+                out.append((_n.args[0].value, {
+                    k.arg: (k.value.value if isinstance(k.value, _ast5.Constant)
+                            else "<expr>")
+                    for k in _n.keywords}, _n.lineno))
+    return out
+
+
+for _f, _sc in ((os.path.join(_SRC, "analyze.py"), "analyze"),
+                (os.path.join(_SRC, "collect.py"), "collect")):
+    _tc = _term_calls(_f)
+    check(len(_tc) == 1,
+          f"⑤ {_sc} 里应恰有 1 处 terminated 收尾调用，实得 {_tc}")
+    _sc2, _kw, _ln = _tc[0]
+    check(_kw.get("with_beat") is False,
+          f"⑤ {_sc}:{_ln} 的 terminated 收尾必须传 with_beat=False，实得 {_kw}")
+
+# ---------- ⑥ 没起来过的轮次（import 阶段/未置位）不该写 terminated ----------
+# 复审 P3-13：现有用例只覆盖"已开始要写"和"已收尾不重复写"，
+# 没覆盖"还没开始就不该写" —— 若判据退化成 `if not _ROUND_ENDED[0]`，
+# 每次重启都会凭空多一条 terminated 记录，面板的计数差也会被搅乱。
+_SB6 = tempfile.mkdtemp(prefix="mw_sig6_")
+for _d in ("state/history", "state/cache", "conf", "logs"):
+    os.makedirs(os.path.join(_SB6, _d), exist_ok=True)
+_CODE6 = r'''
+import sys, os, time
+sys.path.insert(0, {src!r})
+os.environ["MW_DIR"] = {sb!r}
+import analyze
+def _fake_main():
+    print("READY", flush=True)   # 模拟"还没来得及写 start"
+    time.sleep(60)
+analyze.main = _fake_main
+analyze._boot()
+'''
+_p6 = subprocess.Popen(
+    [sys.executable, "-B", "-c", _CODE6.format(src=_SRC, sb=_SB6)],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=_ROOT)
+_l6 = _p6.stdout.readline()
+check("READY" in _l6,
+      f"⑥ 子进程没进入 fake_main（实得 {_l6!r}，"
+      f"stderr={_p6.stderr.read()[-300:]!r}）")
+_p6.send_signal(signal.SIGTERM)
+try:
+    _p6.wait(timeout=30)
+except subprocess.TimeoutExpired:
+    _p6.kill()
+    raise SystemExit("FAIL: ⑥ analyze 收到 SIGTERM 后 30s 没退出")
+_rows6 = _runs(_SB6)
+check(not _rows6,
+      f"⑥ 还没开始（没写 start）的轮次不该留任何收尾记录，实得 {_rows6}")
+
 print(f"ALL PASS (SIGTERM 收尾 {_OK} 个断言)")

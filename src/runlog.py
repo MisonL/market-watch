@@ -527,11 +527,19 @@ def run(script: str, status: Status, phase: str = "end", t0=None,
         data_ms: int | None = None, ai_ms: int | None = None,
         ai_fallback: bool | None = None,
         struct_partial: bool | None = None,
-        ai_stall: str | None = None):
+        ai_stall: str | None = None, with_beat: bool = True):
     # 每一轮都落一次心跳（不分 phase）—— 它只回答“这个任务最近一次真正
     # 跑起来是什么时候”。主链路**停摆**是唯一没有任何信号的故障形态
     # （见 BEAT_FILE 处的 11-08 事故）。放在这里是因为 analyze/collect 都必经过它。
-    beat(script)
+    #
+    # ⚠️ `with_beat=False`：**信号处理器里写 terminated 收尾时**不能走心跳 ——
+    # `beat()` 对 `beat.json.lock` 的等待上限是 10s，而调度器
+    # `_kill_group` 的宽限只有 10s：锁竞争时处理器会先被 SIGKILL 杀掉、
+    # terminated 记录写不进去（`[实测]` 复审构造持锁进程 + 10s 宽限 →
+    # killed_by_scheduler=True、terminated_records=0）。跳过 beat 后处理器
+    # 最坏只剩 `_append` 的 3s 共享锁等待，稳稳落在宽限内。
+    if with_beat:
+        beat(script)
 
     """写一条执行流水。
 
@@ -541,6 +549,8 @@ def run(script: str, status: Status, phase: str = "end", t0=None,
     `slot or ""` 正是为它写的 —— 标注成 str 等于在说谎，且会把
     "调用点传了 None" 这个真实情况从静态检查里藏掉。
 
+    with_beat: 是否顺带落一次心跳（默认 True）。信号处理器里必须传 False，
+        见上面的 `⚠️ with_beat=False` 说明。
     script: "analyze" / "collect" / "webui"
     status: Status 里的一个值（Literal 类型，拼错会被静态检查拦下）
     phase:  "start" / "end"

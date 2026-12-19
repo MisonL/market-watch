@@ -74,6 +74,18 @@ curl -s -m 4 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/
 docker exec market-watch grep '^RESULT ' /app/logs/selfcheck.out | tail -1
 ```
 
+`RESULT` 行的 `rc` 取值（**别只读退出码**，取最后一条 `^RESULT ` 才是本轮）：
+
+| rc | 含义 | 该怎么处理 |
+|----|------|-----------|
+| 0 | 本轮跑完，无 ❌ | 正常 |
+| 1 | 本轮跑完，**有异常** | 按 ❌ 行排查 |
+| 2 | 自检**自己崩了**（本轮结论无效） | 看 stderr，本轮没有可信结论 |
+| 3 | **让位**：已有另一个自检在跑，本轮没跑 | 不是故障；**上一轮的 `RESULT` 才是当前状态** |
+
+rc=3 与 rc=1 分开是 2026-12-19 复审的要求：让位复用 rc=1 会把"没跑"
+读成"自检失败"，而这两种情况的处置方向相反。
+
 **面板令牌**：容器里 `MW_HOST=0.0.0.0`，而新判据要求"非回环绑定必须给
 token"，所以 `.env` 里必须有 `MW_PANEL_TOKEN`（`compose.override.yaml` 用
 `${MW_PANEL_TOKEN:?…}` 映射，缺了直接启动失败 —— fail-closed）。浏览器侧

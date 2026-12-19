@@ -853,9 +853,15 @@ def parse_log():
     # ⚠️ 与 `_JSONL_CACHE` 同款：锁在**外层**（先取键再进锁），锁内只做
     # "检查 + 解析 + 存"，不重入其它读函数（parse_log 只 open/read）。
     try:
+        # ⚠️ 2026-12-19（复审 P3-4）：每个文件**只 stat 一次**。原先
+        # `os.stat(_p).st_mtime_ns` 与 `os.stat(_p).st_size` 是两次独立
+        # stat，中间若有追加会拼出"新 mtime + 旧 size"这种盘上不存在的
+        # 组合 —— 方向安全（最多多解析一次），但白付一次系统调用，
+        # 且让签名不再等于"某一刻的真实状态"。
         _sig = tuple(
-            (os.stat(_p).st_mtime_ns, os.stat(_p).st_size)
-            for _p in (LOG1, LOG) if os.path.exists(_p))
+            (_st.st_mtime_ns, _st.st_size)
+            for _st in (os.stat(_p) for _p in (LOG1, LOG)
+                        if os.path.exists(_p)))
     except OSError:
         _sig = ()
     with _LOGPARSE_LOCK:
@@ -1890,7 +1896,18 @@ def build_slots(date=None):
         #   只留 analyze    -> 「该轮进程已启动但未正常结束」（对）
         _az = [r for r in runs if r.get("script") == "analyze"]
         _n_start = sum(1 for r in _az if r.get("phase") == "start")
-        _n_end = sum(1 for r in _az if r.get("phase") == "end")
+        # ⚠️ 2026-12-19（复审 P1）：`terminated` 的 end 记录**不补平计数**。
+        # 它是进程被信号杀掉后补写的收尾，那一轮并没有正常跑完（没有推送
+        # 判定）。原先把它算进 `_n_end` → `_n_start == _n_end` → 面板把
+        # 「该轮进程已启动但未正常结束」降级成「该时段窗口内无执行记录」，
+        # 正好把人从"查重启/超时"引向"查 launchd 没触发" —— 与本项修复
+        # 的目的相反（`[沙箱实测]` 修前：start+terminated → 无执行记录）。
+        _n_end = sum(1 for r in _az
+                     if r.get("phase") == "end"
+                     and r.get("status") != "terminated")
+        _n_term = sum(1 for r in _az
+                      if r.get("phase") == "end"
+                      and r.get("status") == "terminated")
         if _n_start > _n_end:
             _orphan_start.add("_any")
 
@@ -2075,9 +2092,15 @@ def build_slots(date=None):
             elif "_any" in _orphan_start:
                 # 该轮进程起了（有 start）但没写完 end —— 多半被 SIGKILL/OOM
                 # 打断。必须与"根本没执行"区分开，否则排查方向会错。
-                row["reason"] = ("该轮进程已启动但未正常结束（有 start 无 end）"
-                                 "—— 查是否被 OOM/超时/手动 kill 打断，"
-                                 "而非 launchd 未触发")
+                if is_today and _n_term > 0:
+                    row["reason"] = (
+                        f"该轮进程被信号终止（当日 {_n_term} 轮有 start + "
+                        f"terminated 收尾，未推完）—— 查容器重启/调度超时/"
+                        f"手动 kill，而非 launchd 未触发")
+                else:
+                    row["reason"] = ("该轮进程已启动但未正常结束（有 start 无 end）"
+                                     "—— 查是否被 OOM/超时/手动 kill 打断，"
+                                     "而非 launchd 未触发")
             else:
                 row["reason"] = "该时段窗口内无执行记录"
         rows.append(row)
@@ -3588,12 +3611,61 @@ def _assert_readonly():
             if _l is not None and _r is not None:
                 return _l + _r
             return None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            # ⚠️ 2026-12-19（复审 P3-6）：`"do_%s" % "POST"` 也是常见拼接法。
+            # 只在**左值是纯字面量、右侧是常量/常量元组**时折（用真正的 %
+            # 语义，格式化失败就放弃，不猜）。
+            _fmt = _fold_str(node.left, depth + 1)
+            if _fmt is None:
+                return None
+            _r = node.right
+            if isinstance(_r, ast.Tuple):
+                _args = []
+                for _e in _r.elts:
+                    _sv2 = _fold_str(_e, depth + 1)
+                    if _sv2 is None:
+                        return None
+                    _args.append(_sv2)
+                try:
+                    return _fmt % tuple(_args)
+                except Exception:
+                    return None
+            _rv = _fold_str(_r, depth + 1)
+            if _rv is None:
+                return None
+            try:
+                return _fmt % _rv
+            except Exception:
+                return None
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "join" and node.args
+                and isinstance(node.func.value, ast.Constant)
+                and isinstance(node.func.value.value, str)):
+            # `"".join(["do_", "POST"])` —— 列表/元组里的字面量逐个折
+            _sep = node.func.value.value
+            _seq = node.args[0]
+            if not isinstance(_seq, (ast.List, ast.Tuple)):
+                return None
+            _parts = []
+            for _e in _seq.elts:
+                _sv3 = _fold_str(_e, depth + 1)
+                if _sv3 is None:
+                    return None
+                _parts.append(_sv3)
+            return _sep.join(_parts)
         if isinstance(node, ast.JoinedStr):
             _bits = []
             for _v in node.values:
                 if isinstance(_v, ast.Constant) and isinstance(_v.value, str):
                     _bits.append(_v.value)
                 elif isinstance(_v, ast.FormattedValue):
+                    # ⚠️ 有 conversion（`!r`/`!s`）或 format_spec 时**不折**：
+                    # `f"do_{'POST'!r}"` 的真实值是 `'POST'`（带引号），
+                    # 折成 do_POST 是**假阳性**；宁可放过这种形态。
+                    if _v.conversion not in (-1, None):
+                        return None
+                    if getattr(_v, "format_spec", None) is not None:
+                        return None
                     _sv = _fold_str(_v.value, depth + 1)
                     if _sv is None:
                         return None

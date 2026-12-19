@@ -157,6 +157,41 @@ try:
     check(_trace["warm"] is not None and _trace["warm"][2] == 3,
           f"④ 免费路径的 --limit 应经 _warm_all，实得 {_trace['warm']}")
     check(_rc4 == 0, f"④ rc 应为 0，实得 {_rc4}")
+
+    # ---------- ⑤ 免费列表行数少于服务端 total：完整性判据必须咬住 ----------
+    # ⚠️ 2026-12-19（复审 P2-2）：免费路径原先只靠 ">=900" 魔数，丢了与
+    # 代理路径同款的 total 完整性判据。t:3 服务端说 576 行、实际只回 450
+    # 行时，495+450=945 仍 >=900 → 报成功但约 126 个板块没预热。
+    # 契约：有 total 且对不上 → 仍预热已取到的部分，但 incomplete=True（rc 按失败）。
+    _trace.update(paged=0, warm=None, proxy=0)
+
+    def _fake_free5(fs, keys=None, budget_s=None):
+        if fs == "m:90+t:2":
+            return _mk_rows(495, prefix="BK"), 495
+        return _mk_rows(450, prefix="BC"), 576      # 少 126 行
+
+    M._em_free_rows = _fake_free5
+    _rc5 = WM._run(["--workers", "2"])
+    check(_trace["warm"] is not None,
+          "⑤ 仍应走免费路径预热已取到的部分")
+    _w5 = _trace["warm"]
+    check(_w5 and _w5[3] is True,
+          f"⑤ total 对不上时 incomplete 必须为 True（否则残缺被报成成功），"
+          f"实得 codes={len(_w5[0]) if _w5 else 0} incomplete="
+          f"{_w5[3] if _w5 else None}")
+
+    # total 对得上 → incomplete=False（别永远置 True）
+    _trace.update(paged=0, warm=None, proxy=0)
+
+    def _fake_free6(fs, keys=None, budget_s=None):
+        if fs == "m:90+t:2":
+            return _mk_rows(495, prefix="BK"), 495
+        return _mk_rows(576, prefix="BC"), 576
+
+    M._em_free_rows = _fake_free6
+    WM._run(["--workers", "2"])
+    check(_trace["warm"] and _trace["warm"][3] is False,
+          f"⑤ total 对得上时 incomplete 应为 False，实得 {_trace['warm']}")
 finally:
     M._em_free_rows = _orig_free
     M.proxy_json = _orig_proxy
