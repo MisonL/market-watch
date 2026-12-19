@@ -6,6 +6,15 @@
 
 ### Fixed
 
+- **新增 `MW_NO_CLOUD=1`：变异回归不再烧云端额度**（2026-12-19）。变异回归
+  给沙箱设的 `MW_PROBE_NO_CLOUD=1` 只挡 `probe=True` 的调用，而自检的
+  `[行情取数]` 调的是 `M.quotes()`（非探针）——东财直连被出口封禁时它每轮
+  都去打 firecrawl/keenable。426 个变异体 × 每轮 1~3 次 = 白烧几百次额度，
+  还会让 firecrawl 撞「11 req/min」限流把基线判脏。现在 `marketlib` 的四个
+  云端入口（`firecrawl_get`/`firecrawl_json`/`keenable_get`/`keenable_json`）
+  在 `MW_NO_CLOUD=1` 时直接返回 None（代理层与免费源照走），回归沙箱已带上
+  这个变量；`tests/test_proxy_config.py` 加了 ⑧d 断言（四个入口均返回 None
+  且零子进程）。生产不设该变量，行为不变。
 - **自检探针加了「生产云状态零改动」行为绊线**（2026-12-19）：上一轮把两条
   探针的泄漏逐个补了桩/重定向，但那是**手写清单** —— 清单短一截，那份生产
   状态就永远免检（12-19 的 P1 正是漏了 `keenable_get` 与 `_FB_STATS_FILE`）。

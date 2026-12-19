@@ -18,6 +18,7 @@
 | `MW_AI_DRIVER` | `sdk` | AI 调用驱动：`sdk` = 经 `src/ai_sdk_run.py` 桥用 claude-agent-sdk 驱动同一 CLI；`cli` = 直接 exec CLI（回退开关，**不带头信号后的后代清理**）。**非法值按 sdk 处理并在自检置红**。`cli` 回退同时要保证 CLI 自己的凭据路径可用（`~/.claude/settings.json` 或真实环境变量）—— sdk 桥把 `CLAUDE_CONFIG_DIR` 重定向到 `state/claude`，磁盘 settings 不再被读取 |
 | `MW_AGENT_PY` | — | 指向**预构建 venv 解释器**时，`agent/run.py` 直接 `python -m mw_agent`（容器只读镜像层跑不了 `uv run` 的写路径，且不要求装 uv）。**设了却不存在会指名报错**，不静默回落 uv |
 | `MW_PROBE_NO_CLOUD` | — | `probe=True` 时跳过 firecrawl/keenable 云端兜底（变异回归默认开） |
+| `MW_NO_CLOUD` | — | 设为 `1` 时**彻底**关闭 firecrawl/keenable 两家按量计费的云端出口（代理层照走，免费源照走）。给"要真数据、不花钱"的场景：变异回归（426 轮自检，原先每轮 1~3 次付费调用）、离线自检。**生产不要设**（会让第三级兜底消失） |
 | `MW_FC_PACE_FILE` | `~/.market-watch-firecrawl-pace.json` | firecrawl 配额窗口文件覆盖（测试隔离用） |
 | `MW_NO_LOCK` | — | 跳过 run 锁（仅调试） |
 | `MW_HOST` | `127.0.0.1` | webui 监听地址（容器里需 `0.0.0.0`） |

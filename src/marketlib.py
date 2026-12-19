@@ -3403,7 +3403,30 @@ _PROXY_FAIL_FILE = p_cache("proxy_fail.json")
 PROXY_FAIL_THRESHOLD = 3
 
 
+def _cloud_disabled():
+    """`MW_NO_CLOUD=1`：**彻底**关掉云端兜底（firecrawl / keenable）。
+
+    与 `MW_PROBE_NO_CLOUD` 的区别：那个只对 `probe=True` 的调用生效
+    （探针不该白吃额度），这个对**所有**调用生效 —— 给"要拿真实数据、
+    但绝不能花额度"的场景用：
+
+    · **变异回归**：每个变异体跑一轮完整自检，426 轮 × 每轮 1~3 次云端
+      调用 = 白烧几百次额度，还会让 firecrawl 撞上"11 req/min"限流、
+      把基线判脏。关掉之后自检走**免费**路径（东财直连不通时落到
+      腾讯/新浪），基线反而更稳。
+    · 离线/无凭据自检（`MW_SKIP_AI_PROBE` 同族用法）。
+
+    语义是"**不花钱**"，不是"**不出数据**"：`cj()` 的兜底链里代理层
+    （本机局域网，不耗额度）仍然照走；关掉的只有 firecrawl / keenable
+    这两家按量计费的云端出口。生产**不要**设这个变量（它会让第三级
+    兜底彻底消失）。
+    """
+    return os.environ.get("MW_NO_CLOUD") == "1"
+
+
 def firecrawl_get(url, timeout=None, _gw_retry=True, probe=False):
+    if _cloud_disabled():
+        return None        # MW_NO_CLOUD=1：不走按量计费的云端出口
     """经 firecrawl 云端抓取 URL，返回**原始文本**；不可用/失败返回 None。
 
     通用能力：任何 HTTP 抓取都能用，不限于 JSON 接口。
@@ -3587,6 +3610,8 @@ def _strip_fence(txt):
 
 
 def firecrawl_json(url, timeout=None, probe=False):
+    if _cloud_disabled():
+        return None        # MW_NO_CLOUD=1：不走按量计费的云端出口
     """经 firecrawl 取 JSON 并解析；失败返回 None。供 cj() 的兜底使用。"""
     txt = firecrawl_get(url, timeout=timeout, probe=probe)
     if not txt:
@@ -3777,6 +3802,8 @@ def _keenable_exec(argv, timeout):
 
 
 def keenable_get(url, timeout=None, probe=False):
+    if _cloud_disabled():
+        return None        # MW_NO_CLOUD=1：不走按量计费的云端出口
     """经 keenable 云端抓取 URL，返回**原始文本**；不可用/失败返回 None。
 
     与 `firecrawl_get` 同接口，供 `_fallback_get` 与 `feeds._curl` 使用。
@@ -3887,6 +3914,8 @@ def keenable_get(url, timeout=None, probe=False):
 
 
 def keenable_json(url, timeout=None, probe=False):
+    if _cloud_disabled():
+        return None        # MW_NO_CLOUD=1：不走按量计费的云端出口
     """经 keenable 取 JSON 并解析；失败返回 None。供 `_fallback_get` 使用。"""
     txt = keenable_get(url, timeout=timeout, probe=probe)
     if not txt:

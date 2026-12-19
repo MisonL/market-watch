@@ -6245,6 +6245,13 @@ def run(S, skip_ai=True):
                # 探针不真的打 firecrawl/keenable：变异回归只验检查器逻辑，
                # 不能把云端账号额度当燃料（w2 P1-2 的放大路径）。
                MW_PROBE_NO_CLOUD="1",
+               # 云端兜底**彻底**关闭（2026-12-19）：上面那条只挡 probe=True
+               # 的调用，而 `[行情取数]` 调的是 `M.quotes()`（非探针）——
+               # 东财直连被出口封禁时它会去打 firecrawl/keenable。
+               # 426 个变异体 × 每轮 1~3 次 = 白烧几百次额度，还会让
+               # firecrawl 撞上"11 req/min"限流、把基线判脏。关掉之后
+               # 自检走**免费**路径（东财不通就落腾讯/新浪），基线更稳。
+               MW_NO_CLOUD="1",
                # SDK 驱动（2026-12-09）：沙箱跑在宿主 python 上，没有
                # claude_agent_sdk —— 若按生产默认 sdk，[AI 通道] 的
                # "解释器无法 import SDK" 会把基线判脏（rc=1/带 ❌），

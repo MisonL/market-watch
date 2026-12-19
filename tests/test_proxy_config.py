@@ -15,6 +15,7 @@
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -272,6 +273,37 @@ finally:
         os.environ.pop("MW_PROBE_NO_CLOUD", None)
     else:
         os.environ["MW_PROBE_NO_CLOUD"] = _old_env4
+
+# ⑧d `MW_NO_CLOUD=1` 时**所有**云端出口都必须直接闭门
+#     （2026-12-19：变异回归 426 轮 × 每轮 1~3 次云端调用 = 白烧几百次
+#      额度，还会让 firecrawl 撞"11 req/min"限流、把基线判脏）
+_cl3 = []
+_old_env5 = os.environ.get("MW_NO_CLOUD")
+_orig_run3 = subprocess.run
+try:
+    os.environ["MW_NO_CLOUD"] = "1"
+
+    def _spy_run3(*a, **k):
+        _cl3.append(a[0] if a else "?")
+        raise OSError("MW_NO_CLOUD=1 时不该发云端请求")
+
+    subprocess.run = _spy_run3
+    check(M.firecrawl_get("https://nc.example/a") is None,
+          "MW_NO_CLOUD=1 时 firecrawl_get 仍返回了内容")
+    check(M.firecrawl_json("https://nc.example/a") is None,
+          "MW_NO_CLOUD=1 时 firecrawl_json 仍返回了内容")
+    check(M.keenable_get("https://nc.example/a") is None,
+          "MW_NO_CLOUD=1 时 keenable_get 仍返回了内容")
+    check(M.keenable_json("https://nc.example/a") is None,
+          "MW_NO_CLOUD=1 时 keenable_json 仍返回了内容")
+    check(not _cl3,
+          f"MW_NO_CLOUD=1 时仍发起了云端子进程：{_cl3}")
+finally:
+    subprocess.run = _orig_run3
+    if _old_env5 is None:
+        os.environ.pop("MW_NO_CLOUD", None)
+    else:
+        os.environ["MW_NO_CLOUD"] = _old_env5
 
 # ⑨ 预算耗尽后本地代理有每进程次数上限
 _orig_pj2 = M.proxy_json
