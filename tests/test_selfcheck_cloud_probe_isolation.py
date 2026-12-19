@@ -60,14 +60,27 @@ import marketlib as M  # noqa: E402
 import selfcheck as SC  # noqa: E402
 
 _CACHE = os.path.join(_SANDBOX, "state", "cache")
-_CLOUD_FILES = ("fallback_stats.json", "firecrawl_fail.json",
-                "keenable_fail.json", "keenable_usage.json")
+_STATE = os.path.join(_SANDBOX, "state")
+# 与源码 `_PROD_STATE_FILES` 同口径（缓存目录 + 状态目录）。
+_CLOUD_FILES = (("cache", "fallback_stats.json"),
+                ("cache", "firecrawl_fail.json"),
+                ("cache", "keenable_fail.json"),
+                ("cache", "keenable_usage.json"),
+                ("cache", "none_ts.json"),
+                ("cache", "ai_fail.json"),
+                ("state", "feed_health.json"),
+                ("state", "pending.json"))
+_CACHE_NAMES = tuple(_n for _k, _n in _CLOUD_FILES if _k == "cache")
+
+
+def _path(kind, name):
+    return os.path.join(_CACHE if kind == "cache" else _STATE, name)
 
 
 def _snap():
     out = {}
-    for _n in _CLOUD_FILES:
-        _p = os.path.join(_CACHE, _n)
+    for _kind, _n in _CLOUD_FILES:
+        _p = _path(_kind, _n)
         if os.path.exists(_p):
             with open(_p, "rb") as _f:
                 out[_n] = _f.read()
@@ -96,9 +109,9 @@ check("keenable_usage.json" in _ctl and "keenable_fail.json" in _ctl,
 check("fallback_stats.json" in _ctl
       and "keenable" in json.loads(_ctl["fallback_stats.json"]),
       f"对照组没写出 fallback_stats：{sorted(_ctl)}")
-for _n in _CLOUD_FILES:
+for _kind, _n in _CLOUD_FILES:
     try:
-        os.remove(os.path.join(_CACHE, _n))
+        os.remove(_path(_kind, _n))
     except OSError:
         pass
 M._kc_calls[0] = 0
@@ -174,9 +187,9 @@ check(len(_probs) == 1 and "fallback_stats.json" in _probs[0],
 
 #   种下生产哨兵后再跑两个探针：哨兵必须逐字节不变（这是"重定向清单漏了"
 #   也兜得住的那一层：不看常量，只看文件）
-for _n in _CLOUD_FILES:
+for _kind, _n in _CLOUD_FILES:
     try:
-        os.remove(os.path.join(_CACHE, _n))
+        os.remove(_path(_kind, _n))
     except OSError:
         pass
 with open(_sentinel, "w", encoding="utf-8") as _f:
@@ -191,9 +204,29 @@ check(_sh_probs == [] and _cd_probs == [],
       f"有生产哨兵时探针报问题：{_sh_probs} / {_cd_probs}")
 check(_snap() == _seed,
       f"探针改动了生产云端状态哨兵：{ {k: v[:80] for k, v in _snap().items()} }")
-for _n in _CLOUD_FILES:
+for _kind, _n in _CLOUD_FILES:
     try:
-        os.remove(os.path.join(_CACHE, _n))
+        os.remove(_path(_kind, _n))
+    except OSError:
+        pass
+
+# 3c. 绊线覆盖面：不止云端四份 —— none_ts/ai_fail/feed_health/pending
+#     这四份在项目历史上都被探针写脏过（2026-10-26 / 10-30 / 12-02），
+#     现在也要被绊线看着。
+_g2 = SC._cloud_state_guard()
+for _kind, _n in (("cache", "none_ts.json"), ("cache", "ai_fail.json"),
+                  ("state", "feed_health.json"), ("state", "pending.json")):
+    with open(_path(_kind, _n), "w", encoding="utf-8") as _f:
+        _f.write('{"probe": 1}')
+_p2 = _g2.check()
+check(len(_p2) == 4
+      and all(_n in _p2[0] or _n in " ".join(_p2) for _n in
+              ("none_ts.json", "ai_fail.json", "feed_health.json",
+               "pending.json")),
+      f"绊线没覆盖到告警静默戳/AI 熔断/板块源状态/业务状态：{_p2}")
+for _kind, _n in _CLOUD_FILES:
+    try:
+        os.remove(_path(_kind, _n))
     except OSError:
         pass
 

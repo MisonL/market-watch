@@ -12,7 +12,10 @@
   现在两个探针（`_probe_shape_502` / `_probe_cooldown`）进出时对生产
   `fallback_stats.json` / `keenable_fail.json` / `keenable_usage.json` /
   `firecrawl_fail.json` 做 `(大小, sha256)` 快照比对，改了就在问题清单里点名
-  是哪个文件、前后各是什么；`[自检对生产状态的副作用]` 再用 AST 锚住"两个
+  是哪个文件、前后各是什么；覆盖面随后扩到 **8 份**（再加 `none_ts.json`
+  告警静默戳、`ai_fail.json` AI 熔断、`feed_health.json` 面板板块源状态、
+  `pending.json` 业务状态 —— 这四份在 2026-10-26 / 10-30 / 12-02 的历史
+  事故里都被探针写脏过）。`[自检对生产状态的副作用]` 再用 AST 锚住"两个
   探针函数体里都调了 `_cloud_state_guard()`"，把绊线本身也纳入守卫。
   判据从"我记得列了哪些常量"变成"文件到底动没动"，将来新增云端状态文件时
   漏隔离会当场变红。`[实测]` 变异：把冷却探针的 `_FB_STATS_FILE` 重定向拿掉

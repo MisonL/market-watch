@@ -1973,19 +1973,47 @@ def _rm_probe(*paths):
                 pass
 
 
-#: 云端兜底的**生产**状态文件（2026-12-19 P1 的行为级绊线用）。
-#: 这里存的是**文件名**，路径按 `p_cache()` 现算 —— 与 `marketlib` 里那些
-#: 常量当前指向哪儿**无关**：探针把常量重定向了，这里照样盯着生产那一份。
-_CLOUD_STATE_NAMES = ("fallback_stats.json", "keenable_fail.json",
-                      "keenable_usage.json", "firecrawl_fail.json")
+#: 自检**绝不该**动的生产状态文件（2026-12-19 P1 的行为级绊线用）。
+#: 存的是 (目录类别, 文件名)，路径按 `p_cache()`/`p_state()` 现算 ——
+#: 与 `marketlib`/`collect`/`alert` 里那些常量当前指向哪儿**无关**：
+#: 探针把常量重定向了，这里照样盯着生产那一份。
+#:
+#: 为什么是这 8 份、而不是"所有 state 文件"：
+#: · `fallback_stats/keenable_*/firecrawl_fail` —— 云端兜底的额度、冷却与
+#:   健康度（12-19 P1 的现场：探针把它们写成假数字，还武装 900s 冷却）。
+#: · `none_ts.json` —— 告警静默戳（2026-10-30 P0：探针的 `ewma_sigma()`
+#:   取不到 σ 就 `_stamp_none()` 写**生产**，真实轮次 30 分钟内 3σ 告警
+#:   整段静默）。
+#: · `ai_fail.json` —— AI 熔断（2026-10-26：prompt 拼装探针把生产熔断写成
+#:   未来 10 分钟，期间所有推送退兜底模板，日志却写"主备双败"）。
+#: · `feed_health.json` —— 面板显示的板块源状态（2026-12-02：自检把生产
+#:   覆盖成虚构的 21/21，面板显示"板块 ok 12/12"，真实是 0/12）。
+#: · `pending.json` —— 业务状态（盯盘/采集的待办）。
+#: **不含** `rate.json`（配额计数：自检真实发包就该计数）、`dead_hosts.json`
+#: 与 `host_fail.json`（网络健康度：探针真发包真失败，理应照实记录）、
+#: `host_stat.json`（滚动成功率，同理）、`state.json`（main() 已装生产写
+#: 入守卫拦截）。
+_PROD_STATE_FILES = (("cache", "fallback_stats.json"),
+                     ("cache", "keenable_fail.json"),
+                     ("cache", "keenable_usage.json"),
+                     ("cache", "firecrawl_fail.json"),
+                     ("cache", "none_ts.json"),
+                     ("cache", "ai_fail.json"),
+                     ("state", "feed_health.json"),
+                     ("state", "pending.json"))
+
+
+def _prod_state_path(kind, name):
+    """生产状态文件的规范路径（按目录类别现算，与模块常量无关）。"""
+    return p_cache(name) if kind == "cache" else p_state(name)
 
 
 def _cloud_state_snapshot():
-    """生产云端状态文件的 (字节数, sha256) 快照；文件不存在记 None。"""
+    """生产状态文件的 (字节数, sha256) 快照；文件不存在记 None。"""
     import hashlib as _hl_csg
     _snap = {}
-    for _nm in _CLOUD_STATE_NAMES:
-        _pth = p_cache(_nm)
+    for _kind, _nm in _PROD_STATE_FILES:
+        _pth = _prod_state_path(_kind, _nm)
         try:
             with open(_pth, "rb") as _fh_csg:
                 _data = _fh_csg.read()
@@ -2005,9 +2033,12 @@ def _cloud_state_guard():
     全来自自检、`keenable_fail.json` n=11 且冷却封顶 900s）。清单没写到的
     那一份状态，**永远免检**。
     本绊线不问"哪个常量、哪条调用链"写的，只看结果：探针跑前跑后，生产那
-    四份云端状态文件必须逐字节一致。将来新增一份云端状态，只要它还叫
-    `p_cache("<名字>")` 并加进 `_CLOUD_STATE_NAMES`，任何探针漏隔离都会当场
-    变红 —— 判据从"我记得列了哪些"变成"文件到底动没动"。
+    几份状态文件必须逐字节一致。覆盖云端兜底四份 + `none_ts.json`（告警
+    静默戳）+ `ai_fail.json`（AI 熔断）+ `feed_health.json`（面板板块源
+    状态）+ `pending.json`（业务状态）—— 这几份在项目历史上**每一次**都是
+    被探针写脏过的（2026-10-26 / 10-30 / 12-02 / 12-19）。将来新增一份
+    同类文件，只要加进 `_PROD_STATE_FILES`，任何探针漏隔离都会当场变红 ——
+    判据从"我记得列了哪些"变成"文件到底动没动"。
 
     误报面：真实的 collect/watch 轮次可能在探针窗口内写这几份文件（并发）。
     窗口是毫秒级（探针全桩、不发网络包），撞上的概率极低；真撞上了提示语会
@@ -2020,13 +2051,14 @@ def _cloud_state_guard():
 
         def check(self):
             _after = _cloud_state_snapshot()
-            for _nm in _CLOUD_STATE_NAMES:
+            for _kind, _nm in _PROD_STATE_FILES:
                 if self.before.get(_nm) != _after.get(_nm):
                     self.problems.append(
                         f"探针改动了生产 {_nm}（{self.before.get(_nm)!r} → "
-                        f"{_after.get(_nm)!r}）—— 假数据已落进云端兜底"
-                        f"生产状态；若是并发的真实轮次写的，查 "
-                        f"state/cache/{_nm}")
+                        f"{_after.get(_nm)!r}）—— 假数据已落进生产状态；"
+                        f"若是并发的真实轮次写的，查 "
+                        f"{'state/cache' if _kind == 'cache' else 'state'}"
+                        f"/{_nm}")
             return self.problems
 
     return _CloudStateGuard()
