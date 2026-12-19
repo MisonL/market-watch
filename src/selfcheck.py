@@ -2184,6 +2184,14 @@ def _probe_cooldown(M):
     if not hasattr(M, "_fc_fail_get") or not hasattr(M, "_fc_fail_set"):
         return ["marketlib 缺少 _fc_fail_get/_fc_fail_set（冷却未落盘）"]
     _csg = _cloud_state_guard()      # 生产云端状态的绊线（见其 docstring）
+    # ⚠️⚠️ 2026-12-19（变异回归实测）：`MW_NO_CLOUD=1`（回归沙箱用它挡付费
+    # 调用）会让 `firecrawl_get` 在**冷却判断之前**就返回 None —— 于是本探针
+    # "冷却期内不得发包"的行为判据变成**空转**：`fc-fail-not-persisted`
+    # 变异体（`_fc_fail_set` 不落盘）在沙箱里就**漏网**了（实测
+    # `❌漏网 fc-fail-not-persisted (rc=1, ❌行=2)`）。
+    # 修法：探针期间把该变量临时摘掉 —— 这段时间里 `subprocess.run` 已被
+    # 换成"计数并抛错"的探针，**不会真的发云端请求**（下面那段自己装）。
+    _saved_nc = os.environ.pop("MW_NO_CLOUD", None)
     import ast as _astcd
     _mb3 = open(os.path.join(SRC, "marketlib.py"), encoding="utf-8").read()
     _t3 = _astcd.parse(_mb3)
@@ -2228,6 +2236,8 @@ def _probe_cooldown(M):
     finally:
         M._FC_FAIL_FILE = _saved
         M._FB_STATS_FILE = _saved_stats
+        if _saved_nc is not None:
+            os.environ["MW_NO_CLOUD"] = _saved_nc
         _rm_probe(_probe, _probe_stats)
     _csg.check()
     _cd.extend(_csg.problems)

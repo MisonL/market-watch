@@ -215,6 +215,26 @@ for _kind, _n in _CLOUD_FILES:
     except OSError:
         pass
 
+# 3b-2. `MW_NO_CLOUD=1` 不能让冷却探针空转（变异回归实测踩到：
+#      沙箱用它挡付费调用 → firecrawl_get 在冷却判断之前就返回 None →
+#      "冷却期内不得发包"的行为判据变空转 → `fc-fail-not-persisted` 变异体
+#      在沙箱里漏网）。判据：把 `_fc_fail_set` 桩成不落盘（= 那个变异体），
+#      探针**必须**报"冷却期内仍发起了 N 次 firecrawl 调用"。
+_orig_fcset = M._fc_fail_set
+_saved_nc = os.environ.get("MW_NO_CLOUD")
+try:
+    os.environ["MW_NO_CLOUD"] = "1"
+    M._fc_fail_set = lambda *a, **k: None      # 变异体：冷却不落盘
+    _cd_nc = SC._probe_cooldown(M)
+    check(any("冷却期内仍发起了" in _x for _x in _cd_nc),
+          f"MW_NO_CLOUD=1 时冷却探针对「不落盘」变异体空转了：{_cd_nc}")
+finally:
+    M._fc_fail_set = _orig_fcset
+    if _saved_nc is None:
+        os.environ.pop("MW_NO_CLOUD", None)
+    else:
+        os.environ["MW_NO_CLOUD"] = _saved_nc
+
 # 3c. 绊线覆盖面：不止云端四份 —— none_ts/ai_fail/feed_health/pending
 #     这四份在项目历史上都被探针写脏过（2026-10-26 / 10-30 / 12-02），
 #     现在也要被绊线看着。
