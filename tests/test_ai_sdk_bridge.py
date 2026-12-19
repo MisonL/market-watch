@@ -371,8 +371,14 @@ with open(_stub, "w", encoding="utf-8") as f:
             "os.environ['MW_DIR'] = os.environ['MW_SB']\n"
             "import ai_sdk_run as B\n"
             "B._become_subreaper()\n"
+            # ⚠️ 2026-12-19：mid/孙进程若继承本 stub 的 stdout/stderr 管道，
+            # 清理漏杀时 `communicate()` 会一直等管道 EOF（孙进程 sleep 300
+            # 且 ignore SIGTERM）→ 60s 超时把"漏杀"报成"测试超时"。
+            # 丢 DEVNULL 后 EOF 只取决于 stub 自身，漏杀会被下面的
+            # `_wait_gone(_gpid2)` 直接抓住。
             "mid = subprocess.Popen([sys.executable, '-B', os.environ['MW_MID'], "
-            "os.environ['MW_PIDF']])\n"
+            "os.environ['MW_PIDF']], stdout=subprocess.DEVNULL, "
+            "stderr=subprocess.DEVNULL)\n"
             "time.sleep(1.2)\n"
             "for _s in B._TERM_CODES:\n"
             "    signal.signal(_s, B._on_term)\n"
@@ -484,6 +490,87 @@ check((10, signal.SIGTERM) in _sent, f"中间层未收到 SIGTERM: {_sent}")
 check(11 in _hard5,
       f"收工过早：确认轮缺失，SIGTERM handler 里新拉起的子进程漏杀（评审 F1）: "
       f"{_hard5}")
+
+# 8.6 空快照不是「确认没有后代」（2026-12-19 压测复现）：
+#     `_proc_table` 在并行压测下会连续 3 次 ps 超时返回空表；旧实现首轮
+#     空表 → alive 空、new_seen False → 直接 break 收工，一次 SIGTERM/SIGKILL
+#     都没发，忽略 SIGTERM 的孙进程原地复活（真实表现：stub 握着 stdout
+#     管道 60s 不退，test 超时）。
+_snaps2 = [
+    {},                                     # r1: ps 三次超时 → 空表
+    {},                                     # r2: 压测持续，仍空
+    {21: (os.getpid(), "S", "")},           # r3: 终于拿到可信快照，见到后代
+]
+_calls2 = {"n": 0}
+_sent2 = []
+
+
+def _fake_table2(deadline=None):
+    i = _calls2["n"]
+    _calls2["n"] += 1
+    return _snaps2[i] if i < len(_snaps2) else _snaps2[-1]
+
+
+def _fake_signal2(pid, sig):
+    _sent2.append((pid, sig))
+    return True
+
+
+def _fake_still2(pid, ident, deadline=None):
+    return pid == 21
+
+
+B._proc_table, B._signal1, B._pid_still_ours, B._ident_of = (
+    _fake_table2, _fake_signal2, _fake_still2, _fake_ident)
+try:
+    _n6, _hard6 = B._kill_descendants(grace=0.05, _sleep=lambda _s: None)
+finally:
+    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of) = _real
+check(_calls2["n"] >= 3,
+      f"空表后应继续重试扫描（不得首轮空表就收工），实得 {_calls2['n']} 次")
+check(_n6 == 1 and 21 in _hard6,
+      f"空快照被当成收工：后代 21 没被杀（记录 {_n6} / hard {_hard6}）")
+check((21, signal.SIGTERM) in _sent2, f"后代 21 未收到 SIGTERM: {_sent2}")
+
+# 8.7 整个原预算里一次可信快照都没拿到 → 追加 1s 预算再试（仍在
+#     AI_KILL_GRACE=10s 的余量内：6+1 < 10-2）。旧实现到点直接退出、
+#     0 个后代被登记 —— 压测持续几十秒时就是这样漏杀整条 CLI 树的。
+_clk = {"t": 0.0}
+_calls3 = {"n": 0}
+_sent3 = []
+
+
+def _fake_mono3():
+    _clk["t"] += 0.02
+    return _clk["t"]
+
+
+def _fake_table3(deadline=None):
+    _calls3["n"] += 1
+    if _calls3["n"] < 8:
+        return {}                      # 原预算内全是空表
+    return {31: (os.getpid(), "S", "")}
+
+
+def _fake_signal3(pid, sig):
+    _sent3.append((pid, sig))
+    return True
+
+
+def _fake_still3(pid, ident, deadline=None):
+    return pid == 31
+
+
+B._proc_table, B._signal1, B._pid_still_ours, B._ident_of = (
+    _fake_table3, _fake_signal3, _fake_still3, _fake_ident)
+try:
+    _n7, _hard7 = B._kill_descendants(
+        grace=0.05, _sleep=lambda _s: None, _mono=_fake_mono3)
+finally:
+    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of) = _real
+check(_n7 == 1 and 31 in _hard7,
+      f"整段预算都没拿到可信快照时应追加预算重试（实得记录 {_n7} / "
+      f"hard {_hard7}、扫描 {_calls3['n']} 次）")
 
 # ---- 9. 桩 SDK 驱动 _run()：重放/回退/账本/text 模式 ----
 # 第二路评审实测过：手搓字典喂 ai_extract_* 测不到映射层 —— 把 assistant

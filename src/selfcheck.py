@@ -892,6 +892,25 @@ def _history_fallback_object(log_dates, first_push_date):
         return True
 
 
+def _history_fallback_verdict(log_dates, first_push_date):
+    """历史日回退检查「没跑成」时怎么记账：返回 `("na"|"unverified", 原因)`。
+
+    ⚠️ 2026-12-19：`_history_fallback_object` 本身有纯函数测试，但**接线**
+    （返回 False 时是否真的走 `_na_hit()` 而不是 `_unverified+=1`）没有
+    测试 —— 把判定与记账理由绑成一个纯函数，接线只需照 verdict[0] 分派，
+    并且可以直接测。
+    """
+    if not _history_fallback_object(log_dates, first_push_date):
+        return ("na",
+                f"日志覆盖的最早日期不早于推送记录起点"
+                f"（{first_push_date or '未知'}）—— 埋点前的日子已被轮转挤掉，"
+                f"回退路径无对象（计入不适用）")
+    return ("unverified",
+            "读不到任何日志日期（watch.log / .1 缺失或不可读）"
+            if not log_dates else
+            "日志覆盖到了埋点前，但取不出任何可用日期")
+
+
 def _log_covered_dates12():
     """从实际存在的 watch.log / watch.log.1 里取出被覆盖的日期。
 
@@ -11035,18 +11054,13 @@ def _main(ok_all):
                 _first12 = min([d for d in _pd12 if len(d) == 10] or [])
             except Exception:
                 _first12 = ""
-            if not _history_fallback_object(_log_covered_dates12(), _first12):
+            _v12 = _history_fallback_verdict(_log_covered_dates12(), _first12)
+            if _v12[0] == "na":
                 _na_hit()
-                print(f"  ⏭️ 不适用：日志覆盖的最早日期不早于推送记录起点"
-                      f"（{_first12 or '未知'}）—— 埋点前的日子已被轮转挤掉，"
-                      f"回退路径无对象（计入不适用）")
+                print(f"  ⏭️ 不适用：{_v12[1]}")
             else:
                 _unverified[0] += 1
-                _ld12 = _log_covered_dates12()
-                _why12 = ("读不到任何日志日期（watch.log / .1 缺失或不可读）"
-                          if not _ld12 else
-                          "日志覆盖到了埋点前，但取不出任何可用日期")
-                print(f"  ⚠️  历史日回退路径未验证：{_why12}（计入未验证）")
+                print(f"  ⚠️  历史日回退路径未验证：{_v12[1]}（计入未验证）")
 
         # ③b 历史日同样不得出现"状态与结论矛盾"（n/a + conclusion 的
         #     组合在历史日最容易出现，见 ③ 的注释）

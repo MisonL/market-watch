@@ -629,9 +629,30 @@ def _kill_descendants(grace=None, _sleep=time.sleep, _mono=time.monotonic):
     deadline = _mono() + budget
     recorded = {}
     alive = {}
-    while _mono() < deadline:
+    snap_ok = False
+    extra_used = False
+    while True:
+        if _mono() >= deadline:
+            # ⚠️ 2026-12-19（压测复现）：`_proc_table` 在并行压测下会
+            # 连续 3 次 ps 超时 → 返回**空表**（`_SNAP_VIA="none"`）。
+            # 空表不是"确实没有后代"，而旧实现在这一轮直接 `break`
+            # 收工 —— 一次清理数据都没拿到就退出，孤儿 claude 原地复活
+            # （`[实测]` tests/run_all.sh 并行 + 另一路压测时
+            # test_ai_sdk_bridge 的 stub 60s 不退出：孙进程 ignore
+            # SIGTERM 且一直握着 stdout 管道，桥从没杀过它）。
+            # 新判据：**只有拿到过可信快照**（表里看得见本进程，
+            # `_ps_table` 的验收条件）且空且无新增，才算确认收工；
+            # 若整个预算里一次可信快照都没拿到，给 1s 追加预算再试
+            # 一次（仍在 AI_KILL_GRACE=10s 的余量内，6+1 < 10-2）。
+            if not snap_ok and not recorded and not extra_used:
+                extra_used = True
+                deadline = _mono() + 1.0
+                continue
+            break
         new_seen = False
-        for p in _live_descendants(root, _proc_table(deadline)):
+        _tab = _proc_table(deadline)
+        snap_ok = bool(_tab)      # 可信快照至少含本进程
+        for p in _live_descendants(root, _tab):
             if p not in recorded:
                 recorded[p] = _ident_of(p)
                 _signal1(p, signal.SIGTERM)
@@ -639,9 +660,9 @@ def _kill_descendants(grace=None, _sleep=time.sleep, _mono=time.monotonic):
         alive = {p: i for p, i in recorded.items()
                  if _pid_still_ours(p, i, deadline)}
         if not alive:
-            if not new_seen:
-                break           # 空且无新增：已确认收工
-            _sleep(0.05)        # 有新登记就不睡长，立即再扫一轮确认
+            if not new_seen and snap_ok:
+                break           # 空且无新增且**快照可信**：已确认收工
+            _sleep(0.05)        # 有新登记/快照不可信：不睡长，立即再扫
             continue
         _sleep(0.2)
     hard = [p for p in alive if _signal1(p, signal.SIGKILL)]

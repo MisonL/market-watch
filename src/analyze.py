@@ -10716,8 +10716,12 @@ def _boot():
     # `[实测]` 全历史 7085 条 start 里 2 条孤儿，正是 2026-12-17 两次重启
     # 杀掉的（11:33 那次让自检把 11:30 槽位判成漏投）。
     #
-    # ⚠️ 只在拿到过执行锁之后才落「terminated」：抢锁失败的轮次（status
-    # 本来就是 skip_lock，由锁的赢家正常记录），这里不抢戏。
+    # ⚠️ 落「terminated」的判据是 **`_ROUND_STARTED` 已置位且 `_ROUND_ENDED`
+    # 未置位**（即"start 记录已写、end 记录还没写"的窗口），**不是**"拿到
+    # 执行锁"：`_ROUND_STARTED` 在 `acquire_lock()` 之前就置位了（start 记录
+    # 写在其后）。抢锁失败的轮次也会走 finally 写 skip_lock 的 end 记录，
+    # 只有恰好在"start 已写、finally 还没写"的窗口里被杀，才会由处理器补
+    # terminated —— 这正是不留下孤儿 start 所需的语义。
     # ⚠️ 默认 SIG_DFL 语义是"立刻死"——我们改成"先写一行再死"，增量是
     # 一次 O_APPEND（runlog 全吞异常），不会拖垮停止流程；调度器侧
     # `_kill_group` 还有 10s 宽限 + SIGKILL 兜底，不会因这行卡住退出。
