@@ -4398,8 +4398,12 @@ def _main(ok_all):
         # ⚠️ 两条**不可用**分支都要计入 `_unverified`（不只是配额那条）——
         # 「探不到」= 本项没验证成，绝不能让总体报「全部已验证」。
         if ok:
+            # ⚠️ 2026-12-19（复审 P3-12）：免费探测只覆盖**主扫**
+            # （`clist(fs, pz>=500, fid=f62, po=1)`）；定向补扫
+            # （`sector_fill_gaps`，pz=100 + 指定 fid/po）永远不走免费源。
+            # 文案里点明"主扫"，别让人把这条 ✅ 读成"整条板块链路都免费且健康"。
             print("  ✅ 板块列表可用"
-                  + ("（data.eastmoney.com 免费接口）" if _csrc == "free"
+                  + ("（data.eastmoney.com 免费接口，主扫）" if _csrc == "free"
                      else "（云端 clist）"))
         elif M.RL.exhausted():
             _unverified[0] += 1
