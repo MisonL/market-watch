@@ -2114,6 +2114,24 @@ MUTANTS = [
     # 它在 `launchctl list` 里必然不存在 → 该段应报 ❌。
     # 上一轮之所以误判，是因为我删的是**沙箱里的 plist 文件**（那属于
     # `[调度方式]`，`sched-calendar-dead` 已在测），与本段无关。
+    # ============ 补两个零覆盖段（2026-12-20，数据注入型）============
+    # `[成分股缓存]` / `[预热任务]` 此前是零覆盖段：沙箱里缓存与 warm 状态
+    # 恒为生产快照（健康），「缓存为空」「上次预热失败」这两种可行动故障
+    # 造不出来 —— 纯函数有构造值用例兜着，但**段落接线**（判据→置红）没人验。
+    ("members-cache-wiped",
+     "__DATA_MEMBERS_WIPED__",
+     "", "",
+     "[成分股缓存] 应报「成分股缓存为空」—— 有预热完成记录却缓存空了是真故障"
+     "（目录被清/warm 假成功），热点榜会以子集运行而无人知情",
+     "成分股缓存为空"),
+
+    ("warm-status-rc1-alarm",
+     "__DATA_WARM_RC1__",
+     "", "",
+     "[预热任务] 应报「上次预热 rc=1」—— 预热失败必须可见"
+     "（缓存不刷新，热点榜基数逐日变小）",
+     "上次预热 rc=1"),
+
     # ============ [调度器配置]（容器形态的"plist 对账"）============
     # 2026-12-20 新增检查项 `[调度器配置]` 的两条覆盖：容器是现在唯一的
     # 生产形态，launchd 不存在 → 以前 JOBS 表**没有任何判据**。
@@ -8033,6 +8051,50 @@ def _inj_holidays_empty(S, name, old, new, p, sc):
 #   · `section-unfailable` —— 定义与实际注入严重脱节，且语义与
 #     `meta-guard-unfailable-section` 重复，当年已删定义、漏删分支。
 # 保留这段说明是为了后人别再"补"回来。
+def _inj_members_cache_wiped(S, name, old, new):
+    """数据注入型：[成分股缓存] 的「空缓存」故障形态（2026-12-20）。
+
+    该段此前是**零覆盖段**：沙箱里 `state/cache/members/` 是生产快照
+    （健康），「缓存为空」这个可行动故障造不出来 → 判据被改坏也没人抓
+    （项目早已用 `[成分股缓存判据]` 的构造值兜住纯函数，但**段落接线**
+    仍只有真实形态能验）。这里把 members 里的 json 全删 —— 配合沙箱已有的
+    `marketwarm-status.json`（rc=0 的完成记录），`_empty_cache_verdict`
+    判 fault → 段落应报「成分股缓存为空」。
+    """
+    _md = os.path.join(S, "state", "cache", "members")
+    if not os.path.isdir(_md):
+        return False
+    _n = 0
+    for _f in os.listdir(_md):
+        if _f.endswith(".json"):
+            try:
+                os.remove(os.path.join(_md, _f))
+                _n += 1
+            except OSError:
+                pass
+    return _n > 0
+
+
+def _inj_warm_status_rc1(S, name, old, new):
+    """数据注入型：[预热任务] 的「上次失败」形态（2026-12-20）。
+
+    沙箱的 warm 状态恒为健康快照（rc=0、小时级年龄）→ `rc != 0` 与
+    「停跑 > 36h」两个分支**零覆盖**。写成 rc=1 后段落应报
+    「上次预热 rc=1（injected）—— 看 logs/marketwarm.err」。
+    """
+    import json as _js_wr
+    import time as _t_wr
+    _p = os.path.join(S, "state", "cache", "marketwarm-status.json")
+    try:
+        os.makedirs(os.path.dirname(_p), exist_ok=True)
+        with open(_p, "w", encoding="utf-8") as _f:
+            _js_wr.dump({"ts": _t_wr.time(), "rc": 1,
+                         "reason": "injected", "members": 0}, _f)
+        return True
+    except Exception:
+        return False
+
+
 _INJECTORS = {}
 # 改「沙箱源码」的注入器：签名多两个参数 (p, sc)，须在 apply_mutant 里
 # 取到 p/sc 之后调用（源码替换与这些注入互斥）。
@@ -8072,6 +8134,8 @@ _INJECTORS['feeds-risk-blocked'] = _inj_feeds_risk_blocked
 _INJECTORS['sched-selfcheck-rc2-alarm'] = _inj_sched_selfcheck_rc2_alarm
 _INJECTORS['sched-agent-rc1-alarm'] = _inj_sched_agent_rc1_alarm
 _INJECTORS['sched-agent-rc1-misclassified'] = _inj_sched_agent_rc1_misclassified
+_INJECTORS['members-cache-wiped'] = _inj_members_cache_wiped
+_INJECTORS['warm-status-rc1-alarm'] = _inj_warm_status_rc1
 
 
 def apply_mutant(S, fname, old, new, name=None):
