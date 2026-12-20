@@ -2114,6 +2114,25 @@ MUTANTS = [
     # 它在 `launchctl list` 里必然不存在 → 该段应报 ❌。
     # 上一轮之所以误判，是因为我删的是**沙箱里的 plist 文件**（那属于
     # `[调度方式]`，`sched-calendar-dead` 已在测），与本段无关。
+    # ============ [调度器配置]（容器形态的"plist 对账"）============
+    # 2026-12-20 新增检查项 `[调度器配置]` 的两条覆盖：容器是现在唯一的
+    # 生产形态，launchd 不存在 → 以前 JOBS 表**没有任何判据**。
+    ("sched-jobs-script-missing",
+     "scheduler.py",
+     '    ("watch",     "src/analyze.py",   300,   False),',
+     '    ("watch",     "src/analyze_typo.py", 300, False),',
+     "[调度器配置] 应报「脚本不存在」—— scheduler 每轮起一个必然失败的进程，"
+     "只有 logs/watch.err 里一行 traceback（warm 那种没有新鲜度判据的 job 更彻底无声）",
+     "脚本不存在 src/analyze_typo.py"),
+
+    ("sched-jobs-interval-wrong",
+     "scheduler.py",
+     '    ("watch",     "src/analyze.py",   300,   False),',
+     '    ("watch",     "src/analyze.py",   30,    False),',
+     "[调度器配置] 应报「调度间隔 30s，应为 300s」—— 节拍变了，槽位窗口/"
+     "新鲜度阈值全部按原值推导（与 launchd 的 StartInterval 对账同性质）",
+     "调度间隔 30s，应为 300s"),
+
     ("sched-phantom-job",
      "selfcheck.py",
      '    _jobs = ["com.mison.marketwatch", "com.mison.marketcollect",\n'
@@ -6047,6 +6066,17 @@ def make_sandbox(fresh_pending=False):
         _src_pl = os.path.join(_prod_la, _lbl + ".plist")
         if os.path.exists(_src_pl):
             shutil.copy2(_src_pl, _la)
+    # ⚠️ 2026-12-20：[调度器配置] 要校验 scheduler.JOBS 里每个脚本都存在，
+    # 其中 warm 指向 `tools/warm_members.py` —— 沙箱原先不镜像 tools/，
+    # 这条在沙箱里会**假红**（基线脏 → 整轮回归中止）。
+    _tl0 = os.path.join(ROOT, "tools")
+    if os.path.isdir(_tl0):
+        os.makedirs(os.path.join(S, "tools"), exist_ok=True)
+        for _tf in os.listdir(_tl0):
+            _tp = os.path.join(_tl0, _tf)
+            if os.path.isfile(_tp) and _tf.endswith(".py"):
+                shutil.copy2(_tp, os.path.join(S, "tools", _tf))
+
     # marketagent 的脚本是 agent/run.py（子目录）：拷进沙箱同构路径，否则
     # [定时任务] 基线报「脚本不存在」假红。同时拷 agent 的 marketlib 依赖
     # （run.py sys.path 上溯到 MW 根，沙箱根已有）。

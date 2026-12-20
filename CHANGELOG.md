@@ -3,6 +3,29 @@
 格式参考 Keep a Changelog；版本用日期 tag `release-YYYY-MM-DD`。
 
 ## [Unreleased]
+### Added
+
+- **新检查项 `[调度器配置]`（容器形态的"plist 对账"，2026-12-20）**。
+  容器是现在唯一的生产形态，而 launchd 不存在 → `[定时任务]` 整段记
+  「不适用」，于是「脚本在不在 / 该有的 job 在不在 / 节拍对不对」在生产上
+  **从来没跑过**。故障形态很安静：`scheduler.JOBS` 指向不存在的脚本 →
+  调度器每轮 spawn 一个立即 exit≠0 的 python，只有 `logs/<name>.err` 里
+  一行 traceback；`warm` 这种没有新鲜度判据的 job 更是彻底无声（缓存吃到
+  TTL 后热点榜退化成子集）。
+  判据（`_sched_jobs_problems()`）：
+  ① `JOBS` 非空、条目是 4 元组、job 名不重复；
+  ② 必需的 5 个 job（collect/watch/selfcheck/agent/warm）都在；
+  ③ 每个 job 的脚本在盘上存在；
+  ④ 节拍与**单源常量**一致（watch/collect 取 `SCHED_INTERVAL`，其余沿用
+     launchd 分支那张表 —— 两套部署不各写一份魔法数）；
+  ⑤ `DAILY_AT` / `RUN_AT_START` / `MAX_RUNTIME` 不得引用不存在的 job
+     （死配置：改名时不报错、配置静默失效）；
+  ⑥ 每个 job 必须有 `MAX_RUNTIME`（缺了上一轮卡死就不会被杀，该 job
+     之后永远不再触发）。
+  守卫：`tests/test_sched_config_check.py`（7 断言：干净仓库不误报 + 六种
+  缺陷各点名）。变异体：`sched-jobs-script-missing` / `sched-jobs-interval-wrong`。
+  变异框架同步镜像 `tools/` 到沙箱（否则 ③ 在沙箱里假红）。
+
 
 ### Fixed
 

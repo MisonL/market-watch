@@ -81,6 +81,21 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # src/
 # 读一份"假 launchd 状态"并按 `launchctl` 的输出格式打印 —— 于是
 # `rc=2`（自检自身异常退出）这类在真机上**恒不可达**的分支也能被覆盖。
 # 未设置 `MW_LAUNCHCTL` 时**行为与原先完全一致**（就是真 launchctl）。
+def _have_real_launchd():
+    """本机**真的有** launchd（不是回归夹具）—— 用于决定容器形态判据跑不跑。
+
+    ⚠️ 不能看 `MW_LAUNCHCTL` / `_launchctl()` 能不能跑：回归沙箱用它注入
+    **假** launchctl 输出，那会让本机"看起来有 launchd"，于是容器形态的
+    判据（[`调度器配置`]）在沙箱里永远记「不适用」→ 变异体全部漏网。
+    """
+    try:
+        return bool(shutil.which("launchctl")
+                    or os.path.exists("/bin/launchctl")
+                    or os.path.exists("/usr/bin/launchctl"))
+    except Exception:
+        return False
+
+
 def _launchctl(*args, **kw):
     """调用 launchctl；`MW_LAUNCHCTL` 可指向夹具脚本以注入假状态。
 
@@ -2538,6 +2553,102 @@ def _sched_watch_interval():
     except Exception:
         pass
     return None
+
+
+#: 容器部署下 `scheduler.JOBS` 的期望表（间隔另由单源常量提供）。
+_SCHED_REQUIRED = {
+    "collect":   "src/collect.py",
+    "watch":     "src/analyze.py",
+    "selfcheck": "src/selfcheck.py",
+    "agent":     "agent/run.py",
+    "warm":      "tools/warm_members.py",
+}
+
+
+def _sched_expected_intervals():
+    """各 job 的期望调度间隔（秒）：优先取代码单源常量（与 launchd 分支同源）。
+
+    `analyze.SCHED_INTERVAL` / `collect.SCHED_INTERVAL` 是各自的真值；
+    其余（selfcheck 86400、agent 3600、warm 86400 + DAILY_AT 08:30）沿用
+    launchd 分支里那张表的值 —— **两套部署不能各写一份魔法数**。
+    """
+    _w, _c = 300, 300
+    try:
+        import analyze as _AN_s
+        _w = int(_AN_s.SCHED_INTERVAL)
+    except Exception:
+        pass
+    try:
+        import collect as _CO_s
+        _c = int(_CO_s.SCHED_INTERVAL)
+    except Exception:
+        pass
+    return {"collect": _c, "watch": _w, "selfcheck": 86400,
+            "agent": 3600, "warm": 86400}
+
+
+def _sched_jobs_problems(root=None):
+    """容器部署：[`调度器配置`] 的判据 —— `scheduler.JOBS` 与磁盘/期望对账。
+
+    返回问题清单（空 = 通过）。
+
+    ⚠️ 为什么需要（2026-12-20）：容器是**现在唯一的生产形态**，而 launchd
+    不存在 → `[定时任务]` 整段记「不适用」。于是「脚本在不在」「该有的 job
+    在不在」「节拍对不对」这些判据在生产上**从来没跑过**。故障形态很安静：
+    `JOBS` 指向不存在的脚本 → scheduler 每轮 spawn 一个立即 exit≠0 的
+    python，只有 `logs/<name>.err` 里一行 traceback；`warm` 这种没有新鲜度
+    判据的 job 更是彻底无声（缓存吃到 TTL 后热点榜退化成子集）。
+    """
+    _root = root or DIR
+    try:
+        import scheduler as _S
+    except Exception as _e:
+        return [f"scheduler 模块导入失败（{type(_e).__name__}: {_e}）—— "
+                f"容器部署没有任何调度来源"]
+    _jobs = list(getattr(_S, "JOBS", ()) or ())
+    if not _jobs:
+        return ["scheduler.JOBS 为空 —— 一个任务都不会跑"]
+    _seen = {}
+    _probs = []
+    for _row in _jobs:
+        if not (isinstance(_row, (tuple, list)) and len(_row) >= 4):
+            _probs.append(f"JOBS 条目形状不对（应为 4 元组）：{_row!r}")
+            continue
+        _name, _script = str(_row[0]), str(_row[1])
+        if _name in _seen:
+            _probs.append(f"JOBS 里 job 名重复：{_name}")
+        _seen[_name] = (_script, _row[2])
+        if not os.path.exists(os.path.join(_root, _script)):
+            _probs.append(f"{_name}: 脚本不存在 {_script} —— scheduler 每轮起"
+                          f"一个必然失败的进程，只有 logs/{_name}.err 里一行"
+                          f" traceback")
+    for _name, _script in _SCHED_REQUIRED.items():
+        if _name not in _seen:
+            _probs.append(f"JOBS 里没有 {_name} job（{_script}）—— 这条链路"
+                          f"整段不会运行")
+    for _name, _want in _sched_expected_intervals().items():
+        if _name not in _seen:
+            continue
+        try:
+            _got = int(_seen[_name][1])
+        except Exception:
+            _probs.append(f"{_name}: 调度间隔不是整数（{_seen[_name][1]!r}）")
+            continue
+        if _got != _want:
+            _probs.append(f"{_name}: 调度间隔 {_got}s，应为 {_want}s"
+                          f"（槽位窗口/新鲜度阈值都按原节拍推导）")
+    # 日历 / 启动即跑 / 超时三张表必须只引用真实的 job（多余的键是死配置：
+    # 改名时不报错，配置静默失效）。
+    _maxr = getattr(_S, "MAX_RUNTIME", {}) or {}
+    for _attr in ("DAILY_AT", "RUN_AT_START"):
+        for _k in (getattr(_S, _attr, {}) or {}):
+            if _k not in _seen:
+                _probs.append(f"{_attr} 里的 {_k} 不是 JOBS 里的 job（死配置）")
+    for _name in _seen:
+        if _name not in _maxr:
+            _probs.append(f"{_name} 没有 MAX_RUNTIME —— 上一轮卡死时不会被杀，"
+                          f"该 job 之后永远不再触发")
+    return _probs
 
 
 def _sandbox_by_env(mw_dir_env):
@@ -18665,6 +18776,32 @@ def _main(ok_all):
     # 写的 rc=1 / rc≥2 分支实际不可达。本项读 agent 自己落的
     # `agent/state/last_run_result.json`（只在**真跑**时写），是唯一能在
     # 次日 14:2x 回答"昨天收盘后那轮调研到底成没成"的判据。
+    print("\n[调度器配置]")
+    try:
+        # ⚠️ 2026-12-20：与 [定时任务] 分工 —— launchd 形态由 plist 对账覆盖，
+        # **容器形态**（现在唯一的生产形态）由这一节覆盖：`scheduler.JOBS`
+        # 就是容器里的"plist"。原先容器里 `[定时任务]` 整段记「不适用」，
+        # 于是"脚本在不在/该有的 job 在不在/节拍对不对"在生产上从没跑过。
+        # 判据取「本机有没有真 launchd」而不是 `in_container()`：
+        # 回归沙箱既不是容器、也没有真 launchd（Linux 宿主）—— 用
+        # `in_container()` 会让本节在沙箱里永远「不适用」、变异体全漏网。
+        if _have_real_launchd():
+            print("  ⏭️ 不适用：本机由 launchd 调度 —— plist 对账见 [定时任务]")
+            _na_hit()
+        else:
+            _sp16 = _sched_jobs_problems()
+            if _sp16:
+                for _x16 in _sp16:
+                    print(f"  ❌ {_x16}")
+                ok_all = False
+            else:
+                import scheduler as _S16
+                print(f"  ✅ {len(getattr(_S16, 'JOBS', ()) or ())} 个 job："
+                      f"脚本齐、节拍与单源常量一致、超时/日历表无死配置")
+    except Exception as _e16:
+        print(f"  ❌ 调度器配置检查失败: {_e16}")
+        ok_all = False
+
     print("\n[调研 Agent]")
     try:
         _ag_rec = None
