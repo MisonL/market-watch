@@ -162,3 +162,10 @@ print("NEW_UNV:", M._fail_lines(out2, "未验证") - b_unv)
   后面加了 `**({"_ts_unknown": True} if …)` 一行 → 替换后语法错误 → 注入被
   拒（`[变异体] ts-drop: 变异后 marketlib.py 语法错误（第 5950 行: unexpected
   indent）`）。已改为「改键名、保留逗号」，单跑复核（2026-12-20）。
+
+## 附：`tests/test_sigterm_end_record.py` 也会偶发超时（同属 Mac 负载）
+
+它起 3 个子进程、等 SIGTERM 后 30s 内退出。Mac 满载时（别的会话 + 34 个
+登录用户）偶发 `FAIL: ② analyze 收到 SIGTERM 后 30s 没退出`，单跑
+`ALL PASS (SIGTERM 收尾 18 个断言)`。与 kline 那条同属"环境偶发"，
+别当回归。要分清：看失败清单里是不是这两条。
