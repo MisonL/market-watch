@@ -207,5 +207,31 @@ if os.path.exists(_pushes):
     check(_n_buy == 0,
           f"历史推送里仍有 {_n_buy} 条被判成「买入」指令 —— "
           f"全量扫描应该归零（原误伤就是那条 '')")
+    # ⚠️ 2026-12-20：**本地历史可能是旧的**（Mac 冷备只到 12-14，而生产
+    # 到 12-18）—— 于是"本地绿"会被误读成"生产也绿"。实测教训：
+    # 12-15 那条「科技硬件链不宜逢跌买入」只在生产历史里，Mac 上跑这条
+    # ⑤ 是**通过**的，是 Linux 远端副本（带生产历史）才抓出来。
+    # 这里显式打一条覆盖范围警告，不改判定（否则冷备每次都会红）。
+    import datetime as _dt5
+    _rows5 = []
+    with open(_pushes, encoding="utf-8") as _f5:
+        for _ln5 in _f5:
+            try:
+                _r5 = json.loads(_ln5)
+            except Exception:
+                continue
+            _rows5.append(_r5)
+    _newest5 = max((str(_r5.get("t") or "") for _r5 in _rows5), default="")[:10]
+    if _newest5:
+        try:
+            _age5 = (_dt5.date.today()
+                     - _dt5.date.fromisoformat(_newest5)).days
+        except Exception:
+            _age5 = None
+        if _age5 is not None and _age5 > 3:
+            print(f"  ⚠️  本地推送历史只到 {_newest5}（比今天旧 {_age5} 天、"
+                  f"{len(_rows5)} 条）—— 本项只覆盖到旧数据；"
+                  f"生产最新数据要在带生产历史的副本上核"
+                  f"（见 docs/process/2026-12-20-advice-negation.md）")
 
 print(f"ALL PASS (否定事实不是买入指令 {_ok} 个断言)")
