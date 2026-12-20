@@ -134,3 +134,31 @@ print("NEW_UNV:", M._fail_lines(out2, "未验证") - b_unv)
 
 结论：跑全量测试时**别把这一条偶发红当成回归**，看它是不是这条；
 真要判死，用容器里的产物或先单跑复核。
+
+## 全量回归结果（2026-12-19 23:35 → 2026-12-20 06:5x，Linux 远端）
+
+- **426 条 + 1 条空操作对照：抓住 409 / 漏网 11 / 跳过 6**；空操作对照**干净**
+  （`✅空操作对照干净`，判据未被污染）。
+- 检查段覆盖：**108 段，命中 104 段，零覆盖 4 段** —— 零覆盖的全是
+  launchd/预热/成分股形态段（`[定时任务]`、`[调度方式]`、`[成分股缓存]`、
+  `[预热任务]`），Linux 宿主机上不跑（生产容器里同样是 na）。
+
+### 11 条漏网的归因（全部已定位、无真盲区）
+
+| 变异体 | 归因 | 验证 |
+|---|---|---|
+| harden-log-underlist / harden-log-overlist / sched-phantom-job / rotate-drop-collect-call / sched-selfcheck-rc1-not-alarm / sched-selfcheck-rc2-alarm / sched-agent-rc1-alarm / sched-agent-rc1-misclassified / sched-resident-rc-forgotten / hot-ttl-exceeds-interval（10 条） | Linux 沙箱没有 launchd plist → `[定时任务]`/`[调度方式]`/`[鲁棒性守卫]` 的 launchd 判据不运行 | **macOS 单跑 10/10 全抓住**（`MW_ONLY=...`，2026-12-20 09:0x 实测） |
+| delivery-verdict-hardcoded-fail（1 条） | 锚文本「当日 analyze 已」是**日期依赖**的（休市日变「最近交易日 …」）→ 假漏网 | 改锚为「轮**以 error 结束」后单跑 ✅抓住（`7385d23`） |
+
+### 6 条跳过的归因（全部已归因）
+
+- `sched-calendar-dead` / `sched-processtype-background` / `sched-wrong-script` /
+  `sched-selfcheck-no-runatload`：数据注入型，沙箱无 plist 时注入器返回 False
+  → 记「锚点未匹配，跳过」✅（设计如此，Linux 上本就无法注入）。
+- `audit-trail-stops`：Linux 上锚点未匹配跳过；**macOS 单跑 ✅抓住**
+  （`rc=1, ❌行=1, 段=[执行流水新鲜度]`，2026-12-20 09:23 实测）—— 不是盲区，
+  是 Linux 沙箱里 runs.jsonl 形态不同导致锚点没对上。
+- `ts-drop`：**变异体本身有问题** —— 替换串以 `}` 收尾，而 2026-12-17 在其
+  后面加了 `**({"_ts_unknown": True} if …)` 一行 → 替换后语法错误 → 注入被
+  拒（`[变异体] ts-drop: 变异后 marketlib.py 语法错误（第 5950 行: unexpected
+  indent）`）。已改为「改键名、保留逗号」，单跑复核（2026-12-20）。
