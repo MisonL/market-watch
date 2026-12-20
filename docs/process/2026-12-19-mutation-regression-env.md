@@ -169,3 +169,10 @@ print("NEW_UNV:", M._fail_lines(out2, "未验证") - b_unv)
 登录用户）偶发 `FAIL: ② analyze 收到 SIGTERM 后 30s 没退出`，单跑
 `ALL PASS (SIGTERM 收尾 18 个断言)`。与 kline 那条同属"环境偶发"，
 别当回归。要分清：看失败清单里是不是这两条。
+
+## 附：`tests/test_ai_sdk_bridge.py` 在满载 Mac 上也会偶发红
+
+它量"桥收到 SIGTERM 后清理耗时"，断言 `< AI_KILL_GRACE - 2`（= 8s）。
+满载时桩进程的清理路径被 CPU 饿到 32.9s → `❌ 清理耗时 32.9s 距看门狗 10s
+不足 2s 余量`；单跑 `ALL PASS (94 断言)`。同 kline / sigterm 两条，
+属环境偶发，不是回归。生产机器负载低，这一条在那里稳定。

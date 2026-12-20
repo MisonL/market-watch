@@ -1593,6 +1593,15 @@ def _snap_stubs():
                                     # 不在 _snap_stubs 名单里」）。
                                     "keenable_get", "_FB_STATS_FILE",
                                     "_KC_FAIL_FILE", "_KC_USAGE_FILE",
+                                    # ⚠️ 2026-12-20（P2-3/P3-1）：[跨进程冷却]
+                                    # 探针为了让行为判据在**没装 firecrawl CLI**
+                                    # 的宿主上也能走到，临时把这两个路径指到
+                                    # 存在的文件；又重定向了全局 pace 文件。
+                                    # 桩了就必须进名单 —— 本条由 [桩泄漏] 的
+                                    # AST 覆盖面扫描当场抓出（「3 个被桩符号不在
+                                    # _snap_stubs 名单里」），那一轮 rc=1。
+                                    "_FIRECRAWL_NODE", "_FIRECRAWL_CLI",
+                                    "_FC_PACE_FILE",
                                     "PENDING", "DCACHE_FILE", "DEAD_HOST_FILE",
                                     "_FC_FAIL_FILE", "_PERM_DEAD_LOG_FILE",
                                     "_LEVELS_NONE_FILE",
