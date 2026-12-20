@@ -176,3 +176,32 @@ print("NEW_UNV:", M._fail_lines(out2, "未验证") - b_unv)
 满载时桩进程的清理路径被 CPU 饿到 32.9s → `❌ 清理耗时 32.9s 距看门狗 10s
 不足 2s 余量`；单跑 `ALL PASS (94 断言)`。同 kline / sigterm 两条，
 属环境偶发，不是回归。生产机器负载低，这一条在那里稳定。
+
+## 附：Linux 副本跳过的那 4 条测试，已在**生产容器内**跑通（2026-12-20）
+
+远端副本跑全量时 `test_agent_*` / `test_threshold_fallback_sync` 4 条被
+`run_all.sh` 按「解释器缺失」跳过 —— 因为它们要 import `claude_agent_sdk`，
+走 `agent/.venv`，而那份副本没拷 venv（Mac 的 venv 是 darwin 二进制，不能挪；
+远端 `pip install` 又出不去网）。
+
+但它们**不该算"未验证"**：把测试文件拷进生产容器、用容器自己的 python 跑：
+
+```bash
+docker cp tests/test_agent_summary_quality.py market-watch:/app/tests/
+docker exec -u root market-watch chmod 0644 /app/tests/test_agent_summary_quality.py
+docker exec -w /app market-watch python3 tests/test_agent_summary_quality.py
+```
+
+`[实测]` 4 条全过（生产镜像里 `Dockerfile.ai` 装了 SDK）：
+
+| 测试 | 结果 |
+| --- | --- |
+| `test_agent_summary_quality.py` | ALL PASS |
+| `test_agent_memory_seed.py` | ALL PASS（21 断言） |
+| `test_threshold_fallback_sync.py` | ALL PASS（26 断言） |
+| `test_agent_summary_market_terms.py` | ALL PASS（12 放行 + 13 拦下 + 3 中性化） |
+
+跑完 `rm -rf /app/tests`（容器内是临时的，重建即消失）。
+
+结论：这 4 条是**夹具环境**缺口，不是代码缺口；生产平台上的验证以容器内
+跑通为准。下次再看到「4 跳过」，知道去哪里补这一刀。
