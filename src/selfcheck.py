@@ -88,12 +88,21 @@ def _have_real_launchd():
     **假** launchctl 输出，那会让本机"看起来有 launchd"，于是容器形态的
     判据（[`调度器配置`]）在沙箱里永远记「不适用」→ 变异体全部漏网。
     """
+    # ⚠️ 本文件顶部**不 import shutil**（保持依赖最小，见文件头约定）——
+    # 第一版用了 `shutil.which`，被自检自己的 `[未绑定全局名]` 当场抓出
+    # （`_have_real_launchd() 引用了未绑定的全局名 shutil`），运行期必抛
+    # NameError。这里只用 os。
     try:
-        return bool(shutil.which("launchctl")
-                    or os.path.exists("/bin/launchctl")
-                    or os.path.exists("/usr/bin/launchctl"))
+        for _p in ("/bin/launchctl", "/usr/bin/launchctl",
+                   "/usr/local/bin/launchctl", "/opt/homebrew/bin/launchctl"):
+            if os.path.exists(_p):
+                return True
+        for _d in (os.environ.get("PATH") or "").split(os.pathsep):
+            if _d and os.path.exists(os.path.join(_d, "launchctl")):
+                return True
     except Exception:
-        return False
+        pass
+    return False
 
 
 def _launchctl(*args, **kw):
