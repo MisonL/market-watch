@@ -2191,7 +2191,9 @@ def _probe_cooldown(M):
     # `❌漏网 fc-fail-not-persisted (rc=1, ❌行=2)`）。
     # 修法：探针期间把该变量临时摘掉 —— 这段时间里 `subprocess.run` 已被
     # 换成"计数并抛错"的探针，**不会真的发云端请求**（下面那段自己装）。
-    _saved_nc = os.environ.pop("MW_NO_CLOUD", None)
+    # ⚠️ 2026-12-20 评审 P2-1：pop 必须紧贴 `try:` 之前 —— 原先它在 ast
+    # 解析块之前，那几步（open/parse/walk）抛异常不会走 finally，
+    # `MW_NO_CLOUD` 就永久丢了（沙箱随后可能真发付费请求）。
     import ast as _astcd
     _mb3 = open(os.path.join(SRC, "marketlib.py"), encoding="utf-8").read()
     _t3 = _astcd.parse(_mb3)
@@ -2209,9 +2211,30 @@ def _probe_cooldown(M):
     _saved = M._FC_FAIL_FILE
     _probe_stats = os.path.join(CACHE_DIR, "_selfcheck_fc_stats_probe.json")
     _saved_stats = M._FB_STATS_FILE
+    # ⚠️ 2026-12-20 评审 P3-1：探针若发现冷却**真失效**，`firecrawl_get` 会
+    # 走到 `_fc_pace()` 写**全局** pace 文件（`~/.market-watch-firecrawl-pace.json`，
+    # 与 MW_DIR 无关）并可能 sleep —— 探针期间一并重定向。
+    _saved_pace = getattr(M, "_FC_PACE_FILE", None)
+    _probe_pace = os.path.join(CACHE_DIR, "_selfcheck_fc_pace_probe.json")
+    # ⚠️ 2026-12-20 评审 P2-3：`firecrawl_get` 在冷却判断之后、subprocess.run
+    # 之前还有一道「node / firecrawl CLI 路径存在吗」的闸门。没装 CLI 的宿主
+    # （CI、Linux 开发机）会在这里就 return None → 探针的**行为判据**永远
+    # 走不到（只报写读不一致，不报「冷却期内仍发起了」）→ 这些机器上
+    # `fc-fail-not-persisted` 仍会漏网、测试也会红。探针期间把两个路径指到
+    # 一定存在的文件（marketlib.py 自己），finally 还原。
+    _saved_node = getattr(M, "_FIRECRAWL_NODE", None)
+    _saved_cli = getattr(M, "_FIRECRAWL_CLI", None)
+    _fake_bin = os.path.join(SRC, "marketlib.py")
+    _saved_nc = os.environ.pop("MW_NO_CLOUD", None)
     try:
         M._FC_FAIL_FILE = _probe
         M._FB_STATS_FILE = _probe_stats
+        if _saved_pace is not None:
+            M._FC_PACE_FILE = _probe_pace
+        if _saved_node is not None:
+            M._FIRECRAWL_NODE = _fake_bin
+        if _saved_cli is not None:
+            M._FIRECRAWL_CLI = _fake_bin
         M._fc_fail_set(time.time() + 12345)
         _back = M._fc_fail_get()
         if abs(_back - (time.time() + 12345)) > 60:
@@ -2236,9 +2259,15 @@ def _probe_cooldown(M):
     finally:
         M._FC_FAIL_FILE = _saved
         M._FB_STATS_FILE = _saved_stats
+        if _saved_pace is not None:
+            M._FC_PACE_FILE = _saved_pace
+        if _saved_node is not None:
+            M._FIRECRAWL_NODE = _saved_node
+        if _saved_cli is not None:
+            M._FIRECRAWL_CLI = _saved_cli
         if _saved_nc is not None:
             os.environ["MW_NO_CLOUD"] = _saved_nc
-        _rm_probe(_probe, _probe_stats)
+        _rm_probe(_probe, _probe_stats, _probe_pace)
     _csg.check()
     _cd.extend(_csg.problems)
     return _cd

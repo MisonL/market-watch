@@ -7133,15 +7133,20 @@ _DUR_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:分钟|小时|秒钟|秒|毫秒|ms)")
 # 每次运行的沙箱目录名都不同 → 行文本一字不差、只有路径在变 → 差集照样把它
 # 当成「新增未验证行」→ 空操作对照被误判（rc=0、❌数=0）。与时长归一化同理：
 # 判据关心的是「这条行有没有新冒出来」，不是临时目录叫什么。
-_TMP_PATH_RE = re.compile(
-    r"/tmp/[^\s'\":,)、。]+"
-    r"|(?:/private)?/var/folders/[^\s'\":,)、。]+")
+# ⚠️ 2026-12-20 评审 P2-2：**只归一化随机的沙箱根目录名**，不能把整条
+# 路径（含子目录/文件名）都抹掉 —— 第一版把 `/tmp/...` 整条替换成
+# `<临时路径>`，于是 `mw_mut_aaa/LaunchAgents/com.mison.marketwatch.plist`
+# 与 `.../other.plist` 归一化后变成同一行 → 靠文件名区分的失败行被合并、
+# 变异体假漏网。现在只把 `<...>/mw_mut_<随机>` 换成 `<沙箱>`，后面的相对
+# 路径原样保留；字符类也收紧（不吞中文标点、不碰 URL 里的 /tmp/）。
+_SANDBOX_ROOT_RE = re.compile(
+    r"(?:/[A-Za-z0-9_.-]+)*/mw_mut_[A-Za-z0-9_]+")
 
 
 def _norm_diff_text(t):
-    """比对用的行归一化：墙钟时长数字 + 临时路径占位符。"""
+    """比对用的行归一化：墙钟时长数字 + **沙箱根目录**占位符。"""
     t = _DUR_RE.sub("<时长>", t)
-    return _TMP_PATH_RE.sub("<临时路径>", t)
+    return _SANDBOX_ROOT_RE.sub("<沙箱>", t)
 
 # 沙箱**基线**本来就有的未验证段（休市日新鲜度、AI 冒烟被 MW_SKIP_AI_PROBE
 # 跳过…）。判「新增加了的未验证」时必须减掉它，否则全员假绿。
@@ -8216,7 +8221,10 @@ def _run_one_mutant(_mut, _emit):
     # ⚠️ 这是**判据侧**的归一化，不是改变异体定义：锚保持人类可读的原文，
     # 免得将来有人照着 `<时长>` 去写锚（那会退化成对占位符的匹配）。
     if must_contain:
-        _mc_norm = _DUR_RE.sub("<时长>", " ".join(must_contain.split()))
+        # ⚠️ 2026-12-20 评审 P3-2：与失败行用**同一套**归一化（时长 + 沙箱
+        # 根目录）。原先只过 `_DUR_RE` —— 将来锚里若出现沙箱路径，
+        # 归一化后的失败行永远不含原路径 → 假漏网。
+        _mc_norm = _norm_diff_text(" ".join(must_contain.split()))
         if _mc_norm != must_contain:
             import sys as _sys_dn
             print(f"[变异体] {name}: must_contain 含时长数字，比对时已归一化为 "

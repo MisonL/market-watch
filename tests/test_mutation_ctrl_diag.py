@@ -108,6 +108,24 @@ assert _r["status"] == "clean", _r
 assert _r["line"] is None, _r["line"]
 print("PASS 6 tmp-path-drift-is-not-pollution")
 
+# 7) 沙箱根不同但**相对路径/文件名不同** → 仍必须判新增失败（不能把
+#    整条路径都抹掉、把有判别力的内容归一化没了。2026-12-20 评审 P2-2）
+_b7 = "[甲]\n ⚠️ 打不开 '/tmp/mw_mut_aaa/LaunchAgents/x.plist' 未验证\n"
+_c7 = "[甲]\n ⚠️ 打不开 '/tmp/mw_mut_bbb/LaunchAgents/other.plist' 未验证\n"
+_r7 = _with((set(), SM._fail_lines(_b7, "未验证"), 0), (0, _c7))
+_restore()
+assert _r7["status"] == "polluted", _r7
+assert _r7["line"] and "新增未验证" in _r7["line"], _r7["line"]
+print("PASS 7 relative-path-diff-still-pollutes")
+
+# 8) 沙箱根不同、相对路径相同 → 仍判干净（路径漂移不算新增）
+_b8 = "[甲]\n ⚠️ 打不开 '/var/folders/ab/cd/T/mw_mut_aaa/LaunchAgents/x.plist' 未验证\n"
+_c8 = "[甲]\n ⚠️ 打不开 '/var/folders/ab/cd/T/mw_mut_bbb/LaunchAgents/x.plist' 未验证\n"
+_r8 = _with((set(), SM._fail_lines(_b8, "未验证"), 0), (0, _c8))
+_restore()
+assert _r8["status"] == "clean", _r8
+print("PASS 8 mac-tmpdir-root-drift-is-clean")
+
 # 5) `_INJECTORS_SRC` 注册必须真被 apply_mutant 分派（2026-12-07 实测回归）
 # 缺陷：apply_mutant 的分派原为**硬编码 3 个名字的元组**，新注入器注册进
 # `_INJECTORS_SRC` 后从未被调用 —— apply 落到裸逐字替换返回 True，注入器

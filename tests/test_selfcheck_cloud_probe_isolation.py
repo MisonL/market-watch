@@ -235,6 +235,56 @@ finally:
     else:
         os.environ["MW_NO_CLOUD"] = _saved_nc
 
+# 3b-3. 异常路径不得把 `MW_NO_CLOUD` 丢在探针里（2026-12-20 评审 P2-1）：
+#      pop 必须在 `try:` 紧前 —— 之前它在 ast 解析块之前，那几步抛异常
+#      不会走 finally → 沙箱随后失去云端关闭标志、可能真发付费请求。
+import builtins as _bi
+_orig_bopen = _bi.open
+
+
+def _boom_open(*_a, **_k):
+    if _a and str(_a[0]).endswith("marketlib.py"):
+        raise OSError("simulated open failure")
+    return _orig_bopen(*_a, **_k)
+
+
+_saved_nc3 = os.environ.get("MW_NO_CLOUD")
+try:
+    os.environ["MW_NO_CLOUD"] = "1"
+    _bi.open = _boom_open
+    try:
+        SC._probe_cooldown(M)
+    except OSError:
+        pass
+    check(os.environ.get("MW_NO_CLOUD") == "1",
+          "冷却探针在异常路径把 MW_NO_CLOUD 丢了（finally 没覆盖到 pop）")
+finally:
+    _bi.open = _orig_bopen
+    if _saved_nc3 is None:
+        os.environ.pop("MW_NO_CLOUD", None)
+    else:
+        os.environ["MW_NO_CLOUD"] = _saved_nc3
+
+# 3b-4. 没装 firecrawl/node CLI 的宿主上，探针的行为判据也得能走到
+#      （2026-12-20 评审 P2-3）：`firecrawl_get` 在冷却判断之后还有一道
+#      「CLI 路径存在吗」的闸门 —— 不走真 CLI 的宿主会在这里 return None，
+#      于是永远报不出「冷却期内仍发起了」。
+_orig_fcset2 = M._fc_fail_set
+_orig_node2, _orig_cli2 = M._FIRECRAWL_NODE, M._FIRECRAWL_CLI
+try:
+    M._fc_fail_set = lambda *a, **k: None      # 变异体：冷却不落盘
+    M._FIRECRAWL_NODE = "/nonexistent/node"
+    M._FIRECRAWL_CLI = "/nonexistent/firecrawl"
+    _cd_nocli = SC._probe_cooldown(M)
+    check(any("冷却期内仍发起了" in _x for _x in _cd_nocli),
+          f"无 CLI 宿主上冷却探针空转了：{_cd_nocli}")
+    check(M._FIRECRAWL_NODE == "/nonexistent/node"
+          and M._FIRECRAWL_CLI == "/nonexistent/firecrawl",
+          "探针没有还原 _FIRECRAWL_NODE/_FIRECRAWL_CLI")
+finally:
+    M._fc_fail_set = _orig_fcset2
+    M._FIRECRAWL_NODE, M._FIRECRAWL_CLI = _orig_node2, _orig_cli2
+
 # 3c. 绊线覆盖面：不止云端四份 —— none_ts/ai_fail/feed_health/pending
 #     这四份在项目历史上都被探针写脏过（2026-10-26 / 10-30 / 12-02），
 #     现在也要被绊线看着。
