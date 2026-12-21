@@ -6084,6 +6084,77 @@ def make_sandbox(fresh_pending=False):
         _src_pl = os.path.join(_prod_la, _lbl + ".plist")
         if os.path.exists(_src_pl):
             shutil.copy2(_src_pl, _la)
+    # ⚠️ 2026-12-21：**Linux 宿主没有 `~/Library/LaunchAgents`** → 沙箱里连一个
+    # plist 都没有 → `[定时任务]` / `[调度方式]` 整段零覆盖，针对它们的 10 条
+    # 变异体在 Linux 上**永远漏网**（此前只能去 macOS 单跑补验）。
+    # 这里按**与生产 plist 同构**的内容合成 5 个（宿主已有真 plist 时以真的为准）：
+    #   · ProgramArguments[1] 的基名必须是判据期望的脚本名；
+    #   · StartInterval 取代码单源常量（watch/collect 用 SCHED_INTERVAL）；
+    #   · selfcheck 必须 RunAtLoad=true（`[调度方式]` 对一次性任务的断言）；
+    #   · StandardOut/ErrorPath 的**目录**必须是 `S/logs`、基名必须出现在对应
+    #     脚本的 `harden_logs(...)` 实参里（`[定时任务]` 3c 的交叉核对）。
+    # 伪 launchctl（`fake_launchctl`）从 plist 目录构建 `list` 输出，
+    # 状态（runs/rc）来自 `launchctl_state.json` —— 两者都已就位。
+    def _sched_const(_path, _name, _default=300):
+        try:
+            with open(_path, encoding="utf-8") as _f:
+                _m = re.search(r"^%s\s*=\s*(\d+)" % re.escape(_name),
+                               _f.read(), re.M)
+            return int(_m.group(1)) if _m else _default
+        except Exception:
+            return _default
+
+    _an_sched = _sched_const(os.path.join(SRC, "analyze.py"), "SCHED_INTERVAL")
+    _co_sched = _sched_const(os.path.join(SRC, "collect.py"), "SCHED_INTERVAL")
+    _py_bin = sys.executable
+    _pl_specs = (
+        # (label, 脚本相对沙箱根, StartInterval, RunAtLoad, out, err)
+        ("com.mison.marketwatch", "src/analyze.py", _an_sched, False,
+         "stdout.log", "stderr.log"),
+        ("com.mison.marketcollect", "src/collect.py", _co_sched, False,
+         "collect.out", "collect.err"),
+        ("com.mison.marketwebui", "src/webui.py", None, True,
+         "webui.out", "webui.err"),
+        ("com.mison.marketselfcheck", "src/selfcheck.py", 86400, True,
+         "selfcheck.out", "selfcheck.err"),
+        ("com.mison.marketagent", "agent/run.py", 3600, False,
+         "agent.out", "agent.err"),
+        # ⚠️ 代理隧道（常驻 ssh）：沙箱 config 里配了 proxy（生产那份带
+        # `socks5h://…`），`[定时任务]` 的 `_proxy_job_verdict` 于是要求它
+        # 「已加载」；缺这条 plist 基线就报「代理隧道未加载」（2026-12-21
+        # 实测）。ProgramArguments 不是 python，3c 只校验可执行文件存在。
+        ("com.mison.marketproxy", None, None, True, None, None),
+    )
+    for _lbl, _rel, _si, _rload, _o, _e in _pl_specs:
+        _dst = os.path.join(_la, _lbl + ".plist")
+        if os.path.exists(_dst):
+            continue                 # 宿主有真 plist：以真 plist 为准
+        _buf = ['<?xml version="1.0" encoding="UTF-8"?>',
+                '<plist version="1.0"><dict>',
+                '<key>Label</key><string>%s</string>' % _lbl,
+                '<key>ProgramArguments</key><array>']
+        if _rel is None:
+            # 代理隧道：/usr/bin/ssh -N -D 127.0.0.1:1080（只需"可执行存在"）
+            _buf += ['<string>/usr/bin/ssh</string>',
+                     '<string>-N</string>']
+        else:
+            _buf += ['<string>%s</string>' % _py_bin,
+                     '<string>%s</string>' % os.path.join(S, _rel)]
+        _buf.append('</array>')
+        if _si is not None:
+            _buf.append('<key>StartInterval</key><integer>%d</integer>' % _si)
+        _buf.append('<key>RunAtLoad</key><%s/>'
+                    % ("true" if _rload else "false"))
+        if _o:
+            _buf.append('<key>StandardOutPath</key><string>%s</string>'
+                        % os.path.join(S, "logs", _o))
+        if _e:
+            _buf.append('<key>StandardErrorPath</key><string>%s</string>'
+                        % os.path.join(S, "logs", _e))
+        _buf.append('</dict></plist>')
+        with open(_dst, "w", encoding="utf-8") as _fh:
+            _fh.write("\n".join(_buf) + "\n")
+
     # ⚠️ 2026-12-20：[调度器配置] 要校验 scheduler.JOBS 里每个脚本都存在，
     # 其中 warm 指向 `tools/warm_members.py` —— 沙箱原先不镜像 tools/，
     # 这条在沙箱里会**假红**（基线脏 → 整轮回归中止）。
@@ -6131,7 +6202,18 @@ def make_sandbox(fresh_pending=False):
             if not _rel.startswith(".."):
                 _pa3[1] = os.path.join(S, _rel)
             else:
-                _pa3[1] = os.path.join(S, os.path.basename(_pa3[1]))
+                # ⚠️ 2026-12-21：路径**不在本仓库下**（例如把 macOS 的 plist 拷到
+                # Linux 副本上跑：`/Users/xxx/.market-watch/src/analyze.py`）。
+                # 只取 basename 会把子目录丢掉（`<S>/analyze.py`）→ `[调度方式]`
+                # 报「脚本不存在」→ 基线脏。按能对上的子目录重建。
+                _bn3 = os.path.basename(_pa3[1])
+                _sub3 = ""
+                for _cand3 in ("src", "agent", "tools"):
+                    if ("/%s/" % _cand3) in _pa3[1]:
+                        _sub3 = _cand3
+                        break
+                _pa3[1] = (os.path.join(S, _sub3, _bn3) if _sub3
+                           else os.path.join(S, _bn3))
             _d3["ProgramArguments"] = _pa3
         # ⚠️ StandardOutPath/StandardErrorPath 也要重写到沙箱（2026-11-01 加）。
         # selfcheck 的 [定时任务] 3c 现在核对**目录**（不只是 basename）——

@@ -5,6 +5,25 @@
 ## [Unreleased]
 ### Added
 
+- **变异回归：Linux 沙箱合成 launchd plist —— 最后 2 个零覆盖段补上，10 条漏网收口**
+  （2026-12-21）。此前 Linux 宿主没有 `~/Library/LaunchAgents` → 沙箱里一个 plist
+  都没有 → `[定时任务]`/`[调度方式]` 整段零覆盖：10 条 launchd 变异体在 Linux 上
+  **永远漏网**、4 条 plist 注入型直接「跳过」，只能去 macOS 单跑补验。
+  - `make_sandbox` 在**宿主没有真 plist 时**按与生产同构的内容合成 6 个（脚本路径
+    指进沙箱、`StartInterval` 取 `SCHED_INTERVAL` 单源常量、selfcheck `RunAtLoad`
+    为真、日志路径落在 `S/logs` 且基名与各脚本 `harden_logs(...)` 实参一致）；
+  - 修掉既有的 plist 路径重写缺陷：路径不在本仓库下时（例如把 macOS 的 plist
+    拷到 Linux 副本）只取 basename，把 `src/`、`agent/` 子目录丢了 → `[调度方式]`
+    报「脚本不存在」→ 基线脏。改为按能对上的子目录重建；
+  - 补 `com.mison.marketproxy` 的 plist：沙箱 config 里配了 proxy，
+    `[定时任务]` 的 `_proxy_job_verdict` 于是要求它「已加载」，缺了就报
+    「代理隧道未加载」。
+  `[实测]`（Linux 单跑，空操作对照干净）：
+  · 10 条 launchd 变异体 **10/10 全抓住**（段 `[定时任务]` / `[调度方式]` / `[鲁棒性守卫]`）；
+  · 4 条 plist 注入型 **4/4 全抓住**（此前是「锚点未匹配，跳过」）。
+  段覆盖 107/109 → **109/109**（这两段不再零覆盖）；只剩 `audit-trail-stops`
+  一条在 Linux 上因锚点对不上而跳过（macOS 单跑已验）。
+
 - **`tools/verify_multi_env.sh`：一条命令跑三处验证**（2026-12-21）。
   本地（macOS 冷备）的 `state/history` 是旧的 → 扫真实历史的用例只覆盖旧数据；
   远端 Linux 副本缺 `agent/.venv` → 4 条 agent 测试被跳过；那 4 条只能在
