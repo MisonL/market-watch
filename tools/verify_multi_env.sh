@@ -32,6 +32,7 @@ CONT="${MW_CONTAINER:-market-watch}"
 LOG_LOCAL="${MW_LOG_LOCAL:-/tmp/mw_verify_local.log}"
 LOG_REMOTE="${MW_LOG_REMOTE:-/tmp/mw_verify_remote.log}"
 LOG_CONT="${MW_LOG_CONT:-/tmp/mw_verify_container.log}"
+LOG_DEPLOY="${MW_LOG_DEPLOY:-/tmp/mw_verify_deploy.log}"
 AGENT_TESTS="test_agent_summary_quality.py test_agent_memory_seed.py test_agent_summary_market_terms.py test_threshold_fallback_sync.py"
 KNOWN_FLAKY="test_kline_jump_threshold.py test_sigterm_end_record.py test_ai_sdk_bridge.py"
 FAIL=0
@@ -164,16 +165,69 @@ else
   fi
 fi
 
+# ---------- ④ 生产代码对账（HEAD vs 容器 /app/src） ----------
+#
+# ⚠️ 别用 `rsync -c` 做这件事（2026-12-21 实测）：macOS 自带的 rsync 是
+# openrsync（protocol 29，rsync 2.6.9 兼容），**静默忽略 `-c`** —— 内容不同
+# 的文件一行都不报，于是"逐字节一致"是假的。改用 `diff -rq`（Linux 侧执行，
+# 比内容不比 mtime），并把 `git archive HEAD` 的导出推到远端再比。
+if [ "${SKIP_DEPLOY_CHECK:-0}" = "1" ]; then
+  say "④ 生产代码对账：跳过（SKIP_DEPLOY_CHECK=1）"
+else
+  say "④ 生产代码对账（容器 ${CONT}:/app/src vs git HEAD）"
+  _st=$(ssh -o BatchMode=yes "$REMOTE" \
+        "docker inspect '$CONT' --format '{{.State.Health.Status}} {{.RestartCount}}'" 2>/dev/null)
+  case "$_st" in
+    healthy*) ok "容器状态 ${_st}" ;;
+    "")       bad "取不到容器状态（${CONT}）" ;;
+    *)        warn "容器状态非 healthy：${_st}" ;;
+  esac
+  # 用 **HEAD 的导出**比，不用工作区：工作区有未提交改动时差异是预期的，
+  # 这条要回答的是「上线那份到底是不是 HEAD」——忘了部署 / 部署了没提交
+  # 两种都会露出来。
+  _tmp_head=$(mktemp -d /tmp/mw_head_XXXXXX)
+  _ok_head=0
+  git -C "$ROOT" archive HEAD src 2>/dev/null | tar -x -C "$_tmp_head" 2>/dev/null && _ok_head=1
+  if [ "$_ok_head" != "1" ]; then
+    warn "导出 HEAD 失败（git archive），跳过对账"
+  else
+    # rsync 只建目标目录本身、不建缺的上级 → 先 mkdir -p
+    ssh -o BatchMode=yes "$REMOTE" "mkdir -p /tmp/mw_head_src/src" >/dev/null 2>&1
+    if ! rsync -az "$_tmp_head/src/" "$REMOTE:/tmp/mw_head_src/src/" 2>/dev/null; then
+      bad "把 HEAD 源码推到远端失败，跳过对账"
+    elif ! ssh -o BatchMode=yes "$REMOTE" \
+        "rm -rf /tmp/app_src && mkdir -p /tmp/app_src \
+         && docker cp '$CONT:/app/src' /tmp/app_src/src >/dev/null 2>&1 \
+         && test -n \"\$(ls -A /tmp/app_src/src 2>/dev/null)\"" 2>/dev/null; then
+      bad "从容器取 /app/src 失败（或为空），跳过对账"
+    else
+      ssh -o BatchMode=yes "$REMOTE" \
+        "find /tmp/app_src/src -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null; \
+         diff -rq /tmp/mw_head_src/src /tmp/app_src/src" > "$LOG_DEPLOY" 2>&1
+      if [ -s "$LOG_DEPLOY" ]; then
+        warn "生产 src 与 HEAD 不一致 —— 可能未部署，或部署的不是 HEAD："
+        sed 's/^/      /' "$LOG_DEPLOY" | head -12
+      else
+        ok "生产 src 与 HEAD 一致（diff -rq 无输出）"
+      fi
+    fi
+  fi
+  rm -rf "$_tmp_head"
+  ssh -o BatchMode=yes "$REMOTE" "rm -rf /tmp/mw_head_src /tmp/app_src" >/dev/null 2>&1
+fi
+
 # ---------- 汇总 ----------
 say "汇总"
 _RAN=""
 [ "${SKIP_LOCAL:-0}" = "1" ]     || _RAN="$_RAN 本地"
 [ "${SKIP_REMOTE:-0}" = "1" ]    || _RAN="$_RAN 远端Linux"
 [ "${SKIP_CONTAINER:-0}" = "1" ] || _RAN="$_RAN 生产容器"
+[ "${SKIP_DEPLOY_CHECK:-0}" = "1" ] || _RAN="$_RAN 生产对账"
 _SKIPPED=""
 [ "${SKIP_LOCAL:-0}" = "1" ]     && _SKIPPED="$_SKIPPED 本地"
 [ "${SKIP_REMOTE:-0}" = "1" ]    && _SKIPPED="$_SKIPPED 远端Linux"
 [ "${SKIP_CONTAINER:-0}" = "1" ] && _SKIPPED="$_SKIPPED 生产容器"
+[ "${SKIP_DEPLOY_CHECK:-0}" = "1" ] && _SKIPPED="$_SKIPPED 生产对账"
 printf '  实际跑了:%s\n' "${_RAN:- （无）}"
 [ -n "${_SKIPPED}" ] && printf '  跳过了:%s\n' "$_SKIPPED"
 if [ "$FAIL" = "0" ]; then

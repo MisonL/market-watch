@@ -5,6 +5,16 @@
 ## [Unreleased]
 ### Added
 
+- **`tools/verify_multi_env.sh` 加第 ④ 步：生产代码对账**（2026-12-21）。
+  比对容器 `/app/src` 与 `git archive HEAD src`（`diff -rq`，比内容不比 mtime），
+  差异以 warn 列出文件 —— "忘了部署"或"部署的不是 HEAD"两种都会露出来。
+  `[实测踩坑]` 第一版用 `rsync -rnc` 做"逐字节"，两处错：
+  ① macOS 自带的 rsync 是 **openrsync**（protocol 29 / 2.6.9 兼容），**静默
+  忽略 `-c`** —— 内容不同的文件一行都不报（本地对照实验复现）；
+  ② 更糟的是我把**本地路径**拼进了在**远端执行**的 rsync 命令，源不存在 →
+  stderr 被吞 → 空输出 → 假装"一致"。改用 `git archive` 导出 + 推到远端 +
+  `diff -rq` 后立刻抓出真差异（HEAD 里的 `selfcheck_mutation.py` 还没部署）。
+
 - **变异回归：Linux 沙箱合成 launchd plist —— 最后 2 个零覆盖段补上，10 条漏网收口**
   （2026-12-21）。此前 Linux 宿主没有 `~/Library/LaunchAgents` → 沙箱里一个 plist
   都没有 → `[定时任务]`/`[调度方式]` 整段零覆盖：10 条 launchd 变异体在 Linux 上
