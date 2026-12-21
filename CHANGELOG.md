@@ -5,6 +5,13 @@
 ## [Unreleased]
 ### Added
 
+- **变异全量回归（Linux）：429 抓住 / 0 漏网 / 1 跳过，段覆盖 109/109**
+  （2026-12-21 19:00，`MW_FULL=1 MW_JOBS=3`，空操作对照干净）。
+  对照 12-20 那轮（411 / 10 / 5）：10 条 launchd 漏网与 4 条 plist 注入型跳过
+  全部收口，另加 2 条数据注入型变异体。唯一跳过的是 `audit-trail-stops`
+  （Linux 锚点对不上，macOS 单跑已验）。
+  `/app/src` 与 HEAD 逐字节一致（`tools/verify_multi_env.sh` 第 ④ 步）。
+
 - **`tools/verify_multi_env.sh` 加第 ④ 步：生产代码对账**（2026-12-21）。
   比对容器 `/app/src` 与 `git archive HEAD src`（`diff -rq`，比内容不比 mtime），
   差异以 warn 列出文件 —— "忘了部署"或"部署的不是 HEAD"两种都会露出来。

@@ -62,3 +62,17 @@ docker cp market-watch:/app/state/pending.json      /home/qdm/mw-mut/state/pendi
 docker cp market-watch:/app/state/cache/.           /home/qdm/mw-mut/state/cache/
 docker cp market-watch:/app/state/history/.         /home/qdm/mw-mut/state/history/
 ```
+
+## 全量回归结果（2026-12-21 19:00，Linux，MW_FULL=1，MW_JOBS=3）
+
+```
+抓住 429 / 漏网 0 / 跳过 1
+空操作对照干净
+检查段覆盖：109 段，被变异体命中 109 段，零覆盖 0 段
+```
+
+- 唯一跳过的是 `audit-trail-stops`（Linux 上锚点对不上，macOS 单跑已验）。
+- 对照上一轮（12-20，同样 Linux 全量）：**411 抓住 / 10 漏网 / 5 跳过** ——
+  本轮把 10 条 launchd 漏网与 4 条 plist 注入型跳过全部收口，并且新增 2 条
+  数据注入型变异体（`members-cache-wiped` / `warm-status-rc1-alarm`）。
+- 段覆盖从 105/109（两次补丁后 107/109）到 **109/109**。
