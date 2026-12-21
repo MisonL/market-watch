@@ -43,6 +43,13 @@
 > 生产必须带 override。下面每一步里的 `compose.override.yaml` 都是**宿主上那份**。
 
 ```bash
+# 0) 多环境验证（推荐）：本地 + 远端 Linux 副本 + 生产容器内的 agent 测试
+#    为什么是"三处"：本地 state/history 是旧的（扫历史用例只覆盖旧数据）；
+#    远端副本缺 agent/.venv（4 条会被判"解释器缺失"跳过）；那 4 条只能在
+#    生产容器里跑（镜像装了 SDK）。三条都绿才算真绿。
+#    `[实测]` 2026-12-21：本地 159/0、远端 155/0（4 跳过）、容器 4/4。
+bash tools/verify_multi_env.sh          # 约 12 分钟；SKIP_LOCAL=1 可只跑后两段
+
 # 1) 本机：全绿 + 打 tag（同第 1 节）
 bash tests/run_all.sh && python3 src/selfcheck.py; echo rc=$?
 # 2) 把源码同步到 81.4 的构建目录（不带 .git/state/logs/密钥类 conf）
