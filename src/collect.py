@@ -1366,6 +1366,13 @@ def _boot():
     M.harden_logs("collect.out", "collect.err")   # launchd 重定向文件收紧到 600
     M.rotate_logs("collect.out", "collect.err")   # 单代轮转（copy+截断，见 marketlib）
     try:
+        # AI 会话原文保留期（见 marketlib.prune_ai_sessions 上方实测）：
+        # 每交易日 +1.3~1.4MB、无上限。放在 collect 是因为它每 5 分钟必然
+        # 跑一轮（今天 183 次），比在 analyze 里挂更稳；失败绝不影响采集。
+        M.prune_ai_sessions()
+    except Exception as e:
+        M.log(f"AI 会话原文清理异常（忽略）：{type(e).__name__}: {e}", "ERR")
+    try:
         # main() 透传 _main() 的状态串（ok / not_trading_day / out_of_window / error）。
         # 不能只写 "ok" —— 288 次/天里约 220 次是空转，全记 ok 就分不清
         # "跑完了没事" 和 "压根没到采集那一步"。

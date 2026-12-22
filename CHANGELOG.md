@@ -5,6 +5,18 @@
 ## [Unreleased]
 ### Added
 
+- **AI 会话原文加保留期（`marketlib.prune_ai_sessions`，7 天）**（2026-12-22 巡检）。
+  `[实测]` 生产 `state/claude/projects` 14M + `state/claude-agent/projects` 8.6M，
+  每个交易日固定 +1.3~1.4MB（12-16/17/21/22 当日会话 1.42M/1.42M/1.32M/1.35M），
+  此前**没有任何保留期**：一年 400~500MB，且跟着 state 卷走、容器重建也不清。
+  挂在 `collect.main` 的 `rotate_logs` 之后（collect 每 5 分钟必跑一轮）。
+  四条硬约束：过期才删、**账本在用的 id 永不删**、只进 `claude*/projects/**`
+  （`backups`/`sessions` 不碰）、账本读不出 id 时整轮不删（宁可不清，也不能把
+  正在 resume 的会话删掉——症状会是下一轮 AI 调用失败，起因却看不出来）。
+  守卫 `tests/test_prune_ai_sessions.py`（两处变异分别报
+  `账本在用的 session_id 被删（resume 会当场失效）` 与
+  `账本损坏时行为异常`）。
+
 - **变异全量回归（Linux）：429 抓住 / 0 漏网 / 1 跳过，段覆盖 109/109**
   （2026-12-21 19:00，`MW_FULL=1 MW_JOBS=3`，空操作对照干净）。
   对照 12-20 那轮（411 / 10 / 5）：10 条 launchd 漏网与 4 条 plist 注入型跳过

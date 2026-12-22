@@ -490,6 +490,116 @@ def log(m, tag=""):
     except Exception:
         pass
 
+# ---- AI 会话原文保留期（2026-12-22）------------------------------------
+#
+# `[实测]` 生产容器里 `state/claude/projects` 14M、`state/claude-agent/projects`
+# 8.6M。每个交易日固定 +1.3~1.4MB（12-16/17/21/22 的当日会话文件分别是
+# 1.42M/1.42M/1.32M/1.35M）—— CLI 每轮 `--resume` 都把整段对话**追加**进
+# 当天那个 jsonl，而项目里**没有任何保留期**：一年就是 400~500MB，且这些
+# 文件跟着 state 卷走，容器重建也不清。
+#
+# 为什么可以删：会话账本 `state/ai_session*.json` 只指向**当天**那个 id
+# （08:30 分界跨日换新会话，见 ai_sdk_run.py 的 `_session_key`），所以隔了
+# 几天的 jsonl 永远不会被 resume 引用；留 7 天纯粹是给排障留现场
+# （今天定位「悬空条件」缺陷就是靠当天那份 jsonl 里的 AI 原文）。
+AI_SESSION_KEEP_DAYS = 7
+
+
+def _state_dir():
+    import paths as _P
+    return _P.STATE_DIR
+
+
+def _ai_session_ids(state_dir=None):
+    """账本里在用的 session_id 集合，返回 `(ids, unreadable)`。
+
+    `unreadable` 是「账本文件存在但读不出 session_id」的个数 —— 调用方必须
+    据此**放弃本轮清理**：账本坏了看不清在用的是哪个 id，照删就会把当天正在
+    resume 的那份删掉，症状是下一轮 AI 调用 resume 失败（表现为整轮取数/
+    播报失败），而起因是一次毫不相干的磁盘维护。
+    没有账本文件（全新部署 / 沙箱）时 `unreadable=0`，正常清理。
+    """
+    base = state_dir or _state_dir()
+    out = set()
+    unreadable = 0
+    try:
+        names = [n for n in os.listdir(base)
+                 if n.startswith("ai_session") and n.endswith(".json")]
+    except OSError:
+        return out, 0
+    for n in names:
+        sid = None
+        try:
+            with open(os.path.join(base, n), encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                sid = d.get("session_id")
+        except (OSError, ValueError):
+            sid = None
+        if sid:
+            out.add(str(sid))
+        else:
+            unreadable += 1
+    return out, unreadable
+
+
+def prune_ai_sessions(keep_days=AI_SESSION_KEEP_DAYS, now=None, state_dir=None):
+    """删掉超过保留期的 AI 会话原文，返回 `(删除文件数, 释放字节数)`。
+
+    安全边界（三条都是硬约束，测试逐条钉住）：
+      · 只碰 `<state>/claude*/projects/**/*.jsonl`，其它文件一律不动
+        （backups/sessions/plugins 这些同名目录一个都不进）；
+      · 账本里在用的 session_id 永不删；
+      · 只按 **mtime** 判旧，且 `keep_days` 之内的绝不删 —— 宁可不删。
+    单个文件出错只记一条日志继续，绝不把异常抛给调用方（这是每轮都会跑的
+    维护动作，不该因为一次 `PermissionError` 让采集/分析整轮失败）。
+    """
+    base = state_dir or _state_dir()
+    cutoff = (now or time.time()) - keep_days * 86400
+    keep_ids, _unreadable = _ai_session_ids(base)
+    if _unreadable:
+        # 账本读不出 id → 整轮不删（见 `_ai_session_ids` 的说明）
+        log(f"AI 会话原文清理跳过：{_unreadable} 份会话账本读不出 session_id"
+            f"（宁可不清，也不能把正在 resume 的会话删掉）", "CFG")
+        return 0, 0
+    n_del = n_bytes = n_err = 0
+    for root, dirs, files in os.walk(os.path.join(base), topdown=True):
+        # 只进 claude / claude-agent 底下的 projects 子树
+        rel = os.path.relpath(root, base)
+        parts = rel.split(os.sep)
+        if parts[0] == ".":
+            dirs[:] = [d for d in dirs if d.startswith("claude")]
+            continue
+        if not parts[0].startswith("claude"):
+            dirs[:] = []
+            continue
+        if len(parts) == 2 and parts[1] != "projects":
+            dirs[:] = []
+            continue
+        for fn in files:
+            if not fn.endswith(".jsonl"):
+                continue
+            if fn[:-6] in keep_ids:
+                continue
+            path = os.path.join(root, fn)
+            try:
+                st = os.stat(path)
+                if st.st_mtime >= cutoff:
+                    continue
+                os.unlink(path)
+                n_del += 1
+                n_bytes += st.st_size
+            except OSError as e:
+                n_err += 1
+                log(f"会话原文清理跳过 {os.path.basename(path)}："
+                    f"{type(e).__name__}: {e}", "ERR")
+    if n_del or n_err:
+        log(f"AI 会话原文清理：删 {n_del} 个 / 释放 {n_bytes // 1024}KB"
+            f"（保留 {keep_days} 天，账本在用 id 已跳过）"
+             + (f"，{n_err} 个跳过" if n_err else ""))
+    return n_del, n_bytes
+
+
 def harden_logs(*names):
     """把 launchd 重定向的 stdout/stderr（*.out/*.err）收紧到 0600。
 
