@@ -1341,6 +1341,14 @@ def _advice_hit(line, masked=None):
             # 「才轮到低吸」「该减仓了」：方位副词 + 动作同子句即为指令
             if _ADVICE_ADV_RE.search(_seg) and _w in _ADVICE_ADV_RE.search(_seg).group(0):
                 return _w
+    # 劝退类（观望）：同子句没有资金/情绪主语、且前面没有否定词才算指令
+    for _seg in re.split(r"[，。；！？、]", _body):
+        _mw = _WATCH_ADVICE_RE.search(_seg or "")
+        if not _mw or _WATCH_SUBJECT_RE.search(_seg):
+            continue
+        if _WATCH_NEG_RE.search(_seg[: _mw.start()]):
+            continue
+        return _mw.group(0)
     return None
 
 
@@ -1355,9 +1363,29 @@ def _advice_fix_line(line):
     return f"{_lead}{_b}{_tag}{_b} {_ADVICE_FIX}"
 
 
+# 「观望」类**劝退指令**（2026-12-22 实盘补）。
+# 原来的动作词表里没有「观望」，于是 09:25 推出去这句一直漏网：
+#     > 风险 …；贵金属暂以观望为主。
+# `[等价性回放]` 生产历史 79 条含「观望」的行里，按子句切开后能匹配到这条
+# 正则的 48 个去重子句里只有 **1** 个带资金主语（「若AI应用资金转负则先观望」），
+# 其余全是「建议观望 / 宜观望 / 以观望为主」这种对着读者说的劝退句 ——
+# 误伤面很小，所以用「同子句有资金主语就放行」兜住事实形态
+# （「主力资金观望情绪浓」是事实，不是指令）。
+_WATCH_ADVICE_RE = re.compile(
+    r"建议观望|宜观望|应观望|需观望|请观望|暂(?:时)?观望|观望为主|先观望|"
+    r"观望等待|以观望|观望不(?:接|追|抢)")
+# 「不建议观望」「并非让你观望」这类否定形态不是指令（历史里 0 条，
+# 但形状存在，钉住免得以后 AI 换说法就误删）。
+_WATCH_NEG_RE = re.compile(r"(?:不|非|勿|别|莫|无|未)(?:宜|应|建议|要|需|是|让|必)?")
+_WATCH_SUBJECT_RE = re.compile(
+    r"(资金|主力|北向|ETF|机构|游资|情绪|买盘|卖盘|量化|短线|长线|外资)")
+
 # 条件标记（用于「删掉结论后，前端分句里的悬空条件也收掉」）。
 # `若干`/`般若` 不是条件，排除；`倘若` 要排在裸 `若` 前面（正则左优先）。
 _COND_RE = re.compile(r"如果|一旦|倘若|假如|要是|(?<![般])若(?![干般])")
+# 只在分句**开头**出现才算裸条件（`若 CPI 超预期` / `CPI 落地后若低于预期`
+# 后者不算 —— 它是嵌在事实里的条件，删它会连事实一起丢）。
+_BARE_COND_RE = re.compile(r"^\s*(?:如果|一旦|倘若|假如|要是|若(?![干般]))")
 
 
 def _cond_strip(part):
@@ -1431,6 +1459,13 @@ def _advice_trim_line(line):
         _parts = []
         for _x in re.split(r"[，、]", _sg):
             if not _x.strip():
+                continue
+            # 裸条件小句（`若 CPI 超预期` / `若低开破位`）：它的结论就在被删的
+            # 指令段里，结论一删就成了悬空从句 —— 整条丢。
+            # `[等价性回放]` 2026-10-15 真实行就是这个形态（旧代码走 `_m3`
+            # 分支只留 `若 CPI 超预期`，把「科技链或再度冲击 4050 低点」这条
+            # 事实一起丢了）。
+            if _BARE_COND_RE.match(_x):
                 continue
             if _advice_hit(_x):
                 _strip_prev_cond(_parts)
