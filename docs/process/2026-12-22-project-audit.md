@@ -1,7 +1,7 @@
 # 全项目巡检（2026-12-22）：还剩哪些问题
 
 按「实测证据 → 影响 → 建议」列。分级沿用项目口径（P2 该修、P3 登记即可）。
-本轮只读巡检 + 一项主动修复（AI 会话保留期），其余需要用户拍板的列在最后。
+本轮巡检 + 修复见下；截至 17:45 只剩 `deadline_dates` 一个业务决定待用户给日期。
 
 ## P2-1 计划窗口截止日早就过期（需要用户给新日期）
 
@@ -57,15 +57,17 @@
 15:10 那次重启即生效。`docs/CONFIGURATION.md` 里那段"代价：无"已就地改成实测数据，
 并写清恢复步骤（改 unit 目标 IP → enable → 回填 `.env` → `docker compose up -d`）。
 
-## P3-2 agent 的 stderr 有 10 条 unrecognized_model
+## P3-2 agent 的 stderr 有 10 条 unrecognized_model（**查清；决定不改**）
 
 ```
 [claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash","query_source":"generate_session_title"}
 ```
-CLI 生成会话标题时拿主模型名去问网关，网关不认。agent 本身没受影响
-（`agent/state/last_run_result.json` = rc=0 / push=ok，12-21 17:01:43）。
-代价是每次运行几条无用请求 + stderr 噪声。可查 `CLAUDE_CODE_*` 是否有
-关掉标题生成的开关；没有就当噪声登记。
+~~CLI 生成会话标题时拿主模型名去问网关，网关不认。~~ ← **这句是错的**（见下文
+第二轮实测）：告警是 **CLI 自己**在发请求之前打的（它自己的模型目录里没有
+`deepseek-v4.1-flash` 这个名字），网关 `/v1/models` 里**有这个模型**。
+agent 本身没受影响（`agent/state/last_run_result.json` = rc=0 / push=ok，
+12-21 17:01:43）。官方开关查过：只有 `modelOverrides` 能消警，但它会改主链路
+的 system 提示（+4.3KB）—— **决定不改**，理由与实测矩阵见第二轮那节。
 
 ## P3-3 巨型单文件（结构性技术债）
 
@@ -123,10 +125,13 @@ created 都在 15:10（我写文件和监视器 `up -d` 撞在同一分钟里）
 自检因此还挂着那条 ⚠️。`docker compose config` 现在渲染出的是 `MW_PROXY: ""`，
 所以只差一次重启 —— 记在这里，别以为已经改完了。
 
-## 需要用户拍板的两件事
+## 需要用户拍板的两件事（17:45 更新：只剩 1 件）
 
-1. `deadline_dates` 填什么（或停用「截止提醒」）。
-2. `MW_PROXY` 是清掉还是留着等上游恢复。
+1. `deadline_dates` 填什么（或停用「截止提醒」）—— **仍待你给日期**。
+   `conf/claude-plan.md` 116-119 写明了：留过期日期是有意为之（留空反而让
+   [计划窗口] 报红），开新窗口时替换成新窗口最后一日。
+2. ~~`MW_PROXY` 是清掉还是留着等上游恢复~~ → **已处理：空串停用**
+   （18:25 的 v57 重启生效，`[网络降级链]` 那条 ⚠️ 随之消失）。
 
 ---
 

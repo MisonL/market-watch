@@ -33,6 +33,19 @@
    - `[预热任务]`：冷备机上一次 warm 是 125.7h 前 → 把生产的
      `state/cache/marketwarm-status.json` 同步回冷备机。
 
+2b. **`[采集新鲜度]` 脏**（2026-12-22 复现）：`state/pending.json` 还是
+   12-14 的 → 基线报 `❌ pending.json 是 2026-12-14 的`。和上一条同源：
+   变异沙箱**只拷 `state/*.json`**，所以冷备机的陈状态会直接污染基线。
+   刷新办法（只读拷贝，不动生产）：
+   ```bash
+   ssh 172.16.81.4 'docker cp market-watch:/app/state/pending.json /tmp/p.json \
+     && rm -rf /tmp/cc && mkdir -p /tmp/cc && docker cp market-watch:/app/state/cache/. /tmp/cc/'
+   scp -q -p 172.16.81.4:/tmp/p.json ~/.market-watch/state/pending.json
+   rsync -az 172.16.81.4:/tmp/cc/ ~/.market-watch/state/cache/
+   ```
+   刷新后单跑 `MW_ONLY=perm-checkout-exempt-dropped` 实测
+   `✅空操作对照干净 (rc=0, ❌行=0)` + `✅抓住 (rc=1, ❌行=1, 段=[状态文件权限])`。
+
 3. **`[成分股缓存]` 脏**：沙箱要继承"已预热"的成分股缓存 → 从容器
    `docker cp market-watch:/app/state/cache/. <repo>/state/cache/`。
 
@@ -205,3 +218,16 @@ docker exec -w /app market-watch python3 tests/test_agent_summary_quality.py
 
 结论：这 4 条是**夹具环境**缺口，不是代码缺口；生产平台上的验证以容器内
 跑通为准。下次再看到「4 跳过」，知道去哪里补这一刀。
+
+## 第 6 个坑（2026-12-22）：rsync 多源 + 没核对 → 远端跑的是旧代码
+
+`rsync -az --exclude ... src/ tests/ qdm@host:/home/qdm/mw-mut/` 之后远端套件
+报 `AttributeError: module 'selfcheck' has no attribute ...` —— **新测试到了、
+新源码没到**（`mw-mut/src/selfcheck.py` 的 md5 与本地不一致）。改成**一次同步
+一个源目录**并当场核对 md5 / 关键符号计数：
+```bash
+rsync -az --exclude '__pycache__' src/   qdm@host:/home/qdm/mw-mut/src/
+rsync -az --exclude '*.log'      tests/ qdm@host:/home/qdm/mw-mut/tests/
+ssh qdm@host "grep -c '_perm_exempt\|_standby_gate' /home/qdm/mw-mut/src/selfcheck.py; md5sum /home/qdm/mw-mut/src/selfcheck.py"
+```
+同步后重跑：`通过 159 / 跳过 4 / 失败 0`（本地 163 减 4 条 venv 跳过 = 对等）。

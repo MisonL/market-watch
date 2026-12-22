@@ -134,6 +134,14 @@
 
 ### Fixed
 
+- **变异回归环境两处补记**（2026-12-22）：① 冷备机/校验机的 `state/pending.json`
+  与 `state/cache/`（含 `marketwarm-status.json`）过期会直接让沙箱基线变脏
+  （沙箱只拷 `state/*.json`）—— 补了只读 `docker cp` 刷新命令与实测
+  `✅空操作对照干净 + ✅抓住 perm-checkout-exempt-dropped (段=[状态文件权限])`；
+  ② 多源 rsync 同步后没核对 → 远端套件拿**旧 src** 跑出
+  `AttributeError: module 'selfcheck' has no attribute ...`。改为一个源目录一次
+  同步并当场 `md5sum`/符号计数核对，重跑 **159 通过 / 4 跳过 / 0 失败**。
+
 - **`[状态文件权限]` 不再把 claude CLI 自己落盘的注册表算成我们的缺陷**（2026-12-22）。
   修掉 `agent/uv.lock` 之后同一段又露出唯一一条 ❌：
   `state/claude/plugins/installed_plugins.json 0o644` —— 我们的代码从不写这个路径，
