@@ -55,13 +55,20 @@ if [ -n "$NEW" ]; then
 fi
 
 # 16:05-17:55 是代理 agent 的窗口，重启会打断它
-_now=$(date +%H%M)
-if [ "${FORCE_WINDOW:-0}" != "1" ] && [ "$_now" -ge 1605 ] && [ "$_now" -lt 1755 ]; then
-  fail "现在 $(_hhmm "$_now") 落在 16:05-17:55 代理窗口内，拒绝重启（FORCE_WINDOW=1 可越过）"
-fi
+_in_agent_window() {
+  _now=$(date +%H%M)
+  if [ "${FORCE_WINDOW:-0}" != "1" ] && [ "$_now" -ge 1605 ] && [ "$_now" -lt 1755 ]; then
+    return 0
+  fi
+  return 1
+}
+_in_agent_window && fail "现在 $(_hhmm "$(date +%H%M)") 落在 16:05-17:55 代理窗口内，拒绝重启（FORCE_WINDOW=1 可越过）"
 
 if [ "$NOT_BEFORE" != "0" ]; then
   while [ "$(date +%H%M)" -lt "$NOT_BEFORE" ]; do sleep 30; done
+  # ⚠️ 睡完必须**再查一次**窗口：`NOT_BEFORE=1630` 这种写法会让"等到点再动手"
+  # 直接落进代理窗口里重启，等于把这道保护睡过去了。
+  _in_agent_window && fail "等待后落在 16:05-17:55 代理窗口内（NOT_BEFORE=$NOT_BEFORE），不动手"
 fi
 
 if [ "$DRY" = "1" ]; then
