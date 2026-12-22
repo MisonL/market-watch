@@ -2394,6 +2394,14 @@ MUTANTS = [
      "归因判据 all→any → [面板超时归因] 应报「混合失败」判定错",
      "面板超时归因判据错"),
 
+    # --- [状态文件权限] 检出工件豁免被删 ---
+    ("perm-checkout-exempt-dropped",
+     "selfcheck.py",
+     "            if _perm_exempt(os.path.relpath(_f, DIR)):",
+     "            if False:",
+     "[状态文件权限] 的豁免被删 → agent/uv.lock 被误报成 ❌（真实形态：每次"
+     "checkout 都红，把判据变成噪音）"),
+
     # --- [执行流水新鲜度] 埋点静默停写（该段应抓）---
     # `runlog._append` 全吞异常（设计如此：埋点不能拖垮主链路）—— 磁盘满、
     # 权限变更、调用点被误删时会**静默停写**，面板逐渐空白，而此前
@@ -5591,6 +5599,7 @@ _MUST_EXTRA: dict[str, str] = {
     "ai-meta-multi-sep": "元说明块处理错误[多段分隔线",
     "arity-mismatch": "marketlib.threshold() 传 4 个位置参数",
     "audit-trail-stops": "执行流水**停写**",
+    "perm-checkout-exempt-dropped": "agent/uv.lock",
     "baidu-silent-fail": "种失败形态未留痕",
     "claude-bin-missing": "claude_bin 重试行为异常：桩被调",
     "claude-bin-no-retry": "claude_bin 重试行为异常：桩被调",
@@ -5789,6 +5798,16 @@ def make_sandbox(fresh_pending=False):
     # 「未验证」，基线全绿但判据空转（零覆盖），比报错更危险。
     for _d in ("src", "conf", "state", "state/cache", "state/history", "logs"):
         os.makedirs(os.path.join(S, _d), exist_ok=True)
+    # 2026-12-22：`[状态文件权限]` 豁免集里的 `agent/uv.lock` 是**检出工件**，
+    # 而沙箱不复制 agent/ → 该豁免没有输入，`perm-checkout-exempt-dropped`
+    # 变异体永远抓不到（假绿）。按生产形态合成一个 644 的 uv.lock。
+    _al = os.path.join(S, "agent")
+    os.makedirs(_al, exist_ok=True)
+    _aul = os.path.join(_al, "uv.lock")
+    if not os.path.exists(_aul):
+        with open(_aul, "w", encoding="utf-8") as _fau:
+            _fau.write("# synthesized checkout artifact (mutation sandbox)\n")
+        os.chmod(_aul, 0o644)
     # src/：11 个主模块（变异体注入目标 + selfcheck 的源码锚）
     for f in os.listdir(SRC):
         p = os.path.join(SRC, f)

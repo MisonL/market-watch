@@ -127,3 +127,82 @@ created 都在 15:10（我写文件和监视器 `up -d` 撞在同一分钟里）
 
 1. `deadline_dates` 填什么（或停用「截止提醒」）。
 2. `MW_PROXY` 是清掉还是留着等上游恢复。
+
+---
+
+## 第二轮（16:00 之后）：换角度查轮次健康与冷备
+
+第一轮查的是代码形状，第二轮改查**运行事实**与**没演练过的假设**。
+
+### 轮次级健康：干净
+`[实测]` 生产 `state/history/runs.jsonl`：
+- 近 14 天 **error 轮次 = 0**（每天 ok 282~355）；
+- 今日 573 条记录，按小时 **36/36/…/36**，16 个小时无空洞；
+- `gap_s` 在 analyze 侧 382 条有值（众数 299~300s，正好 5 分钟档），
+  collect 侧恒为 None（设计如此：它不写 start）——**这条昨天记的
+  "gap_s 未被验证"是误读**：那是 `selfcheck.out` 里 12-20（周日）那一轮的
+  历史输出，今天 15:11 那轮 `[执行流水新鲜度]` 已给出实测结论。
+  ⚠️ 教训：`selfcheck.out` 是**追加**的，读它必须按最新 `RESULT` 行的行号切段。
+
+### 冷备演练（一次都没做过的事）
+`[实测]` 16:05 在 Mac 上手工跑一轮自检（先 `touch state/DRY_RUN` 防推群）：
+`RESULT rc=1 fails=16 unverified=2`。16 条 ❌ 里 **12 条是角色必然**
+（job 没加载×5、代理隧道、面板没起、槽位漏投、自检漏跑、调研 Agent 陈旧、
+预热陈旧、pending 陈旧），**1 条是假告警**，**2 条是真问题**：
+
+1. **假告警（最坏的一种）**：
+   `❌ 槽位漏投（滚动 24h 窗）：09:25、10:00、11:30、13:30、14:30、summary、15:00
+   —— 读者**没收到这几条**`。事实是读者全收到了（容器推的），本机账本停在 12-14。
+   一条断言"读者没看到"的红，会让人去查一个不存在的故障。
+2. **真问题 A**：`❌ AI 驱动=sdk 但解释器 /usr/local/opt/python@3.14 无法
+   import claude_agent_sdk`。**割接时 SDK 只装进了镜像**，冷备这台机器没有它
+   —— 也就是说"Mac 随时能接管"这个假设是**不成立的**，真接管时每一轮 AI
+   都会退化。已修：`pip install --user --break-system-packages
+   claude-agent-sdk==0.2.165`（与 `Dockerfile.ai` 同钉版）。
+3. **真问题 B**：`❌ agent/uv.lock 0o644` —— 判据把 git 检出工件当成了我们的
+   umask 缺陷。git 索引只保存可执行位，`100644` 检出必是 644，所以这条会在
+   每次 checkout / 全新 clone 后重新变红。改成**精确路径豁免**（不用 `*.lock`
+   通配 —— 我们自己的 `state/*.json.lock`、`mutation.lock` 必须照旧收紧）。
+
+### 修法：给自检一个「部署角色」声明
+`state/STANDBY` 存在 = 本机不承担生产。新增 `[部署角色]` 一节说明角色并
+**反向核对**：标着冷备、今日却真有成推送记录 → 仍然 ❌（角色声明过期 =
+可能两处同时在推）。7 处"因角色必然红"的判据在标记存在时降为 ℹ️ 并计入
+**不适用**（按段去重，别让 na 数字虚胖）。
+
+安全边界：生产容器里没有 `state/STANDBY`，`_standby_gate()` 恒返回 False ——
+它**没有能力**吞掉生产侧告警；这一点由 `tests/test_standby_role.py` ①
+钉住，并按协议做了变异验证（把"缺标记→False"改成 True，测试报 4 条失败、
+退出码 1；改回即绿）。
+
+### agent stderr 噪声（P3-2）的真相与决定
+只读调查（子代理，全程只写自己的 `/tmp/mw-probe/**`）给出两条**对我原判断
+的纠正**：
+
+- 告警是 **CLI 侧的名字识别**，不是网关拒绝：`GET $ANTHROPIC_BASE_URL/v1/models`
+  返回 200，列表里**就有** `deepseek-v4.1-flash`。我上一轮写的"网关不认这个
+  名字"是错的。
+- 它是发请求**之前**的目录检查（`[claude-code:unrecognized_model]` 由 CLI
+  自己打），所以换网关、改路由都不会让它消失。
+
+官方解法是 settings 里的 `modelOverrides`（本机 `~/.claude/settings.json`
+早就在用）。实测矩阵（同版本 2.1.335 + 假网关逐请求落盘）：
+
+| 组 | 告警 | 标题请求 max_tokens | 主链路 |
+|---|---|---|---|
+| A 现状 | 1 条 | 32000 | system 5513 字符 |
+| B 只加 modelOverrides | **0** | 64000 | system **9851** 字符 |
+| C 再加 `env.MAX_OUTPUT_TOKENS=32000` | **0** | 32000 | system 9851 |
+
+**决定：不改。** C 能把告警清干净，但 `modelOverrides` 会让 CLI 换一档系统提示
+（+约 4.3KB、多一节 `# Communicating with the user`、模型自述从"我是
+deepseek-v4.1-flash"变成"我是 Fable 5，exact model ID 是…"、多一行 token 预算）
+—— 这是对**推送正文质量**有影响的真实行为变化，而收益只是少 15 行日志噪声。
+用 5 行日志换一个不可控的 prompt 变化不值。噪声本身已有归因（`marketlib`
+抽取时剥 `[claude-code:` 行、selfcheck 命中该标记提示查 `modelOverrides`），
+不影响任何结果。
+
+⚠️ 顺带披露：子代理第一次冒烟时把 `cwd` 设成了用户主目录，CLI 读到本机
+`~/.claude/settings.json` 的 `env.ANTHROPIC_BASE_URL`，于是向**真实网关**
+发了一轮小 prompt（472 条消息、无写入、少量额度消耗）。发现后已把 `cwd`
+固定到临时目录重跑，结论以重跑为准。

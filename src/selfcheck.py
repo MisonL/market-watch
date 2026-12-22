@@ -1435,6 +1435,90 @@ def _na_hit(n=1):
     _na[0] += n
 
 
+# ---- 冷备角色（2026-12-22）----
+# 割接之后这台 Mac 不再生产播报，但**自检不知道这件事**。
+# `[实测]` 2026-12-22 手工在 Mac 上跑一轮演练：`RESULT rc=1 fails=16`，
+# 其中 `❌ 槽位漏投（滚动 24h 窗）… 读者**没收到这几条**` 是**错的** ——
+# 读者收到了，是容器推的；本机的 pushes.jsonl 停在 12-14。
+# 全红的自检等于没有自检：同一轮里那条**真**缺陷
+# （`❌ AI 驱动=sdk 但解释器无法 import claude_agent_sdk`，接管后每轮都会
+# 退化）当场被淹在 16 条噪音里 —— 这正是"告警疲劳"的标准形态。
+# 于是给自检一个显式角色声明：`state/STANDBY` 存在 = 本机不承担生产，
+# 「因角色而必然红」的 7 项降级为 ℹ️ 并计入**不适用**；
+# 其余判据（密钥 / 文件权限 / 源码锚 / AI 可用性 / 数据形状）照旧置红。
+_STANDBY_REL = "state/STANDBY"
+_SB_COUNTED: set = set()          # 每段只计一次「不适用」，别让 na 虚胖
+
+
+def _standby_info(dir_=None, now=None):
+    """(active, age_days)：`state/STANDBY` 存在即视为本机是冷备。"""
+    try:
+        _st = os.stat(os.path.join(dir_ or DIR, _STANDBY_REL))
+    except OSError:
+        return False, None
+    return True, max(0.0, ((now or time.time()) - _st.st_mtime) / 86400.0)
+
+
+def _standby_push_today_count(dir_=None, day=None):
+    """今日本机成功推送条数；账本读不到返回 None（不能据此判矛盾）。"""
+    import json as _j_sb
+    _day = day or datetime.date.today().isoformat()
+    _n = 0
+    try:
+        with open(os.path.join(dir_ or DIR, "state", "history",
+                               "pushes.jsonl"), encoding="utf-8",
+                  errors="replace") as _f_sb:
+            for _ln_sb in _f_sb:
+                _ln_sb = _ln_sb.strip()
+                if not _ln_sb.startswith("{") or _day not in _ln_sb[:60]:
+                    continue
+                try:
+                    _rj_sb = _j_sb.loads(_ln_sb)
+                except Exception:
+                    continue
+                if isinstance(_rj_sb, dict) and _rj_sb.get("ok"):
+                    _n += 1
+    except OSError:
+        return None
+    return _n
+
+
+def _standby_gate(sec, detail, dir_=None):
+    """冷备机上「因角色而必然红」的判据：降为 ℹ️ 并计入不适用。
+
+    返回 True = 调用方**不要再报 ❌**。生产容器里没有 `state/STANDBY`，
+    这个函数恒返回 False —— 也就是说它**没有能力**吞掉生产侧的任何告警
+    （`standby-gate-always-true` 变异体就是钉这一点的）。
+    """
+    _on, _age = _standby_info(dir_)
+    if not _on:
+        return False
+    if sec not in _SB_COUNTED:
+        _SB_COUNTED.add(sec)
+        _na_hit()
+    print(f"  ℹ️  本机为冷备（{_STANDBY_REL}，{_age:.0f} 天前标记）—— "
+          f"[{sec}] 因角色不适用：{detail}")
+    return True
+
+
+# 检出/生成工具决定的文件权限，不参与「必须 600」判据（纯函数，可单测）。
+#
+# `[实测]` 2026-12-22 Mac 冷备演练：`[状态文件权限]` 唯一的 ❌ 是
+# `agent/uv.lock 0o644`。git 索引只保存**可执行位**，group/other 位不落库
+# （100644 检出必是 644），`uv lock` 重写同样按 umask 落盘 —— 要求它 600
+# 会在每次 `git checkout` / 全新 clone 后重新变红。而这条判据守的是
+# **我们自己代码的 umask 缺陷**（state/logs/锁），不是第三方工具的落盘习惯。
+# ⚠️ 必须精确路径：用 `*.lock` 通配会把我们自己的运行时锁
+# （`state/pending.json.lock`、`state/cache/mutation.lock`）一起放过 ——
+# 那些正是本判据要拦的对象。
+_CHECKOUT_ARTIFACTS = {"agent/uv.lock"}
+
+
+def _perm_exempt(rel):
+    """相对路径是否属于「权限由检出/生成工具决定」的豁免集。"""
+    return (rel or "").replace(os.sep, "/") in _CHECKOUT_ARTIFACTS
+
+
 def _snap_stubs():
     """记录所有**可被检查项桩掉**的符号的启动快照，供 main() 末尾查桩泄漏。
 
@@ -9211,8 +9295,9 @@ def _main(ok_all):
             # 部署形态（未配置代理 → warm 必然跑不了）：ℹ️，不计未验证。
             print(f"  ℹ️  {_wst_msg}")
         elif _wact == "red":
-            print(f"  ❌ {_wst_msg}")
-            ok_all = False
+            if not _standby_gate("预热任务", _wst_msg):
+                print(f"  ❌ {_wst_msg}")
+                ok_all = False
         else:
             _unverified[0] += 1
             # 与「文件不存在」区分：状态丢失是可疑信号（曾跑过），
@@ -12200,7 +12285,8 @@ def _main(ok_all):
                         print(f"  ℹ️  pending.json 是 {pd_} 的，但系统刚启动 "
                               f"{_boot3/60:.0f} 分钟（collect 首轮要等满 "
                               f"StartInterval）—— 启动竞态，新鲜度本轮未验证")
-                    else:
+                    elif not _standby_gate("采集新鲜度",
+                                           f"pending.json 是 {pd_} 的"):
                         print(f"  ❌ pending.json 是 {pd_} 的 → 采集器可能没跑")
                         ok_all = False
             else:
@@ -12657,6 +12743,8 @@ def _main(ok_all):
             if (os.path.relpath(_f, DIR).replace(os.sep, "/").split("/")[0]
                     == ".git"):
                 return False
+            if _perm_exempt(os.path.relpath(_f, DIR)):
+                return False      # 检出工件（agent/uv.lock）：见 _CHECKOUT_ARTIFACTS
             if _b == ".DS_Store":
                 return False                       # macOS 目录杂项，含的是文件名
             if _b.endswith((".py", ".pyc")):
@@ -18487,6 +18575,29 @@ def _main(ok_all):
         _unverified[0] += 1
         print(f"  ❌ {e}"); ok_all = False
 
+    # 14z) 本机角色：生产 / 冷备。必须在 [定时任务] **之前**打印 ——
+    # 后面 7 处降级都靠它，读者看到一串 ℹ️ 时得先知道为什么。
+    print("\n[部署角色]")
+    _sb_on, _sb_age = _standby_info()
+    if not _sb_on:
+        print("  ✅ 未标记冷备（本机按生产对待，全部判据照旧置红）")
+    else:
+        print(f"  ℹ️  本机标记为**冷备**（{_STANDBY_REL}，{_sb_age:.0f} 天前）"
+              "—— 生产播报在容器侧，本机不承担")
+        print("     因角色记「不适用」的判据：定时任务 / WebUI 应答 / 投递结果 /"
+              " 自检漏跑 / 调研 Agent / 采集新鲜度 / 预热任务")
+        _sb_push = _standby_push_today_count()
+        if _sb_push:                    # 标着冷备却真在推 = 角色声明过期
+            print(f"  ❌ 标记为冷备，但今日本机成功推送 {_sb_push} 条 —— "
+                  "角色声明与事实矛盾：要么已接管（删 "
+                  f"{_STANDBY_REL}），要么两处同时在推（会重复播报）")
+            ok_all = False
+        elif _sb_push is None:
+            _unverified[0] += 1
+            print("  ⚠️  读不到 pushes.jsonl —— 无法核对角色自洽（本项未验证）")
+        else:
+            print("  ✅ 角色自洽：今日本机没有任何成功推送")
+
     # 15) launchd
     print("\n[定时任务]")
     import re
@@ -18582,7 +18693,9 @@ def _main(ok_all):
                 _px_alive = False
         _px_state, _px_msg = _proxy_job_verdict(
             _px_on, _px_label in _labels, _px_alive)
-        if _px_state == "fail":
+        if _px_state == "fail" and _standby_gate("定时任务", _px_msg):
+            pass
+        elif _px_state == "fail":
             print(f"  ❌ {_px_msg}")
             ok_all = False
         elif _px_state == "ok":
@@ -18591,6 +18704,8 @@ def _main(ok_all):
             print(f"  ℹ️  {_px_msg}")
         for label in _jobs:
             running = label in _labels
+            if not running and _standby_gate("定时任务", f"{label} 未加载"):
+                continue
             if not running: ok_all = False
             print(f"  {'✅' if running else '❌'} {label}")
         # ⚠️ 「已加载」≠「在跑」。`launchctl list` 有 label 只说明注册成功。
@@ -19027,7 +19142,8 @@ def _main(ok_all):
             elif _ag_v == "unexpected":
                 _unverified[0] += 1
                 print(f"  ⚠️  调研 Agent {_ag_desc}（本轮未验证）")
-            else:                       # fail / nopush / stale
+            elif not _standby_gate("调研 Agent", _ag_desc):
+                # fail / nopush / stale
                 print(f"  ❌ 调研 Agent {_ag_desc}")
                 ok_all = False
     except Exception as _e_agsec:
@@ -19218,7 +19334,8 @@ def _main(ok_all):
                           f"—— **宿主过载，面板无罪**，本项本轮未验证"
                           f"（负载回落即自愈；确认可用 `curl -m 5 "
                           f"http://127.0.0.1:{_wui_port}/api/slots`）")
-                else:
+                elif not _standby_gate("WebUI 应答",
+                                        f"面板端点异常：{', '.join(_bad15b)}"):
                     print(f"  ❌ 面板端点异常：{', '.join(_bad15b)}"
                           f"（{_ok15}/{len(_eps15)} 个正常）")
                     if any("超时" in _x15 for _x15 in _bad15b):
@@ -20109,9 +20226,10 @@ def _main(ok_all):
               f"{type(_e_dl0).__name__}: {_e_dl0}")
         ok_all = False
     if _dl_bad:
-        for _b_dl in _dl_bad:
-            print(f"  ❌ {_b_dl}")
-        ok_all = False
+        if not _standby_gate("投递结果", f"{len(_dl_bad)} 条投递判据"):
+            for _b_dl in _dl_bad:
+                print(f"  ❌ {_b_dl}")
+            ok_all = False
 
     # 11c) 慢轮吞槽位的**判据本身** —— 纯函数喂构造值
     #
@@ -20872,7 +20990,8 @@ def _main(ok_all):
             _unverified[0] += 1
             print("  ⚠️  无自检历史标记（selfcheck.out/.1 里找不到今天之前的"
                   "运行记录）—— 本项**本轮未验证**")
-        elif _sf_missed:
+        elif _sf_missed and not _standby_gate(
+                "自检漏跑", f"{len(_sf_missed)} 个交易日没有自检记录"):
             print(f"  ❌ 自检漏跑：{len(_sf_missed)} 个交易日有流水活动、"
                   f"却没有自检记录 —— {', '.join(_sf_missed)}")
             print("     → 自检是唯一的日度体检；它没跑，当天「一切正常」的"

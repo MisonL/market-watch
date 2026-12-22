@@ -143,6 +143,18 @@ rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过�
   launchd 主机上手工/cron 启动调度器**不会**注入，手工运行不会被当成
   生产语境。⚠️ 但 `analyze.py` 的推送**没有**语境闸门，手工跑会真实
   推送（演练先 `touch state/DRY_RUN`）。
+- **本机角色用 `state/STANDBY` 声明（冷备专用）**：割接后不再生产播报的机器
+  （现在是这台 Mac）`touch state/STANDBY` 即可。自检新增 `[部署角色]` 一节，
+  并把 7 处**因角色而必然红**的判据（定时任务 / WebUI 应答 / 投递结果 /
+  自检漏跑 / 调研 Agent / 采集新鲜度 / 预热任务）降为 `ℹ️` 并计入「不适用」。
+  为什么要有它：12-22 首次冷备演练实测 `fails=16`，其中一条写的是
+  「读者**没收到这几条**」—— 而读者全收到了（生产在 81.4 容器），
+  这种假红会让人去查不存在的故障，也把当时的**真**缺陷（冷备的解释器
+  装不上 `claude_agent_sdk`，接管后每轮 AI 退化）淹掉。
+  ⚠️ 边界：**生产容器里不要放这个文件** —— 没有它 `_standby_gate()` 恒为
+  False，吞不掉任何生产告警（`tests/test_standby_role.py` ① 钉住）。
+  反向自洽也守着：标着冷备、今日却真有 `ok:true` 推送记录 → 照样 `❌`
+  （要么忘了删标记，要么两处同时在推）。接管时**先删 `state/STANDBY` 再启 job**。
 - **数据卷**：compose 用 named volume（`mw_state`/`mw_logs`）承载
   `state/` 与 `logs/` —— 容器 UID 10001 对 named volume 首启即可写，
   避免 Linux 上 bind-mount 目录被 docker 建为 root:root 的启动失败。
