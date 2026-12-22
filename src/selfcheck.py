@@ -1514,6 +1514,23 @@ def _standby_gate(sec, detail, dir_=None):
 _CHECKOUT_ARTIFACTS = {"agent/uv.lock"}
 
 
+# claude CLI 自己在 `state/claude*/plugins/` 落的注册表：我们的代码从不写
+# 这些路径，权限由它决定。`[实测]` 2026-12-22 冷备演练（修掉 uv.lock 误报后）
+# 该段唯一的 ❌ 变成 `state/claude/plugins/installed_plugins.json 0o644`，
+# 而同目录下会话原文（projects/**）实测都是 600 —— 只有这一个文件是例外，
+# 说明是 CLI 的落盘习惯，不是我们的 umask 缺陷。
+# ⚠️ 只豁免 `plugins/` 这一层，**不豁免整个 state/claude/**：会话原文里可能
+# 带行情与内部口径，权限仍需照旧检查。
+_THIRDPARTY_STATE_SUBTREES = ("state/claude/plugins/",
+                              "state/claude-agent/plugins/")
+
+
+def _perm_thirdparty(rel):
+    """是否属于「第三方工具自己落盘」的子树（不置红，但必须可见）。"""
+    r = (rel or "").replace(os.sep, "/")
+    return any(r.startswith(_p) for _p in _THIRDPARTY_STATE_SUBTREES)
+
+
 def _perm_exempt(rel):
     """相对路径是否属于「权限由检出/生成工具决定」的豁免集。"""
     return (rel or "").replace(os.sep, "/") in _CHECKOUT_ARTIFACTS
@@ -12974,6 +12991,7 @@ def _main(ok_all):
         # ① 扫现存文件
         _badf22 = []
         _ro22 = []
+        _tp22 = []          # 第三方 CLI 自己落盘的文件（ℹ️，不参与置红）
         for _root22, _dirs22, _files22 in os.walk(DIR):
             # ⚠️ 按路径分量判 __pycache__（子串匹配会误伤
             # `runtime__pycache__private` 这类名字，2026-12-05 复评 P2）。
@@ -12994,6 +13012,15 @@ def _main(ok_all):
                         f"（或把内容放进 conf/ 并保持 600）")
             for _fn22 in _files22:
                 _fp22 = os.path.join(_root22, _fn22)
+                _rel22 = os.path.relpath(_fp22, DIR)
+                if _perm_thirdparty(_rel22):
+                    # 不静默吞：单独收进 _tp22，段尾打一条 ℹ️（可见但不置红）
+                    try:
+                        _tp22.append(f"{_rel22} "
+                                     f"{oct(_st22.S_IMODE(os.stat(_fp22).st_mode))}")
+                    except OSError:
+                        _tp22.append(_rel22)
+                    continue
                 if not _sens22(_fp22):
                     continue
                 try:
@@ -13008,6 +13035,10 @@ def _main(ok_all):
                         _ro22.append(_line22)
                 except OSError:
                     pass
+        if _tp22:
+            print(f"  ℹ️  {len(_tp22)} 个文件由 claude CLI 自己落盘"
+                  f"（{_THIRDPARTY_STATE_SUBTREES[0]}…）—— 权限不是我们的 umask "
+                  f"决定的，不参与置红；样例：{_tp22[:3]}")
         if _badf22:
             _bad22.append(
                 f"{len(_badf22)} 个状态/日志/锁文件带 group/other 位："

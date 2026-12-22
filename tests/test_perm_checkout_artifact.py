@@ -60,5 +60,20 @@ check(isinstance(SC._CHECKOUT_ARTIFACTS, (set, frozenset)),
 check(not any(("*" in x or "?" in x) for x in SC._CHECKOUT_ARTIFACTS),
       f"豁免集里出现通配符：{SC._CHECKOUT_ARTIFACTS}")
 
+# ⑥ 第三方 CLI 自己落盘的注册表：不置红，但必须**可见**（不是静默豁免）
+check(SC._perm_thirdparty("state/claude/plugins/installed_plugins.json") is True,
+      "claude CLI 的插件注册表没被识别为第三方落盘（每次跑都会假红）")
+check(SC._perm_thirdparty("state/claude-agent/plugins/x.json") is True,
+      "agent 侧同名子树没被识别")
+# ⚠️ 只豁免 plugins/ 这一层：会话原文里带行情与内部口径，权限照旧要管
+for _p in ("state/claude/projects/-home-mw/abc.jsonl",
+           "state/claude/settings.json", "state/claude.json",
+           "state/claude/plugins", "state/pending.json"):
+    check(SC._perm_thirdparty(_p) is False, f"豁免过头，误伤 {_p}")
+_src2 = open(os.path.join(_HERE, "..", "src", "selfcheck.py"),
+             encoding="utf-8").read()
+check("_tp22.append(" in _src2 and "由 claude CLI 自己落盘" in _src2,
+      "第三方落盘文件被静默跳过（没有 ℹ️ 可见性 = 掩盖了一条真实状态）")
+
 assert bad == 0, f"{bad} 处不符合预期"
-print("ALL PASS (检出工件豁免；运行时锁照旧敏感；精确匹配；已接线；无通配)")
+print("ALL PASS (检出工件豁免；运行时锁照旧敏感；精确匹配；已接线；无通配；第三方落盘可见不置红、且不越界到会话原文)")

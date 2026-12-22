@@ -159,7 +159,10 @@ created 都在 15:10（我写文件和监视器 `up -d` 撞在同一分钟里）
    —— 也就是说"Mac 随时能接管"这个假设是**不成立的**，真接管时每一轮 AI
    都会退化。已修：`pip install --user --break-system-packages
    claude-agent-sdk==0.2.165`（与 `Dockerfile.ai` 同钉版）。
-3. **真问题 B**：`❌ agent/uv.lock 0o644` —— 判据把 git 检出工件当成了我们的
+3. **真问题 B**：`❌ agent/uv.lock 0o644`（修掉后同段又露出
+   `❌ state/claude/plugins/installed_plugins.json 0o644` —— 同一个病：
+   判据把"别人落盘的文件"当成我们的 umask 缺陷。两处都按**精确路径/单层子树**
+   豁免，并在段尾打 ℹ️ 保持可见，不静默吞） —— 判据把 git 检出工件当成了我们的
    umask 缺陷。git 索引只保存可执行位，`100644` 检出必是 644，所以这条会在
    每次 checkout / 全新 clone 后重新变红。改成**精确路径豁免**（不用 `*.lock`
    通配 —— 我们自己的 `state/*.json.lock`、`mutation.lock` 必须照旧收紧）。
@@ -169,6 +172,15 @@ created 都在 15:10（我写文件和监视器 `up -d` 撞在同一分钟里）
 **反向核对**：标着冷备、今日却真有成推送记录 → 仍然 ❌（角色声明过期 =
 可能两处同时在推）。7 处"因角色必然红"的判据在标记存在时降为 ℹ️ 并计入
 **不适用**（按段去重，别让 na 数字虚胖）。
+
+`[实测]` 两轮对照（只差一个 `state/STANDBY`）：
+```
+无标记  RESULT rc=1 fails=14 unverified=2 na=2
+有标记  RESULT rc=1 fails=2  unverified=3 na=9   + 12 条「本机为冷备」ℹ️
+剩下的 2 条 ❌：演练时我自己设的 DRY_RUN、以及 claude CLI 的插件注册表权限
+```
+—— 假告警清零，**真信号一条没丢**（DRY_RUN 与权限这两条不属于角色问题，
+所以照旧红）。
 
 安全边界：生产容器里没有 `state/STANDBY`，`_standby_gate()` 恒返回 False ——
 它**没有能力**吞掉生产侧告警；这一点由 `tests/test_standby_role.py` ①
