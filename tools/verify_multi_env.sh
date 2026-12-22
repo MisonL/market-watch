@@ -117,7 +117,10 @@ else
       "$ROOT/tests/" "$REMOTE:$RDIR/tests/" || _sync_ok=0
     ssh -o BatchMode=yes "$REMOTE" \
       "cd '$RDIR' && timeout 1500 bash tests/run_all.sh" > "$LOG_REMOTE" 2>&1 || true
-    if [ "$_sync_ok" = "1" ] && suite_green "$LOG_REMOTE"; then
+    # ⚠️ 同步失败时不能因为「跑出来的结果恰好是绿」就放行：那绿是旧代码跑的。
+    if [ "$_sync_ok" != "1" ]; then
+      bad "同步 src/tests 到远端副本失败（${REMOTE}:${RDIR}）"
+    elif suite_green "$LOG_REMOTE"; then
       grep -E '^通过 ' "$LOG_REMOTE" | tail -1
       ok "远端全量"
     elif [ -s "$LOG_REMOTE" ] && only_known_flaky "$LOG_REMOTE" \
