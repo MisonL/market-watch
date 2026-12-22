@@ -51,6 +51,25 @@ for _c in _cases:
     check("观望不接" not in _out and "不追高" not in _out and "不宜追" not in _out,
           f"指令没删干净: {_out[:60]!r}")
 
+# ①b 2026-12-22 实盘：删结论时**前面的条件要一起收掉**，不能留「若反弹」半截话
+_real = ("> 风险 外盘科技硬件偏弱，半导体、存储芯片与 CPO概念若反弹，"
+         "宜先减仓、不追高；隔夜金银继续下跌，贵金属暂以观望为主。")
+_out = A._advice_lines(_real, "09:25")
+check("若反弹" not in _out, f"留下悬空条件「若反弹」: {_out!r}")
+check("CPO概念" in _out and "隔夜金银继续下跌" in _out,
+      f"条件前面的主语/事实被连带删掉: {_out!r}")
+check("减仓" not in _out and "不追高" not in _out, f"指令没删干净: {_out!r}")
+check(A._advice_lines(_out, "09:25") == _out, f"非幂等: {_out!r}")
+
+# ①c 泛化：命中行输出里不得出现「条件标记 + 文字」结尾的半截分句
+_DANG_TAIL = __import__("re").compile(
+    r"(?:如果|一旦|倘若|假如|要是|若(?![干般]))[^，；。]*$")
+for _c in _cases + [_real]:
+    _o = A._advice_lines(_c, "09:25") or ""
+    for _seg in _o.replace(">", "").split("；"):
+        check(not _DANG_TAIL.search(_seg.strip()),
+              f"分句以悬空条件结尾: {_seg.strip()[:50]!r}")
+
 # ② 资金主体 + 动作词：不算指令，必须原样保留
 _keep = [
     "> 风险 北向资金开盘净买入 38 亿",

@@ -1355,6 +1355,31 @@ def _advice_fix_line(line):
     return f"{_lead}{_b}{_tag}{_b} {_ADVICE_FIX}"
 
 
+# 条件标记（用于「删掉结论后，前端分句里的悬空条件也收掉」）。
+# `若干`/`般若` 不是条件，排除；`倘若` 要排在裸 `若` 前面（正则左优先）。
+_COND_RE = re.compile(r"如果|一旦|倘若|假如|要是|(?<![般])若(?![干般])")
+
+
+def _cond_strip(part):
+    """去掉分句里「悬空的条件」尾巴；返回剩下的前缀（可能为空串）。
+
+    ⚠️ 2026-12-22 实盘抓到的缺陷：09:25 提示原文
+        > 风险 外盘科技硬件偏弱，半导体、存储芯片与 CPO概念若反弹，宜减仓、不追高；隔夜金银…
+    删掉「宜减仓」「不追高」后留下 `…CPO概念若反弹；` —— 条件还在、结论没了，
+    读者拿到一句半截话。修法：**结论被删时，紧挨在前面的条件一起收掉**
+    （保留条件前面的主语/事实：`存储芯片与 CPO概念`）。
+    条件前面没有实义（`若低开破位`）→ 整个分句丢弃；剩下的前缀太短（<4 字，
+    如 `恒指`）也丢 —— 光秃秃的主语不成句。
+    """
+    _last = None
+    for _m in _COND_RE.finditer(part):
+        _last = _m
+    if not _last:
+        return part
+    _head = part[:_last.start()].strip()
+    return _head if len(_head) >= 4 else ""
+
+
 def _advice_trim_line(line):
     """删掉该行里**含动作指令的分句**，保留其余事实。
 
@@ -1362,8 +1387,8 @@ def _advice_trim_line(line):
         > 风险 低开反抽不宜追；恒指贴近20日高，冲高回落风险大。
     整行被换掉，**风险事实连带被删** —— 而 09:25 的价值就在这些事实。
     现在只删命中的那一个分句，其余逐字保留；若删完不剩实义，才用固定提示。
-    分句以 `；` 为主（真实播报的主要分隔符），不拆 `，` —— 后者会把
-    「若 A，则不宜追」拆成碎片并遗留不完整的前半句。
+    条件与结论**同生共死**（2026-12-22 补）：删结论时把前面的条件一起收掉，
+    不留 `…若反弹` 这种半截话。
     """
     _mh = _ADVICE_HEAD_RE.match(line)
     if not _mh or not _mh.group("tag"):
@@ -1373,41 +1398,50 @@ def _advice_trim_line(line):
     _lead = "> " if ">" in (_mh.group("lead") or "") else ""
     _head = f"{_lead}{_b}{_tag}{_b} "
     _body = line[_mh.end():]
-    _keep = []
+
+    _segs = []          # 每个元素是一个「已保留分句」的列表（用 `，` 连接）
+
+    def _strip_prev_cond(_parts):
+        """删掉刚命中的指令分句后，把它前面那条分句的悬空条件收掉。"""
+        if _parts:
+            _h = _cond_strip(_parts[-1])
+            _parts.pop()
+            if _h:
+                _parts.append(_h)
+            return
+        while _segs and not _segs[-1]:
+            _segs.pop()
+        if not _segs:
+            return
+        _lastp = _segs[-1]
+        _h = _cond_strip(_lastp[-1])
+        _lastp.pop()
+        if _h:
+            _lastp.append(_h)
+        if not _lastp:
+            _segs.pop()
+
     for _sg in _body.split("；"):
         if not _sg.strip():
             continue
         if not _advice_hit(_sg):
-            _keep.append(_sg)
+            # 没命中：**逐字保留**（顿号之类的原标点不能动）
+            _segs.append([_sg.strip()])
             continue
-        # ⚠⚠ 条件从句：`若低开破位，建议观望不接` —— 条件与结论是**一个整体**，
-        # 只删结论就变成“悬空的若低开破位”，读起来像确定结论。
-        # 但**不能把整行降级成提示** —— 那会把同行无关的真实事实
-        # （`恒指贴近 20 日高`）一并丢掉，正是「为了安全而删事实」的旧问题。
-        # 正确取舍：只丢这个分句，其余分句照常保留。
-        # 只有删完一个事实都不剩时，才落到下面的 `_ADVICE_FIX`。
-        # ⚠ 只有**显式条件从句**（若/如果/一旦/待 开头的那一段）才值得单独保留：
-        # 它本身就是可独立成立的观察信息（`若低开破位`）。
-        # 而 `反弹无量宜减仓` 里的 `反弹无量` 是**形态，不是独立事实** ——
-        # 离了后面的结论就不成句，整条丢弃。
-        _m3 = re.match(r"^\s*(?:若|如果|一旦|倘若|待)([^，、；]*)", _sg)
-        if _m3:
-            _keep.append(_sg[:_m3.end()].strip())
-            continue
-        # 该分句含指令：再按逗号拆一次，只丢命中的那一小段。
-        # 否则「建议逢反弹减仓，先看 20 日低是否失守」会连后半句一起丢。
-        # 也拆「」」：`反弹未获量价确认前观望、不追高` 里的盾号
-        # 后半才是指令，不拆就会连条件一起丢。
-        # 拆「」」：`反弹未获量价确认前观望、不追高` 的盾号后半才是指令。
-        # 保留的部分只能是**事实/观察条件**，不能是形态描述——
-        # `反弹无量宜减仓` 里的 `反弹无量` 离开结论就不成句，整条丢弃。
-        _sub = [x for x in re.split(r"[，、]", _sg)
-                if x.strip() and not _advice_hit(x)]
-        if _sub:
-            _keep.append("，".join(_sub))
-    if not _keep:
+        _parts = []
+        for _x in re.split(r"[，、]", _sg):
+            if not _x.strip():
+                continue
+            if _advice_hit(_x):
+                _strip_prev_cond(_parts)
+                continue
+            _parts.append(_x.strip())
+        if _parts:
+            _segs.append(_parts)
+    _kept = ["，".join(_p) for _p in _segs if _p]
+    if not _kept:
         return _head + _ADVICE_FIX
-    return _head + "；".join(_keep).strip()
+    return _head + "；".join(_kept).strip()
 
 
 def _advice_lines(txt, slot):
