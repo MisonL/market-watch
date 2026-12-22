@@ -109,6 +109,7 @@ if ! (cd "$PROJ" && docker compose config --quiet 2>/dev/null); then
 fi
 
 say "docker compose up -d${RECREATE:+ --force-recreate}"
+_t0=$(date '+%Y-%m-%d %H:%M')      # 重启前的分钟：自检 RESULT 必须晚于它
 (cd "$PROJ" && docker compose up -d ${RECREATE:+--force-recreate}) 2>&1 | tail -3
 
 _ok=0
@@ -127,15 +128,34 @@ say "healthy ✅ $(docker inspect "$CONT" --format '{{.Config.Image}} restarts={
 
 # 启动自检：容器起来就会跑一轮，RESULT 是唯一判据
 say "等启动自检 RESULT …"
+# ⚠️ 只匹配日期不够（18:25 实测踩到）：`at=$(date +%F) "` 会把**当天早些时候**
+# 那轮的 RESULT 当成新自检 —— 启动自检要跑 ~1 分钟，旧结果照样匹配。
+# 必须要求 `at=` 的时间**不早于重启前那一分钟**，否则等到真的新结果再读。
+_t0d=$(date '+%Y-%m-%d %H:%M')
 r=""
 for i in $(seq 1 30); do
   r=$(docker exec "$CONT" sh -c 'grep "RESULT" /app/logs/selfcheck.out | tail -1' 2>/dev/null)
-  case "$r" in *"at=$(date +%F) "*) break;; esac
+  case "$r" in
+    *"at="*)
+      _rt=${r##*at=}; _rt=${_rt:0:16}
+      if [[ "$_rt" > "$_t0d" || "$_rt" == "$_t0d" ]]; then break; fi
+      ;;
+  esac
   sleep 20
 done
 say "自检 $r"
 case "$r" in
-  *"rc=0 fails=0"*) say "OK：上线后自检 rc=0 fails=0" ;;
-  *) say "WARN：自检不是 rc=0/fails=0，看下面的 ❌"; docker exec "$CONT" sh -c 'grep "❌" /app/logs/selfcheck.out | tail -6' 2>/dev/null ;;
+  *"at="*)
+    _rt=${r##*at=}; _rt=${_rt:0:16}
+    if [[ "$_rt" > "$_t0d" || "$_rt" == "$_t0d" ]]; then
+      case "$r" in
+        *"rc=0 fails=0"*) say "OK：上线后自检 rc=0 fails=0" ;;
+        *) say "WARN：自检不是 rc=0/fails=0，看下面的 ❌"; docker exec "$CONT" sh -c 'grep "❌" /app/logs/selfcheck.out | tail -6' 2>/dev/null ;;
+      esac
+    else
+      say "WARN：等不到重启后的新自检结果（还是 $_rt 那轮，重启于 $_t0d）—— 去查 /app/logs/selfcheck.out"
+    fi
+    ;;
+  *) say "WARN：没读到 RESULT 行" ;;
 esac
 exit 0
