@@ -55,14 +55,24 @@ if [ -n "$NEW" ]; then
 fi
 
 # 16:05-17:55 是代理 agent 的窗口，重启会打断它
+_num_in_window() { [ "$1" -ge 1605 ] && [ "$1" -lt 1755 ]; }
 _in_agent_window() {
   _now=$(date +%H%M)
-  if [ "${FORCE_WINDOW:-0}" != "1" ] && [ "$_now" -ge 1605 ] && [ "$_now" -lt 1755 ]; then
+  if [ "${FORCE_WINDOW:-0}" != "1" ] && _num_in_window "$_now"; then
     return 0
   fi
   return 1
 }
-_in_agent_window && fail "现在 $(_hhmm "$(date +%H%M)") 落在 16:05-17:55 代理窗口内，拒绝重启（FORCE_WINDOW=1 可越过）"
+# ⚠️ 「现在就动手」和「等到点再动手」是两件事（17:24 实测被自己拦住）：
+# 设了 NOT_BEFORE 且那个时刻**不在**窗口里时，不该拿"现在正处于窗口"拒绝
+# 挂监视器 —— 否则傍晚根本没法把下一轮上线排到夜里。窗口保护改由
+# **睡完之后那一次**负责（下面等待结束后仍会查，且 NOT_BEFORE 自己落在
+# 窗口里时当场拒绝，不睡进去）。
+if [ "$NOT_BEFORE" = "0" ]; then
+  _in_agent_window && fail "现在 $(_hhmm "$(date +%H%M)") 落在 16:05-17:55 代理窗口内，拒绝重启（FORCE_WINDOW=1 可越过）"
+elif _num_in_window "$NOT_BEFORE"; then
+  fail "NOT_BEFORE=$NOT_BEFORE 本身落在 16:05-17:55 代理窗口内，换个时刻（FORCE_WINDOW=1 可越过）"
+fi
 
 if [ "$NOT_BEFORE" != "0" ]; then
   while [ "$(date +%H%M)" -lt "$NOT_BEFORE" ]; do sleep 30; done
