@@ -170,19 +170,40 @@ python3 src/selfcheck.py
 不要用 `git reset --hard` 回滚生产工作树；不要移动已发布的 tag。回滚若
 需要长期保留，重新提交一个修复 commit，并在下个日期 tag 发布。
 
-### 冷备机现状（2026-12-16 确认）
+### 冷备机现状（2026-12-22 演练后更新）
 
-Mac 上的 7 个 `com.mison.market*` label **全部 disabled**，`state/` 停更在
-**2026-12-10**（迁移到容器那天之后就没再写过）。也就是说：
+Mac 上的 7 个 `com.mison.market*` label **全部 disabled**（plist 文件保留，
+作为回退入口），`state/` 停更在 **2026-12-14**。也就是说：
 
 - 它不是"随时可接管"的备用机，而是一份**过期快照**：`pushes.jsonl`、
-  `pending.json`、去重记账、`rate.json` 都停在 12-10
+  `pending.json`、去重记账、`rate.json` 都停在 12-14
 - 真要拿它顶上去，必须**先反向同步**容器里的 `state/ conf/ agent-state/`
-  （否则 pending/rate/去重会回退到 12-10，接管当轮可能重复推送）
+  （否则 pending/rate/去重会回退到 12-14，接管当轮可能重复推送）
 - 本仓库**不做定时备份**（2026-12-15 经确认撤销），所以没有自动的
   "冷备自动追平"这回事 —— 要顶就是手工同步一次
 
-把它当应急手段可以，别当它一直活着。
+**12-22 第一次真跑演练**（`touch state/DRY_RUN` 之后手工跑一轮自检）暴露了
+一个当时没被注意到的硬前提：割接时 `claude_agent_sdk` **只装进了镜像**，
+Mac 的解释器里没有它 —— 直接接管的话每个 AI 时段都会退化。已按
+`Dockerfile.ai` 同版本补装（`0.2.165`）：
+
+```bash
+/usr/local/bin/python3 -m pip install --user --break-system-packages claude-agent-sdk==0.2.165
+/usr/local/bin/python3 -c "import claude_agent_sdk; print('ok')"   # 必须 import 得动
+```
+
+接管清单（顺序不能换，第 1 步不做会**两处同时推**）：
+
+1. **先停生产**：`ssh 172.16.81.4 'cd ~/market-watch && docker compose stop'`
+2. 反向同步数据：`docker compose cp` 出容器的 `state/ conf/ agent-state/`，
+   覆盖 Mac 仓库里的同名目录（去重记账在 `state/history/`，缺了会重复播报）
+3. **删掉 `state/STANDBY`** —— 它是"本机不承担生产"的声明；留着的话自检会把
+   7 项投递/调度判据记成"不适用"，接管后真故障也看不见（见 CONFIGURATION.md）
+4. 删 `state/DRY_RUN`（若演练时建过），否则推送全被静默吞掉
+5. 加载 job：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mison.market*.plist`
+6. 立刻手工跑一轮 `python3 src/selfcheck.py`：`fails=0` 才算接管完成
+
+把它当应急手段可以，别当它一直活着 —— 上面的 SDK 就是"以为活着"的代价。
 
 ## 3. 数据备份
 
