@@ -5,6 +5,16 @@
 ## [Unreleased]
 ### Added
 
+- **`tools/safe_redeploy.sh`：把「安全重启」从人肉 checklist 变成脚本**（2026-12-22）。
+  今天为部署手写了两次监视器脚本，每次都靠脑子记「避开在途轮次 / 避开
+  16:05-17:55 代理窗口 / 等 healthy / 读自检 RESULT / 失败回滚」—— 漏一条就是
+  盘中掉一轮推送。脚本固化四条边界：无在途 `analyze/collect` 才动手；
+  代理窗口内直接拒绝（`FORCE_WINDOW=1` 才越过）；`compose config` 校验不过
+  立刻还原备份；等不到 healthy 自动回滚成原 tag 再起来。
+  `[实测]` 宿主上 `--dry-run` 正常输出、镜像不存在时 `rc=1`（先写日志再单独取
+  `$?`，没踩管道退出码的坑）、`NOT_BEFORE` 等待分支生效。
+  `docs/RELEASE.md` 第 4 步已指向它。
+
 - **`audit-trail-stops` 变异体在 Linux 不再跳过**（2026-12-22）。注入器原先
   要求沙箱里已有 `state/history/runs.jsonl` 与 `logs/watch.log`，缺任一个就
   `return False` → 报「锚点未匹配，跳过」；而 Linux 副本是 rsync 时排掉

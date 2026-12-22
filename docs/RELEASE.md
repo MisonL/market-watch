@@ -66,6 +66,15 @@ docker build -t market-watch:mw-sdk-<YYYYMMDD>.N -f Dockerfile.ai \
   --build-arg HTTP_PROXY=http://10.0.90.200:7890 \
   --build-arg HTTPS_PROXY=http://10.0.90.200:7890 .
 # 4) 换 tag 并重建容器（compose 只认 compose.override.yaml 里的 image 行）
+#    ⚠️ 2026-12-22：这一段已经有脚本版 —— `tools/safe_redeploy.sh`（拷到宿主
+#    `/home/qdm/safe_redeploy.sh` 后用）。它把下面 4)~5) 全包住，并且强制执行
+#    三条我靠脑子记容易漏的边界：**无在途 analyze/collect 才动手**、
+#    **16:05-17:55 代理窗口拒绝重启**（FORCE_WINDOW=1 才越过）、
+#    **等不到 healthy 自动回滚成原 tag 并再起一次**。
+#      bash /home/qdm/safe_redeploy.sh market-watch:mw-sdk-<新>      # 换镜像
+#      bash /home/qdm/safe_redeploy.sh --recreate                    # 只重启（改完 .env 用）
+#      bash /home/qdm/safe_redeploy.sh --dry-run market-watch:mw-sdk-<新>
+#    手工步骤仍然照下面走，脚本出问题时对照用。
 cd ~/market-watch
 cp compose.override.yaml compose.override.yaml.bak-$(date +%Y%m%d-%H%M)
 sed -i 's|image: market-watch:mw-sdk-<旧>|image: market-watch:mw-sdk-<新>|' \
