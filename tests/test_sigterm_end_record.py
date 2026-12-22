@@ -34,6 +34,11 @@ import time
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_ROOT, "src")
 _OK = 0
+# ⚠️ 2026-12-22：等的是「子进程收尾完成」，测的是协议行为不是速度。
+# 原来的 30s 在并行 run_all 抢 CPU 时会误杀成 TimeoutExpired（本机是共享机、
+# 1 分钟负载常年 10~40×核数，今天实测复现；空载单跑必过）。与 2026-12-17
+# 把 stub 窗口抬到 60s 同源，统一走 _WAIT，可用 MW_TERM_WAIT 覆盖。
+_WAIT = int(os.environ.get("MW_TERM_WAIT", "60"))
 
 
 def check(cond, msg):
@@ -94,7 +99,7 @@ if "READY" not in _line:
                      f"stderr={_p.stderr.read()[-300:]!r}）")
 _p.send_signal(signal.SIGTERM)
 try:
-    _p.wait(timeout=30)
+    _p.wait(timeout=_WAIT)
 except subprocess.TimeoutExpired:
     _p.kill()
     raise SystemExit("FAIL: ② analyze 收到 SIGTERM 后 30s 没退出")
@@ -136,7 +141,7 @@ if "READY" not in _line2:
                      f"stderr={_p2.stderr.read()[-300:]!r}）")
 _p2.send_signal(signal.SIGTERM)
 try:
-    _p2.wait(timeout=30)
+    _p2.wait(timeout=_WAIT)
 except subprocess.TimeoutExpired:
     _p2.kill()
     raise SystemExit("FAIL: ③ collect 收到 SIGTERM 后 30s 没退出")
@@ -183,7 +188,7 @@ if "READY" not in _line3:
                      f"stderr={_p3.stderr.read()[-300:]!r}）")
 _p3.send_signal(signal.SIGTERM)
 try:
-    _p3.wait(timeout=30)
+    _p3.wait(timeout=_WAIT)
 except subprocess.TimeoutExpired:
     _diag = (f"READY 用时 {time.time() - _START3 - 2:.1f}s; "
              f"stderr 尾部 {_p3.stderr.read()[-300:]!r}")
@@ -294,7 +299,7 @@ check("READY" in _l6,
       f"stderr={_p6.stderr.read()[-300:]!r}）")
 _p6.send_signal(signal.SIGTERM)
 try:
-    _p6.wait(timeout=30)
+    _p6.wait(timeout=_WAIT)
 except subprocess.TimeoutExpired:
     _p6.kill()
     raise SystemExit("FAIL: ⑥ analyze 收到 SIGTERM 后 30s 没退出")

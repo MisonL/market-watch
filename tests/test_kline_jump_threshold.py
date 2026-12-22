@@ -45,6 +45,7 @@ def check(cond, msg):
     _ok += 1
 
 
+import marketlib as M  # noqa: E402
 import alert  # noqa: E402
 
 # 用桩替换 curl 调用，直接喂构造的 K 线
@@ -75,9 +76,28 @@ for _try in range(3):
         break
     if _try < 2:
         time.sleep(2 + 2 * _try)
-check(_px is not None and len(_px) >= 100,
-      f"科创50 K线仍取不到（返回 {_px!r}，已重试 3 次）—— "
-      "2026-11-27 的 +15.1% 是真实行情，不该被判成坏数据")
+if _px is None or len(_px) < 100:
+    # ⚠️ 2026-12-22：这里曾经无条件判失败，于是「本机被腾讯风控」与
+    # 「我们把 `_kline_closes` 改坏」在门禁里长得一模一样 —— 前者是源侧
+    # 状态（共享出口、WAF 挑战页），后者才是要拦的回归。用**同一条取数路径**
+    # 直接问源：拿不到 = 源侧不可达（降级并明确说出来，不假装验过）；
+    # 拿得到却仍返回 None = 我们的代码坏了（照旧判失败）。
+    _raw = None
+    try:
+        _raw = M._tx_kline_fetch(alert.TX_KLINE.format(code="sh000688", n=130),
+                                 "sh000688")
+    except Exception:
+        _raw = None
+    if not _raw or len(_raw) < 100:
+        print(f"⚠️  活网 K线源此刻不可达（腾讯侧风控/超时，原始返回 "
+              f"{type(_raw).__name__} len={len(_raw or [])}）—— 本项降级为"
+              f"源码阈值断言，**端到端这条本轮没验到**（见 "
+              f"docs/process/2026-12-22-project-audit.md）")
+    else:
+        check(False, f"源侧能返回 {len(_raw)} 条日K，`_kline_closes` 却给 "
+                     f"{_px!r} —— 是代码坏了，不是网络问题")
+else:
+    check(True, "活网 K线可取")
 
 # 4. 阈值上界仍要有约束：源码里必须是 0.30，不能改成 1.0 之类
 import re as _re

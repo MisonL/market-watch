@@ -94,9 +94,15 @@ rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过�
 > RestartSec=5` 让它每 5 秒重试一次 —— 一天约 **2.2 万次**失败重启、
 > 10 万行 journal，把真信号埋了。替换机尚未到位（IP 也要改），所以
 > **已 `stop` + `disable`**（unit 文件原样保留），不再空转。
-> · 代价：无。隧道没起来时 `11080` 直接拒连（实测 0.04s），容器里
->   `MW_PROXY` 仍指向它也不拖慢取数；应用侧已有"代理连续失败 → 冷却
->   600s"的熔断。板块列表等走 `data.eastmoney.com` 免费接口，不依赖隧道。
+> · ~~代价：无~~ —— **2026-12-22 实测推翻了这个判断**：留着死代理确实拖慢取数。
+>   当天 `watch.log` 里 3 次「代理连续失败 16 次（push2his）」、4 次「主机判死」、
+>   3 次靠 firecrawl 兜底救回，两个慢轮的**取数**就吃掉 22s / 28s
+>   （`取数吃掉 22s，AI 只剩 218s`），自检里 `代理配置了但当前不通` 常驻 ⚠️。
+>   现在（12-22 起）生产 `/home/qdm/market-watch/.env` 写的是 **`MW_PROXY=`（空串）**：
+>   本程序的口径是「环境变量存在即优先，哪怕空串」（见 `src/marketlib.py` 里
+>   `_env_proxy` 上方的注释），空串会盖掉 `conf/config.json` 里的 `proxy`，
+>   等于干净停用，而不是让每轮去撞一个没人监听的端口。
+>   板块列表等本来就走 `data.eastmoney.com` 免费接口，不依赖隧道。
 > · 顺带收了这台机器的 journal：原先没有任何上限配置（`SystemMaxUse`
 >   默认取容量的 15% ≈ 29G，等于永不回收），一次空转就堆到 683M。
 >   现加 drop-in `/etc/systemd/journald.conf.d/50-mw-cap.conf`：
@@ -104,8 +110,10 @@ rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过�
 >   回收后实际 181M。`docker` 单元近 14 天的记录清理前留了一份
 >   `/home/qdm/journal-keep/docker-14d-before-vacuum-20261219.gz`（176K）；
 >   容器自身日志是 `json-file`（50m×3 轮转），不受 journald 影响。
-> · 恢复（替换机就绪后）：改 unit 里的目标 IP，再
+> · 恢复办法（替换机就绪后）：改 unit 里的目标 IP，
 >   `sudo systemctl daemon-reload && sudo systemctl enable --now mw-socks190`，
+>   再把 `.env` 里的 `MW_PROXY=` 改回 `MW_PROXY=socks5h://172.17.0.1:11080`
+>   并 `docker compose up -d`（只改 `.env` 不重启不生效），
 >   然后 `ss -ltn | grep 11080` 应见监听、容器内
 >   `curl -s -m 5 -x socks5h://172.17.0.1:11080 https://push2.eastmoney.com` 应通。
 

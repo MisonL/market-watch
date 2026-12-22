@@ -5,6 +5,16 @@
 ## [Unreleased]
 ### Added
 
+- **`audit-trail-stops` 变异体在 Linux 不再跳过**（2026-12-22）。注入器原先
+  要求沙箱里已有 `state/history/runs.jsonl` 与 `logs/watch.log`，缺任一个就
+  `return False` → 报「锚点未匹配，跳过」；而 Linux 副本是 rsync 时排掉
+  `logs/` 的，所以这条**只有 macOS 验得到**（昨天全量 429/0/1 里那 1 就是它）。
+  改成缺文件就按场景合成（runs 缺 → 造一条 4 小时前的记录；watch.log 缺 →
+  建目录补一条当下时刻的行；末行不是 JSON 也照样换掉）。
+  `[实测]` 删掉远端副本的 `logs/watch.log` 后单跑：
+  `✅抓住 audit-trail-stops (rc=1, ❌行=2, 段=[执行流水新鲜度],[状态文件权限])`，
+  空操作对照干净 → **跳过项归零**。
+
 - **AI 会话原文加保留期（`marketlib.prune_ai_sessions`，7 天）**（2026-12-22 巡检）。
   `[实测]` 生产 `state/claude/projects` 14M + `state/claude-agent/projects` 8.6M，
   每个交易日固定 +1.3~1.4MB（12-16/17/21/22 当日会话 1.42M/1.42M/1.32M/1.35M），
@@ -100,6 +110,18 @@
 
 
 ### Fixed
+
+- **三条 Mac-only 偶发测试改成「按原因降级」而不是碰运气**（2026-12-22）。
+  这台共享机 1 分钟负载常年 10~40×核数（实测 44.2×），原断言把负载抖动当成回归：
+  · `test_sigterm_end_record.py`：4 处 `wait(timeout=30)` → `_WAIT`（默认 60，
+    可用 `MW_TERM_WAIT` 覆盖）——等的是收尾完成，测的是协议不是速度；
+  · `test_ai_sdk_bridge.py`：清理余量固定 `< AI_KILL_GRACE-2` 改为按负载取
+    2s/1s，并**打印**走了放宽分支（硬约束仍是必须赶在看门狗前收完）；
+  · `test_kline_jump_threshold.py`：活网取不到 K线时先用**同一条取数路径**
+    `M._tx_kline_fetch` 直接问源 —— 源也没数据 = 风控/超时，明确打
+    `⚠️ …端到端这条本轮没验到` 并降级为源码阈值断言；源有数据而我们返回
+    None = 代码坏了，照旧判失败。
+  （AGENTS §6：flaky 要先定位原因，不能靠重跑盖过去。）
 
 - **观望类劝退指令进不了 09:25 判据**（2026-12-22 实盘）。生产推送里
   `> 风险 …；贵金属暂以观望为主。` 一直没被认出来（`_ADVICE_ACT` 里没有

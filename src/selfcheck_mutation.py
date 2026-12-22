@@ -7923,14 +7923,33 @@ def _inj_audit_trail_stops(S, name, old, new):
     import json as _js_at, datetime as _dt_at, time as _tm_at
     _rp = os.path.join(S, "state", "history", "runs.jsonl")
     _lp = os.path.join(S, "logs", "watch.log")
-    if not (os.path.exists(_rp) and os.path.exists(_lp)):
-        return False
+    # ⚠️ 2026-12-22：Linux 副本这两份文件经常**压根不存在**（仓库 rsync 时
+    # 排掉 `logs/`，`state/` 只在需要时快照进来），原实现直接 `return False`
+    # → 该变异体在 Linux 上永远「锚点未匹配，跳过」，只有 macOS 验得到。
+    # 这两份文件是**场景的输入**而不是被测事实，缺了就按场景合成：
+    # 本变异体要的是「任务在跑、埋点没写」，与注入陈旧时间是同一类动作。
+    os.makedirs(os.path.dirname(_rp), exist_ok=True)
+    os.makedirs(os.path.dirname(_lp), exist_ok=True)
     _old_ts = (_dt_at.datetime.now()
                - _dt_at.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
-    _lines = [l for l in open(_rp, encoding="utf-8").read().splitlines()
-              if l.strip()]
+    _lines = []
+    if os.path.exists(_rp):
+        _lines = [l for l in open(_rp, encoding="utf-8").read().splitlines()
+                  if l.strip()]
     if not _lines:
-        return False
+        # 合成一条 4 小时前的旧记录（判据只看末行 `t` 与 watch.log 新鲜度）
+        _syn = (_dt_at.datetime.now()
+                - _dt_at.timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S")
+        _lines = [_js_at.dumps({"t": _syn, "slot": "hourly", "status": "ok"},
+                               ensure_ascii=False)]
+    try:
+        _js_at.loads(_lines[-1])
+    except ValueError:
+        # 末行不是 JSON（截断/脏写）→ 换一条合成记录，别把整个变异体判跳过
+        _syn = (_dt_at.datetime.now()
+                - _dt_at.timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S")
+        _lines[-1] = _js_at.dumps({"t": _syn, "slot": "hourly", "status": "ok"},
+                                  ensure_ascii=False)
     _d = _js_at.loads(_lines[-1])
     _d["t"] = _old_ts
     _lines[-1] = _js_at.dumps(_d, ensure_ascii=False)
