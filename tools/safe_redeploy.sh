@@ -74,16 +74,23 @@ elif _num_in_window "$NOT_BEFORE"; then
   fail "NOT_BEFORE=$NOT_BEFORE 本身落在 16:05-17:55 代理窗口内，换个时刻（FORCE_WINDOW=1 可越过）"
 fi
 
+if [ "$DRY" = "1" ]; then
+  # ⚠️⚠️ 2026-12-23：这段必须排在**睡到 NOT_BEFORE 之前**。11:06 实测踩过：
+  # `--dry-run` 配 `NOT_BEFORE=1825` 时先睡进等待循环，本地 timeout 120s 掐断
+  # ssh 之后远端那个 dry-run **还活着**（一直睡到 18:25，得手动 kill）。
+  # dry-run 的语义是"只看不做、立刻回话"——睡两小时既不是看也不是做。
+  say "dry-run：将把 $OVERRIDE 的 image 从 $CUR 换成 ${NEW:-$CUR}"
+  say "dry-run：随后 up -d${RECREATE:+ --force-recreate}，等 healthy（≤$((HEALTH_TRIES * 15))s），失败自动回滚 $CUR"
+  [ "$NOT_BEFORE" != "0" ] && say "dry-run：会先睡到 $(_hhmm "$NOT_BEFORE") 再查在途（IDLE_DEADLINE=$(_hhmm "$IDLE_DEADLINE")）"
+  say "dry-run：窗口校验已过（16:05-17:55 不动手）"
+  exit 0
+fi
+
 if [ "$NOT_BEFORE" != "0" ]; then
   while [ "$(date +%H%M)" -lt "$NOT_BEFORE" ]; do sleep 30; done
   # ⚠️ 睡完必须**再查一次**窗口：`NOT_BEFORE=1630` 这种写法会让"等到点再动手"
   # 直接落进代理窗口里重启，等于把这道保护睡过去了。
   _in_agent_window && fail "等待后落在 16:05-17:55 代理窗口内（NOT_BEFORE=$NOT_BEFORE），不动手"
-fi
-
-if [ "$DRY" = "1" ]; then
-  say "dry-run：将把 $OVERRIDE 的 image 从 $CUR 换成 ${NEW:-$CUR}，然后 up -d${RECREATE:+ --force-recreate}"
-  exit 0
 fi
 
 # 等在途轮次结束
