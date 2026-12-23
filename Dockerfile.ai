@@ -10,7 +10,14 @@
 # 旧批次基础镜像，漏传 --build-arg 时会静默产出「新 AI 层 + 旧 src」的
 # 镜像。现在缺失即构建失败，必须先构建基础层再显式传入：
 #   docker build -f Dockerfile.ai --build-arg BASE=<基础镜像tag> -t <tag> .
-ARG BASE
+# ⚠️ 2026-12-23：给一个**一看就是报错**的哨兵默认值。裸 `ARG BASE` 让
+# BuildKit 每轮都打 `InvalidDefaultArgInFrom: Default value for ARG ${BASE}
+# results in empty or invalid base image name`（实测 v59 构建日志里就有），
+# 噪音会淹掉真正的构建警告；而填一个**真实**默认值又会把上面那条
+# 「漏传就失败」的保护降级成静默用错基座。哨兵两头都不丢：
+# 漏传时报 `pull access denied for __must-pass-build-arg-base__`，
+# 错误文本本身就是修复指引。
+ARG BASE=__must-pass-build-arg-base__
 FROM ${BASE}
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils ca-certificates \
