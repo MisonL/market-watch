@@ -104,18 +104,22 @@ _s, _m = _v({"ts": _NOW - 3600, "rc": 2, "reason": "proxy-down"})
 check(_s == "fail" and "rc=2" in _m and "marketwarm.err" in _m,
       f"rc=2 应 fail 并指向日志：{_s}/{_m}")
 
-# ④b 未配置代理 = 部署形态（2026-12-08 评审 P1）：容器/新用户不配代理时
-# warm 只走代理、必然 rc=2 —— 缓存为空（从未预热）放行 ℹ️；缓存非空
-# （预热过、代理被移除）或判不了时保守置红。
+# ④b 旧版无代理退出（rc=2，reason="proxy not configured"）：2026-12-23 起
+# 无代理也走免费/直连通道预热，新版本不再产生这条状态。它是升级窗口里的
+# 历史遗留 —— 换镜像时自检可能与新版 warm 同时启动，读到昨天旧版的 rc=2，
+# 此时缓存通常还新鲜、新版预热马上覆盖，判红就是自造假告警。
+# 所以按已废弃的部署形态放行 ℹ️（skip）；缓存是否失效由 [成分股缓存]
+# 的 TTL/过期判据独立兜底。
 _pxy = {"ts": _NOW - 3600, "rc": 2, "reason": "proxy not configured"}
-_s, _m = _v(_pxy, members_present=False)
-check(_s == "skip" and "未配置代理" in _m and "部署形态" in _m,
-      f"未配置代理且从未预热应 skip/ℹ️：{_s}/{_m}")
-_s, _m = _v(_pxy, members_present=True)
-check(_s == "fail" and "移除" in _m,
-      f"未配置代理但缓存非空（代理被移除）应 fail：{_s}/{_m}")
 _s, _m = _v(_pxy)
-check(_s == "fail", f"缓存状态判不了时应保守置红：{_s}/{_m}")
+check(_s == "skip" and "旧版" in _m and "免费" in _m,
+      f"旧版无代理退出状态应 skip/ℹ️：{_s}/{_m}")
+# 旧状态放行不能顺带放过真正的代理故障（reason 不同照旧 fail）
+_s, _m = _v({"ts": _NOW - 3600, "rc": 2, "reason": "proxy down"})
+check(_s == "fail", f"代理坏了（reason 非旧口径）仍应 fail：{_s}/{_m}")
+# rc=1（列表/成员不完整）也不能被旧口径放行
+_s, _m = _v({"ts": _NOW - 3600, "rc": 1, "reason": "proxy not configured"})
+check(_s == "fail", f"rc=1 即使 reason 撞旧口径也应 fail：{_s}/{_m}")
 
 # ⑤ 成功且新鲜
 _s, _m = _v({"ts": _NOW - 3600, "rc": 0})

@@ -558,12 +558,14 @@ _WARM_STATUS_CORRUPT = object()
 
 
 def _warm_proxy_unconfigured(warm_payload):
-    """状态是否来自「本部署未配置代理」这一**部署形态**。
+    """状态是否来自**旧版** warm 的「未配置代理」退出（rc=2）。
 
-    warm 只走代理（`tools/warm_members.py` 的设计：不拿本机 IP 空撞
-    东财），无代理时它 rc=2、reason="proxy not configured"。容器/新用户
-    没配代理是部署形态而非故障 —— 与可选能力缺失同口径记 ℹ️；
-    有代理但坏了（reason 是别的）仍必须置红。
+    2026-12-23 前 `tools/warm_members.py` 无代理时直接 `return 2`、
+    reason="proxy not configured"；现在无代理也按免费/直连通道照跑
+    （见 `tests/test_warm_no_proxy_free_channel.py`），这两个字段不会再
+    由新版本产生。历史遗留记录按部署形态放行（ℹ️）；缓存是否失效由
+    `[成分股缓存]` 的 TTL/过期判据兜底，有代理但坏了（reason 是别的）
+    仍必须置红。
     """
     if not isinstance(warm_payload, dict):
         return False
@@ -586,8 +588,8 @@ def _empty_cache_verdict(warm_payload):
     （目录被清 / warm 假成功），仍然置红。
 
     · fault         —— 有完成记录（或状态损坏）却还是空：真故障
-    · unprovisioned —— 状态说明「未配置代理」，预热在本部署无法运行：
-                       部署形态（ℹ️），配代理后自动恢复
+    · unprovisioned —— 状态是旧版「未配置代理」退出（已废弃的 rc=2）：
+                       按部署形态记 ℹ️，等新版本预热覆盖状态
     · fresh         —— 没有任何记录：首轮还没跑完（⚠️ 未验证）
     """
     if isinstance(warm_payload, dict):
@@ -641,22 +643,6 @@ def _warm_status_payload():
     except Exception:
         return _WARM_STATUS_CORRUPT
     return _p if isinstance(_p, dict) else _WARM_STATUS_CORRUPT
-
-
-def _members_cache_present():
-    """成分股缓存目录里是否有文件：空/目录不存在 → False；读不了 → None。
-
-    供 [预热任务] 区分「从未预热过」（无代理 = 部署形态，可放行）与
-    「预热过、后来代理被移除」（真故障，必须置红）—— 见
-    `_warm_status_verdict` 的 members_present 参数。
-    """
-    try:
-        _d = os.path.join(CACHE_DIR, "members")
-        return any(_f.endswith(".json") for _f in os.listdir(_d))
-    except FileNotFoundError:
-        return False
-    except Exception:
-        return None
 
 
 def _opt_cap_verdict(present, evidence):
@@ -795,12 +781,13 @@ def _trading_days_between(ts_start, ts_end, cap=60):
 
 
 def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
-                         trading_days_elapsed=None, members_present=None):
+                         trading_days_elapsed=None):
     """返回 `(state, message)`；state ∈ ok / fail / skip / unverified。
 
     判据顺序：先判“有没有可用状态”（缺文件/坏形状 -> unverified，不伪造
-    失败），再判部署形态（未配置代理），再判时间（>36h 且期间有交易日
-    -> 任务未运行/睡眠错过；期间全是非交易日则不算失败），最后判 rc。
+    失败），再判历史遗留的旧版无代理状态（rc=2，一律按部署形态放行），
+    再判时间（>36h 且期间有交易日 -> 任务未运行/睡眠错过；期间全是
+    非交易日则不算失败），最后判 rc。
     """
     if not isinstance(payload, dict):
         return ("unverified", "预热任务尚无状态记录（下次完整运行后生效）")
@@ -812,20 +799,17 @@ def _warm_status_verdict(payload, now=None, max_age=_WARM_STATUS_MAX_AGE,
     _age = _now - _ts
     if _age < -300:
         return ("unverified", f"预热状态时间戳在未来（{-_age:.0f}s）")
-    # 部署形态先于 rc 判：无代理时 warm 只走代理、必然 rc=2 ——
-    # 容器/新用户没配代理是部署形态（ℹ️），不是故障。
-    # ⚠️ 但成分股缓存**非空**说明预热曾经工作过：此时代理消失是
-    # **配置被移除**（真故障，缓存吃完 TTL 后热点榜退化为子集），
-    # 必须置红。members_present=None（判不了）按保守方向置红。
-    # reason 精确匹配 "proxy not configured"（warm 的落盘口径），
-    # 其余 rc≠0（含代理配置了但坏了）照旧置红。
+    # 历史遗留状态先于 rc 判：旧版 warm 无代理时 `return 2`
+    # （reason="proxy not configured"），现在无代理也走免费/直连。
+    # 这种记录是**已废弃的部署形态**（ℹ️）：升级/换镜像的窗口里，自检
+    # 可能与新版 warm 同时启动，读到的就是昨天旧版落的 rc=2；判红会
+    # 在缓存仍新鲜、预热马上要成功覆盖时推假告警。缓存是否失效由
+    # `[成分股缓存]` 的 TTL/过期判据独立兜底，不靠这条旧状态。
+    # reason 精确匹配 "proxy not configured"，其余 rc≠0（含代理配置了
+    # 但坏了）照旧置红。
     if _warm_proxy_unconfigured(payload):
-        if members_present is False:
-            return ("skip", "未配置代理 —— 预热只走代理（不拿本机 IP 空撞"
-                            "东财），本部署无预热能力（部署形态，非故障）")
-        return ("fail", "未配置代理，但成分股缓存非空/不可判 —— 代理配置"
-                        "被移除后预热已停（缓存吃完 TTL 后热点榜退化为"
-                        "子集）；恢复 proxy 配置，或确认弃用后删缓存")
+        return ("skip", "旧版无代理预热退出（rc=2，已废弃）—— 现在无代理"
+                        "也走免费/直连通道预热；缓存新鲜度看 [成分股缓存]")
     # rc 先于“时间容差”判：失败状态不能因为跨了周末/长假就被放过。
     try:
         _rc = int(payload.get("rc"))
@@ -9142,9 +9126,9 @@ def _main(ok_all):
                       f"{_mfv!r}）—— 判据/动作映射不一致，按故障处理")
             ok_all = False
         elif _mact == "info":
-            print("  ℹ️  成分股缓存为空：本部署未配置代理，预热只走代理"
-                  "无法运行 —— 热点榜以子集运行（部署形态，非故障；"
-                  "配好代理后自动预热）")
+            print("  ℹ️  成分股缓存为空：状态是旧版未配置代理退出（rc=2，"
+                  "已废弃；现在无代理也走免费/直连预热）—— 热点榜以子集"
+                  "运行（部署形态，非故障；等下一轮预热填充）")
         elif _mact == "unverified":
             # 空缓存 + 无完成记录：容器/全新部署首轮（warm 还没跑完）。
             _unverified[0] += 1
@@ -9194,8 +9178,8 @@ def _main(ok_all):
             if _mgot != _mexp:
                 _mv_bad.append(f"{_mn}: 得 {_mgot!r}，期望 {_mexp!r}")
         # 空缓存归因（2026-12-08 Docker 首跑）：有预热完成记录才置红；
-        # 无记录（首轮 warm 还在跑）= 未验证；无代理（warm 只走代理，
-        # 跑不了）= 部署形态 ℹ️；状态文件损坏 = 可疑，仍置红。
+        # 无记录（首轮 warm 还在跑）= 未验证；旧版无代理退出（rc=2，
+        # 已废弃）= 部署形态 ℹ️；状态文件损坏 = 可疑，仍置红。
         for _mwp, _mwexp in ((None, "fresh"),
                              ("坏形状", "fresh"),
                              ({}, "fault"),
@@ -9303,8 +9287,7 @@ def _main(ok_all):
         _wst_tde = (_trading_days_between(_wst_ts, time.time())
                     if _wst_ts is not None else None)
         _wst_state, _wst_msg = _warm_status_verdict(
-            _wst_payload, trading_days_elapsed=_wst_tde,
-            members_present=_members_cache_present())
+            _wst_payload, trading_days_elapsed=_wst_tde)
         _wact = _warm_status_action(_wst_state)
         if _wact == "ok":
             print(f"  ✅ {_wst_msg}")
@@ -9343,47 +9326,40 @@ def _main(ok_all):
     try:
         _wv_now = 1_800_000_000.0
         _wv_cases = [
-            # (说明, payload, trading_days_elapsed, members_present, 期望 state)
+            # (说明, payload, trading_days_elapsed, 期望 state)
             ("健康：1.6h 前 rc=0",
              {"ts": _wv_now - 1.6 * 3600, "rc": 0, "reason": "ok"},
-             0, None, "ok"),
+             0, "ok"),
             ("失败：rc=2 必须置红（哪怕刚跑完）",
              {"ts": _wv_now - 60, "rc": 2, "reason": "proxy-down"},
-             0, None, "fail"),
+             0, "fail"),
             ("停跑：48h 且期间有交易日",
              {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"},
-             1, None, "fail"),
+             1, "fail"),
             ("长假：48h 但 0 个交易日（无需运行）",
              {"ts": _wv_now - 48 * 3600, "rc": 0, "reason": "ok"},
-             0, None, "ok"),
+             0, "ok"),
             ("非交易日跳过：缓存仍新鲜",
              {"ts": _wv_now - 2 * 3600, "rc": 0,
-              "reason": "non-trading-day-skip"}, 0, None, "ok"),
-            ("缺状态文件", None, None, None, "unverified"),
-            ("坏时间戳", {"ts": "yesterday", "rc": 0}, None, None,
+              "reason": "non-trading-day-skip"}, 0, "ok"),
+            ("缺状态文件", None, None, "unverified"),
+            ("坏时间戳", {"ts": "yesterday", "rc": 0}, None,
              "unverified"),
-            ("未来时间戳", {"ts": _wv_now + 3600, "rc": 0}, None, None,
+            ("未来时间戳", {"ts": _wv_now + 3600, "rc": 0}, None,
              "unverified"),
-            ("缺 rc", {"ts": _wv_now - 60}, None, None, "unverified"),
-            # 2026-12-08 评审 P1：无代理容器里 warm 必然 rc=2
-            # （reason="proxy not configured"）。缓存为空 = 从未预热过，
-            # 是部署形态 → ℹ️（skip）；缓存非空/判不了 = 代理被移除，
-            # 必须置红。有代理但坏了（reason 是别的）上面 rc=2 用例仍红。
-            ("未配置代理且从未预热（部署形态）",
+            ("缺 rc", {"ts": _wv_now - 60}, None, "unverified"),
+            # 旧版 warm 无代理退出（rc=2）是已废弃的部署形态：新版无代理
+            # 也走免费/直连，缓存非空时也不能判红（换镜像窗口里自检读到
+            # 昨天旧状态时会假红）。有代理但坏了（reason 是别的）上面
+            # rc=2 用例仍红；缓存是否过期由 [成分股缓存] 独立判。
+            ("旧版未配置代理状态（已废弃，按部署形态放行）",
              {"ts": _wv_now - 60, "rc": 2,
-              "reason": "proxy not configured"}, 0, False, "skip"),
-            ("未配置代理但缓存非空（代理被移除）",
-             {"ts": _wv_now - 60, "rc": 2,
-              "reason": "proxy not configured"}, 0, True, "fail"),
-            ("未配置代理且缓存不可判（保守置红）",
-             {"ts": _wv_now - 60, "rc": 2,
-              "reason": "proxy not configured"}, 0, None, "fail"),
+              "reason": "proxy not configured"}, 0, "skip"),
         ]
         _wv_bad = []
-        for _wn, _wp, _wtd, _wmp, _wexp in _wv_cases:
+        for _wn, _wp, _wtd, _wexp in _wv_cases:
             _wgot, _wmsg = _warm_status_verdict(
-                _wp, now=_wv_now, trading_days_elapsed=_wtd,
-                members_present=_wmp)
+                _wp, now=_wv_now, trading_days_elapsed=_wtd)
             if _wgot != _wexp:
                 _wv_bad.append(f"{_wn}: 得 {_wgot!r}，期望 {_wexp!r}")
         # 段动作映射（2026-12-14 段级零覆盖补齐）：state → 段落严重度
@@ -9444,7 +9420,7 @@ def _main(ok_all):
             ok_all = False
         else:
             print(f"  ✅ {len(_wv_cases)} 种构造值判定正确"
-                  f"（rc/停跑/长假/脏数据/无代理部署形态）+ 段动作 "
+                  f"（rc/停跑/长假/脏数据/旧版无代理状态）+ 段动作 "
                   f"{len(_wav_cases)} 例 + 接线在位")
     except Exception as _e_wv:
         _unverified[0] += 1

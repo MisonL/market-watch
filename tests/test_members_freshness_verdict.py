@@ -82,8 +82,9 @@ check(E({}) == "fault",
       "有记录（哪怕缺字段）却缓存为空 → fault（warm 假成功/目录被清）")
 check(E({"ts": 1.0, "rc": 0}) == "fault",
       "生产形态：rc=0 的完成记录 + 空缓存 = 真故障，仍置红")
-# 无代理（warm 只走代理，必然 rc=2、reason="proxy not configured"）是
-# 部署形态：容器/新用户不配代理时不能天天报红（2026-12-08 评审 P1）。
+# 旧版无代理退出（rc=2、reason="proxy not configured"）是已废弃的部署
+# 形态（2026-12-23 起无代理也走免费/直连预热，这条旧状态只在升级窗口
+# 里出现）：空缓存不能天天报红。缓存是否失效仍由 TTL/过期判据兜底。
 check(E({"ts": 1.0, "rc": 2, "reason": "proxy not configured"})
       == "unprovisioned",
       "未配置代理导致的空缓存 → unprovisioned（ℹ️），配代理后自动恢复")

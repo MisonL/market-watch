@@ -20,7 +20,9 @@
 只拿到 <900 个时才回退代理翻页；**成分股同样先走免费接口**（`clist()`
 对 `b:BKxxxx` 的免费分支），代理/云端只是兜底 —— 所以 `proxy` 不是
 必需项（只有回退路径需要）。代理取数走 `proxy_json`（绕开直连探测与
-本地限流）；没有代理时回退路径会失败退出，避免拿本机 IP 硬撞东财。
+本地限流）；没有代理时不退出，回退翻页同样走当前直连/免费口径
+（2026-12-23 改；此前这里写的是"没有代理时回退路径会失败退出，避免拿
+本机 IP 硬撞东财"，已被容器内直连实测推翻）。
 
 ## 状态边界
 
@@ -442,8 +444,7 @@ def main(argv=None):
     if _LAST_LIMIT == 0:
         try:
             _write_status(_sp, rc, (_LAST_REASON if rc == 0 else
-                                    {1: "list/members incomplete",
-                                     2: "proxy not configured"}.get(
+                                    {1: "list/members incomplete"}.get(
                                          rc, "failed")))
         except Exception as e:
             print(f"警告：预热状态写入失败: {type(e).__name__}: {e}",
