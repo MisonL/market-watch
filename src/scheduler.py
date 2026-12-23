@@ -76,7 +76,7 @@ JOBS = [
     ("agent",     "agent/run.py",     3600,  False),
     ("selfcheck", "src/selfcheck.py", 86400, False),
     # 预热任务（对齐 launchd 的 StartCalendarInterval 08:30）：不跑则
-    # [预热任务] 按停跑置红（未配置代理的部署除外，记 ℹ️）、成分股缓存
+    # [预热任务] 按停跑置红（旧版无代理 rc=2 状态是废弃部署形态，记 ℹ️）、成分股缓存
     # 吃完 TTL 后 [成分股缓存] 判 dead 置红。
     # 间隔写 86400 只是占位；实际触发时刻由 DAILY_AT 决定（见下）。
     ("warm",      "tools/warm_members.py", 86400, False),
