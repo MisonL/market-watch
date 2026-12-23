@@ -281,16 +281,27 @@ def _run(argv=None):
     # 与 marketlib 同口径：MW_PROXY 出现即优先（空串也算显式值），
     # 未设置才读 config 的 proxy —— 见 `_pick_proxy`。
     _proxy = _pick_proxy(os.environ.get("MW_PROXY"), _cfg)
+    # ⚠️⚠️ 2026-12-23：**无代理不再等于"没法预热"**。原先这里直接 `return 2`
+    # （"本工具只走代理，不拿本机 IP 空撞东财"），那句话已经不成立：
+    # `[实测]` 2026-12-23 12:38 生产容器内（`MW_PROXY=''`，完全直连）随机
+    # 抽 30 个板块跑 `hot._clist("b:BKxxxx","f12")` → **30/30 有数据，
+    # 均 0.18s、p95 0.33s**，按此速率全量 1047 个板块约 3 分钟。
+    # 而 `marketlib.clist()` 对 `b:BKxxxx` **本来就先走免费源**、代理只是
+    # 兜底（12-19 复审 P3-11 已把注释订正过来，代码却没跟着改）。
+    # 后果是实的：12-22 15:10 代理下线后 **members 缓存零写入**（实测
+    # `find -newermt` = 0 个文件），TTL 7 天，12-29 起成分股全面过期 →
+    # 热点榜退化成子集，而 `[预热任务]` 会每天报 ❌。
+    # 所以：有代理时照旧强制走代理；没代理时**保留直连/免费口径**继续跑。
+    M.set_data_deadline(None)          # 预热是批量操作，不套单轮取数截止
     if not _proxy:
-        print("未配置代理（conf/config.json 的 proxy 或 MW_PROXY）—— "
-              "本工具只走代理，不拿本机 IP 空撞；退出", file=sys.stderr)
-        return 2
-
-    M.PROXY = _proxy
-    # members 全部走云端代理：直接复用 proxy_json 当 cj，跳过直连探测与
-    # 本地限流（预热是一次性批量操作，不需要为每个板块付一次直连失败）。
-    M.cj = M.proxy_json
-    M.set_data_deadline(None)
+        print("未配置代理 —— 按免费/直连通道预热（clist 的免费分支优先，"
+              "代理只是兜底）", flush=True)
+        _LAST_REASON = "ok via free channel (no proxy)"
+    else:
+        M.PROXY = _proxy
+        # members 全部走云端代理：直接复用 proxy_json 当 cj，跳过直连探测与
+        # 本地限流（预热是一次性批量操作，不需要为每个板块付一次直连失败）。
+        M.cj = M.proxy_json
 
     # ⚠️ 2026-12-18：板块**列表**优先走免费接口（`data.eastmoney.com`，
     # 与 analyze 的免费路径同一条，见 marketlib._em_free_rows）。
@@ -325,7 +336,8 @@ def _run(argv=None):
                           f"{_tot} 行（服务端说更多）—— 仍预热已取到的部分，"
                           "但退出码按失败计", file=sys.stderr)
         except Exception as _fe:
-            print(f"免费板块接口失败（{_fe}）—— 回退代理翻页", file=sys.stderr)
+            print(f"免费板块接口失败（{_fe}）—— 回退翻页"
+                  "（有代理走代理，无代理走直连）", file=sys.stderr)
             _free_codes = []
     if len(_free_codes) >= 900:
         print(f"板块代码（免费接口）{len(_free_codes)} 个，workers={a.workers}",
@@ -334,10 +346,13 @@ def _run(argv=None):
                          incomplete=_free_incomplete)
     if _free_codes:
         print(f"免费接口只取到 {len(_free_codes)} 个板块（<900，疑似半途）"
-              f"—— 回退代理翻页", file=sys.stderr)
+              f"—— 回退翻页（有代理走代理，无代理走直连）", file=sys.stderr)
 
-    _t2, _ok2 = _paged_codes(M.proxy_json, "m:90+t:2", with_meta=True)
-    _t3, _ok3 = _paged_codes(M.proxy_json, "m:90+t:3", with_meta=True)
+    # 翻页兜底也得分部署形态：没代理时 `M.proxy_json` 是死路，
+    # 该用当前 cj（直连/免费），否则这里必然空手而归并把原因写成"代理不可用"。
+    _list_cj = M.proxy_json if _proxy else M.cj
+    _t2, _ok2 = _paged_codes(_list_cj, "m:90+t:2", with_meta=True)
+    _t3, _ok3 = _paged_codes(_list_cj, "m:90+t:3", with_meta=True)
     codes = sorted(set(_t2) | set(_t3))
     _incomplete = not (_ok2 and _ok3)
     if _incomplete:

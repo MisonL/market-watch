@@ -231,3 +231,26 @@ rsync -az --exclude '*.log'      tests/ qdm@host:/home/qdm/mw-mut/tests/
 ssh qdm@host "grep -c '_perm_exempt\|_standby_gate' /home/qdm/mw-mut/src/selfcheck.py; md5sum /home/qdm/mw-mut/src/selfcheck.py"
 ```
 同步后重跑：`通过 159 / 跳过 4 / 失败 0`（本地 163 减 4 条 venv 跳过 = 对等）。
+
+### 坑 2c：刷新沙箱 state 时**只覆盖了已存在的文件**（2026-12-23 踩到）
+
+我写的刷新循环是
+
+```sh
+for f in /tmp/psh/cache/*.json; do b=$(basename "$f"); [ -f "$TARGET/$b" ] && cp "$f" "$TARGET/$b"; done
+```
+
+`[实测]` 结果远端 `mw-mut/state/cache/` 里**根本没有 `marketwarm-status.json`**
+（沙箱那份是旧快照里没有的文件），于是 `[预热任务]` 走的是"状态文件缺失"分支，
+基线控制跑不干净、全量回归直接中止（`❌ 沙箱基线不干净 —— 本次回归的结论不可信`）。
+
+正确做法：`docker cp market-watch:/app/state/cache /tmp/x/cache` 取**整棵树**
+（含 `members/` 目录）再 `rsync -a` 覆盖，别按"目标存在才拷"筛。
+
+### 坑 2d：基线红不一定是环境脏，可能是**生产真会红**（2026-12-23）
+
+同一次中止里还有一条 `[采集新鲜度] ❌`——那是沙箱 state 陈旧（刷新即好）；
+但 `[预热任务] ❌ 未配置代理，但成分股缓存非空/不可判` 换成生产容器读也一样会报，
+因为它读的是**真实的部署形态**（12-22 把 `MW_PROXY` 清空了）。
+区别方法：把同一条判据在**生产容器里**跑一遍看它怎么说，而不是先怀疑沙箱。
+这条最后长成了真缺陷：预热工具在无代理时直接 `return 2`，成分股缓存自 12-22 起零写入。
