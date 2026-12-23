@@ -1561,6 +1561,66 @@ def ai_is_error_text(t) -> bool:
     return isinstance(t, str) and t.lstrip().startswith(AI_ERROR_PREFIX)
 
 
+# CLI 的「模型目录自报」噪声 vs **真·模型名拒绝**（2026-12-23）。
+#
+# `[实测]` 2026-12-22 在 2.1.335 上逐请求落盘（假网关 + 生产同款 env）：
+# 每开一个会话，CLI 都会为**生成会话标题**的那次小模型调用打一行
+#     [claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash","query_source":"generate_session_title"}
+# 而**主链路发出去的 model 仍是 `deepseek-v4.1-flash`**（网关 `/v1/models`
+# 里就有这个名字，HTTP 200）—— 所以这行不是"网关拒绝了这个模型"。
+# 更要紧的是 CLI 按「模型名 + 进程」去重（`unrecognized-model-signal:<name>`）：
+# 标题调用先抢到名额，主调用就算真被拒也**不会再打一行**，两者在 stderr 里
+# 长得一模一样。
+#
+# 后果（`[实测]` 2026-12-23 09:23 生产）：那次调用只是 150s 没吐正文，日志却写成
+# 「模型名被网关拒绝（unrecognized_model）后仍未产出 —— CLI 回退默认模型也没能
+# 救回」，排查方向被带偏到模型配置/网关渠道。
+_CLI_MODEL_MARKER = "[claude-code:unrecognized_model]"
+
+
+def strip_cli_title_model_markers(text):
+    """剥掉「标题小模型调用」那条 `unrecognized_model` 自报**片段**。
+
+    其它来源（`query_source` 不是 `generate_session_title`）的同名标记
+    **原样保留** —— 那才是 2026-10-21 建立这套归因时针对的真拒绝形态。
+    ⚠️ 按**标记片段**删，不按整行删：一条 stderr 行里可能同时带着
+    `[first-byte-gate …]` 这类闸门标签（首字节闸门触发时 marketlib 会把标签
+    拼在 stderr 最前），整行删会把标签一起吃掉、归因反而更错（写这版时
+    实测踩到：删整行 → `_stall_kind` 从 first-byte 退化成 idle）。
+    片段边界 = 到行尾或到下一条同名标记（先到为准）。
+    非 str / 不含标记时原样返回（纯函数，自检会拿怪值打探）。
+    """
+    if not isinstance(text, str) or _CLI_MODEL_MARKER not in text:
+        return text
+    if "generate_session_title" not in text:
+        return text
+    _out = []
+    _pos = 0
+    while True:
+        _j = text.find(_CLI_MODEL_MARKER, _pos)
+        if _j < 0:
+            _out.append(text[_pos:])
+            break
+        _e = len(text)
+        _eol = text.find("\n", _j)
+        if _eol >= 0:
+            _e = _eol
+        _nxt = text.find(_CLI_MODEL_MARKER, _j + 1)
+        if 0 <= _nxt < _e:
+            _e = _nxt
+        _out.append(text[_pos:_j])
+        if "generate_session_title" not in text[_j:_e]:
+            _out.append(text[_j:_e])       # 真拒绝标记 → 留
+        _pos = _e
+    return "".join(_out)
+
+
+def has_model_reject_marker(text):
+    """剥掉标题噪声之后，stderr 里是否仍有模型名拒绝标记。"""
+    _t = strip_cli_title_model_markers(text or "")
+    return "unrecognized_model" in _t
+
+
 def run_with_idle_watchdog(args, idle_limit=None, first_byte_limit=None,
                            total_limit=None, stdin_text=None, **kw):
     """跑子进程，**不设总时长上限**；只在连续 idle_limit 秒无输出时终止。
@@ -1677,7 +1737,13 @@ def run_with_idle_watchdog(args, idle_limit=None, first_byte_limit=None,
                 # 代价可忽略（stderr 全程通常 < 数 KB）。
                 if idx == 2 and _reject_ts[0] is None:
                     if b"unrecognized_model" in b"".join(bufs[2]):
-                        _reject_ts[0] = time.monotonic()
+                        # ⚠️ 2026-12-23：命中字样不等于"模型名被拒"——CLI 为
+                        # 标题小模型调用每次都自报一行（见上面两个函数）。
+                        # 只有剥掉那行之后仍在，才当作真拒绝、才收回 stderr
+                        # 的"活跃"特权（否则 150s 就判死，归因也写错）。
+                        if has_model_reject_marker(
+                                b"".join(bufs[2]).decode("utf-8", "replace")):
+                            _reject_ts[0] = time.monotonic()
                 # 正文事件首次到达（stream-json 专用）。
                 # ⚠️ 2026-11-24：改由 `_StreamScanner` **增量**承接 ——
                 # 它自己保留跨块的半行（`_rest`），所以"JSONL 行被 read1

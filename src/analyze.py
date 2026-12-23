@@ -4619,7 +4619,10 @@ def _stall_kind(se, timed_out=False):
     `"first-byte"` / `"idle"` / `"model-reject"` 指向通道/配置。
     这个划分是 `_ai_fallback_verdict` 归因的依据，别随手合并。
     """
-    _s = se or ""
+    # 2026-12-23：CLI 的标题小模型自报行**不是**模型被拒（实测见
+    # `marketlib.strip_cli_title_model_markers`），先剥掉再判，否则每次会话
+    # 都有的那行会把归因固定成 "model-reject"。
+    _s = M.strip_cli_title_model_markers(se or "")
     # 顺序有讲究：`first-byte-gate-after-model-reject` 必须排在
     # `first-byte-gate` 之前（前者是后者的子串变体），与 `_stall_desc` 同序。
     if "[first-byte-gate-after-model-reject " in _s:
@@ -4753,8 +4756,16 @@ def _single_fail_verdict(se):
             仍没救回来 → 上层网关确实不可用，**不是配置问题**。
           - 否则才提示去查 modelOverrides。
       · 没有 unrecognized_model → 通道级故障（网关/上游断流）。
+
+    ⚠️ 2026-12-23：上面第一支的**输入**先过 `strip_cli_title_model_markers`。
+    CLI 为「生成会话标题」的小模型调用**每次**都自报一行 unrecognized_model
+    （`query_source:"generate_session_title"`），而主链路的 model 照发我们配的
+    名字（12-22 实测：网关 `/v1/models` 里有它、HTTP 200）。旧写法让今天 09:23
+    那次"只是 150s 没吐正文"的调用被写成"模型名被网关拒绝 → 查模型配置"，
+    与它自己下一行 ERR 的"与模型配置无关"自相矛盾。**真拒绝**（别的
+    query_source）仍然走原判定，那条机制没被削弱。
     """
-    _s = se or ""
+    _s = M.strip_cli_title_model_markers(se or "")
     if "unrecognized_model" in _s:
         if "first-byte-gate-after-model-reject" in _s:
             return ("主链零产出：CLI 自报模型名无效后**回退默认模型仍无产出** —— "
