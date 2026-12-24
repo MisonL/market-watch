@@ -5691,6 +5691,19 @@ EDGE_FAILS_TO_ROTATE = 2
 EDGE_MAX_CANDIDATES = 5
 #: 候选列表的保鲜期：超过就重新解析（边缘会变，钉太死反而钉在死 IP 上）。
 EDGE_REFRESH_S = 6 * 3600
+#: 钉住的候选**全部试过一轮都连接失败**后，先"不钉"多久（秒）。
+#:
+#: `[实测]` 2026-12-24 09:30 起本机到东财 `push2/push2delay/push2his` 的连接
+#: 被上游回绝（curl `000`、连接耗时 0.1s 左右），但**裸系统解析**在 11:47
+#: 还回 `200 / 0.14s`；当天生产 `watch.log` 里「边缘 IP 切换」32 条
+#: （`push2` 的候选只有一个 47.112.165.11，拨回后只会再钉回同一台死 IP），
+#: 熔断 14 次、firecrawl 26 次、keenable 10 次 —— 钉死的候选把"系统解析
+#: 也许能成"的那条路堵掉了。候选本来就旋转解析（`resolved_at=0`），但
+#: 重新解析拿到的还是同一批 IPv4 边缘。这里在"全部候选失败一轮"后，
+#: 先让出一段窗口（`_edge_args` 返回空 = 不钉、走系统解析，可能走到
+#: IPv6 / Happy Eyeballs 的另一条路），窗口过了再恢复钉住。
+#: 取 600s：和本文件其它主机级冷却同量级，失败一轮的代价只有一次请求。
+EDGE_BYPASS_S = 600
 
 
 def _edge_load() -> dict:
@@ -5851,6 +5864,8 @@ def _edge_pick(host: str, now: float | None = None) -> str | None:
     e = d.get(host)
     if not isinstance(e, dict):
         e = {}
+    if now < float(e.get("bypass_until") or 0):
+        return None                # 候选全灭后的"不钉"窗口：走系统解析
     cands = e.get("cands")
     if not (isinstance(cands, list) and cands and
             now - float(e.get("resolved_at") or 0) < EDGE_REFRESH_S):
@@ -5931,9 +5946,19 @@ def _edge_fail(url: str) -> None:
     if e["fails"] >= EDGE_FAILS_TO_ROTATE:
         e["idx"] = (int(e.get("idx") or 0) + 1) % len(cands)
         e["fails"] = 0
-        # 轮回到第一台说明全都试过一轮：把候选作废，下次重新解析
+        # 轮回到第一台说明全都试过一轮：把候选作废，下次重新解析；
+        # 并进入"不钉"窗口 —— 重新解析拿到的往往还是同一批边缘 IP，
+        # 而那批已被证明连不上，系统解析（含 IPv6）至少是另一条路。
         if int(e["idx"]) == 0:
             e["resolved_at"] = 0
+            e["bypass_until"] = time.time() + EDGE_BYPASS_S
+            try:
+                _daily_log_once(host, "edge-bypass",
+                                f"钉住的边缘 IP 全部试过一轮都连不上"
+                                f"（{host}）—— 接下来 {EDGE_BYPASS_S}s 不钉，"
+                                "走系统解析（含 IPv6）；之后自动恢复钉住")
+            except Exception:
+                pass
         log(f"边缘 IP 切换 {host} -> {cands[int(e['idx'])]}"
              f"（连续 {EDGE_FAILS_TO_ROTATE} 次连接失败）")
     d[host] = e
