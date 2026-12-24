@@ -1161,7 +1161,10 @@ def analyze(top=8):
                 # 与另外两条返回路径同形（缺键会让消费端用 .get 兜，但三条
                 # 路径键集一致更好排查——面板直接读这几个键）。
                 "members_unseen":_unseen,
-                "members_capped":[], "members_cap":FREE_MEMBERS_CAP}
+                "members_capped":[], "members_cap":FREE_MEMBERS_CAP,
+                # 三条返回路径都带 `_sector_meta`：缺它 = 直接调 analyze() 的
+                # 这条路径静默失去完整度标注（2026-12-01 那个坑的同一形态）。
+                "_sector_meta":dict(_LAST_SECTOR_META)}
 
     # 第一轮打分：不含量比（自算需逐个拉K线，故延后；f10 已在构造时入行）
     def _score(rs, with_vr):

@@ -112,11 +112,46 @@ check(_sector_coverage(_h_ok) == "", "全部评估过时仍加标注，成了噪
 #     （2026-12-01：直接调 analyze() 的路径曾静默失去标注）
 import hot as _hot_mod  # noqa: E402
 _src = open(os.path.join(_ROOT, "src", "hot.py"), encoding="utf-8").read()
-_i = _src.index('"members_unseen":_unseen')
-_tail = _src[_i:_i + 900]
-check('"_sector_meta"' in _tail,
-      "analyze() 的返回值没带 _sector_meta —— 直接调 analyze() 的路径"
-      "会静默失去完整度标注（看起来完全正常）")
+# ⚠️ 判据按**每条 return 语句**取（数括号到配对的 `}`），不是"从第一个
+# `members_unseen` 起截 900 字符"：后者会在字典变长/新增返回路径时指到函数体
+# 里别的地方去（2026-12-24 新增键时就指到了 `_score` 头上，红得莫名其妙）。
+def _return_blocks(src, needle):
+    out = []
+    _i = src.index(needle)
+    while True:
+        _start = src.rindex("return {", 0, _i)
+        depth, _j = 0, _start + len("return ")
+        while _j < len(src):
+            if src[_j] == "{":
+                depth += 1
+            elif src[_j] == "}":
+                depth -= 1
+                if depth == 0:
+                    out.append(src[_start:_j + 1])
+                    break
+            _j += 1
+        _n = src.find(needle, _i + len(needle))
+        if _n < 0:
+            return out
+        _i = _n
+
+
+_blocks = _return_blocks(_src, '"members_unseen":_unseen')
+check(len(_blocks) >= 2,
+      f"带 members_unseen 的 return 应该至少两条（正常路径 + 空池路径），"
+      f"实得 {len(_blocks)} 条 —— 判据本身要复核")
+def _code_only(_blk):
+    """剥掉行内注释再判 —— 这个字典上面的注释里就写着 `r["_sector_meta"]`，
+    不剥注释的话变异验证会把"真键被删掉"读成"还在"（第一次写这判据就被
+    自己的注释骗过了：把 `"_sector_meta":_sm` 删掉，测试照样绿）。"""
+    import re as _re2
+    return "\n".join(_re2.sub(r"#.*$", "", _ln) for _ln in _blk.split("\n"))
+
+
+for _bi, _b in enumerate(_blocks):
+    check('"_sector_meta"' in _code_only(_b),
+          f"第 {_bi + 1} 条 analyze() 返回路径没带 _sector_meta —— 直接调"
+          f" analyze() 的这条路径会静默失去完整度标注（看起来完全正常）")
 
 # 3f. members() 一条都没拉到必须返回 None（不是空集）
 _m = _src.index("if not ids:")

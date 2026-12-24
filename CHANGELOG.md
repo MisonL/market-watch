@@ -74,6 +74,16 @@
 
 ### Changed
 
+- `tests/test_sector_coverage_label.py` 的「analyze() 必须带 `_sector_meta`」判据
+  改成**按每条 return 取字典**并**剥掉行内注释**再判（2026-12-24）。两条都必要：
+  ① 原写法是"从第一个 `members_unseen` 起截 900 字符"，本次给候选池为空那条
+  路径补上 `members_unseen` 后，它成了**第一个**命中点，窗口指到了 `_score`
+  头上 → 假红（红得莫名其妙那种）；② 改成按 return 取块之后，把真键
+  `"_sector_meta":_sm` 删掉测试照样绿 —— 因为那本字典上方的注释里就写着
+  `r["_sector_meta"]`，源码子串判据被注释骗过。变异复验：删正常路径的真键 →
+  ❌「第 2 条 analyze() 返回路径没带 _sector_meta」并 exit 1；删空池路径的同样变红。
+
+
 - **截断披露的上限值跟着常量走，不在渲染层写死 600**（2026-12-24 补）。
   `hot.analyze()` 的返回值多带一个 `members_cap`，`_capped_note()` 用它渲染
   「只取到 {cap} 只」；缺这个键（旧 hot_cache）或值形状不对时退回不带数字的
