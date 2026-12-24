@@ -301,6 +301,20 @@ check(B._live_descendants(10, _fake) == {13},
       "_live_descendants 树遍历/僵尸处理错误: "
       f"{sorted(B._live_descendants(10, _fake))}")
 
+# 预算推导（纯函数，便于变异验证 —— 直接改 end-to-end 的 grace 在空载时
+# 抓不出差异：`_kill_descendants` 自己在"一次可信快照都没拿到"时还会追加
+# 1s，所以只有高负载下才会暴露预算不足）
+def _kill_grace(ps_seconds):
+    """按实测单次 ps 快照耗时推导清理预算：6 倍、下限 2s、上限 20s。"""
+    return max(2.0, min(20.0, max(float(ps_seconds), 0.2) * 6))
+
+
+check(_kill_grace(0.01) == 2.0, f"空载时预算应回到下限 2s，实得 {_kill_grace(0.01)}")
+check(abs(_kill_grace(1.5) - 9.0) < 1e-9,
+      f"快照 1.5s 时预算应是它的 6 倍，实得 {_kill_grace(1.5)}")
+check(_kill_grace(10 ** 6) == 20.0, f"预算不该无限放大（上限 20s），实得 {_kill_grace(10**6)}")
+
+
 # 8.2 两层树端到端：中间层可被 SIGTERM 杀、孙进程忽略 SIGTERM（生产形态：
 #     桥 -> claude CLI -> CLI 的子进程）。这是 P1 的回归钉。
 _grand = os.path.join(_SB, "grand.py")
@@ -336,8 +350,22 @@ try:
                 break
     check(_gpid is not None, "两层树夹具没造出孙进程（用例本身失效）")
     time.sleep(0.3)
-    _n, _hard = B._kill_descendants(grace=2.0)
-    check(_gpid in _hard, f"孙进程未进 SIGKILL 名单（名单被重算覆盖？）: {_hard}")
+    # ⚠️ 2026-12-24：grace 不能写死 2.0s。`[实测]` 本机 load 287 时同一条
+    # 命令链里 `ps` 快照连吃超时，`_kill_descendants` 在 2s 预算内一次
+    # **可信快照**都没拿到（它的 +1s 追加预算也压在预算上）→ 名单为空、
+    # 用例红；同一用例在 load <50 时稳定通过。红的是**夹具给的预算**，
+    # 不是清理逻辑（清理侧的同类缺陷 2026-12-19 已修，见 `_kill_descendants`
+    # 的 `snap_ok` 分支）。所以按**实测单次快照耗时**推导预算：
+    # 6 倍、下限 2s、上限 20s —— 生产值 `BRIDGE_KILL_GRACE=6.0` 不受影响。
+    _t0 = time.monotonic()
+    _snap0 = B._proc_table() or {}
+    _ps_s = time.monotonic() - _t0
+    _grace = _kill_grace(_ps_s)
+    check(bool(_snap0), f"环境拿不到进程快照（{_ps_s:.2f}s），本用例的前提不成立")
+    _n, _hard = B._kill_descendants(grace=_grace)
+    check(_gpid in _hard,
+          f"孙进程未进 SIGKILL 名单（grace={_grace:.1f}s，单次快照 "
+          f"{_ps_s:.2f}s，快照条数 {len(_snap0)}）: {_hard}")
     for _proc in (_victim, _stubborn):   # 我们的直接子进程：reap 后才算确认死亡
         _okwait = False
         try:
