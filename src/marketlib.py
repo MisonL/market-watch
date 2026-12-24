@@ -6691,6 +6691,24 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
         _daily_log_once("budget-skip-backup", "budget-skip",
                         f"取数预算已耗尽，跳过备用源补齐（{len(miss)} 项缺失）")
         miss = []
+    # 免费指数兜底（2026-12-24）：主源与 EM 备用都没拿到的**指数**，先问
+    # data.eastmoney.com —— 同源同字段（含 f62/f104/f105/f184），不消耗
+    # firecrawl/keenable；腾讯/新浪没有主力净额与涨跌家数，走它们会丢市场宽度，
+    # 所以顺序是 免费 → 腾讯/新浪。
+    if miss:
+        _idx_miss = [i for i in miss if _is_index_secid(i)]
+        if _idx_miss and not data_expired():
+            _fq = _free_quote_rows(_idx_miss)
+            _fq = _valid_quotes(_fq) if _fq else None
+            if _fq:
+                for _x in _fq.values():
+                    _x["_src"] = "em_free"
+                out.update(_fq)
+                _daily_log_once("em_free_quote", "hit",
+                                f"指数行情走免费接口 data.eastmoney.com"
+                                f"（{len(_fq)}/{len(_idx_miss)} 项）—— "
+                                f"不消耗 firecrawl/keenable")
+                miss = [i for i in miss if i not in out]
     if miss:
         try:
             import feeds
@@ -7301,6 +7319,87 @@ def _free_http_json(url, timeout=15):
         return json.loads(_r.stdout)
     except Exception:
         return None
+
+
+# ---------- 免费指数行情（2026-12-24） ----------
+# `bkzj/getbkzj` 除了板块，还能按 `i:<secid>` 取**指数**快照 —— 字段与 push2 的
+# `ulist.np` 逐位一致，且**不消耗 firecrawl/keenable**。[实测] 2026-12-24 16:26
+# 生产容器内与 push2 同分钟对比（1.000001 / 1.000688 / 1.000300 / 0.399006 /
+# 100.HSI / 124.HSTECH 六条）：
+#   f2 358372→3583.72（push2 3583.72）、f3 14→0.14、f24 -896→-8.96、
+#   f184 14→0.14、f62 763351808、f104/f105 1214/1024 —— 全部相同。
+# 定点 ×100 的字段与板块列表那份**不同**（f2/f4 也在这边），故单列一套。
+_FREE_QUOTE_KEYS = "f12,f14,f2,f3,f4,f6,f24,f62,f104,f105,f184,f124"
+_FREE_QUOTE_X100 = ("f2", "f3", "f4", "f24", "f184")
+# 港股（f13=100/124）这四项免费源给 **0**，push2 给 **None** —— 归回 None，
+# 否则播报会把"无数据"写成"主力净额 0 / 涨0跌0家"。
+_FREE_QUOTE_HK_NULL = ("f62", "f104", "f105", "f184")
+
+
+def _is_index_secid(i):
+    """指数 secid：`1.000xxx`（上证系）、`0.399xxx`（深证系）、`100.HSI`、`124.HSTECH`。
+
+    只用来决定"能不能走免费指数兜底"，不做别的判断 —— 认错只会多/少一条兜底，
+    真正的数据校验在 `_valid_quotes` 与新鲜度闸门。
+    """
+    p, _, c = str(i).partition(".")
+    if p == "1":
+        return c.startswith("000")
+    if p == "0":
+        return c.startswith("399")
+    return p in ("100", "124")
+
+
+def _free_quote_rows(ids):
+    """免费接口取**指数**行情，返回 `{secid: row}`（未打 `_src`、已打 `_ts`）。
+
+    失败返回 `{}`，**不抛异常** —— 这只是"更省的一跳"，坏了要能静默退回
+    腾讯/新浪。四条实测口径（2026-12-24）：
+      · **每个 id 都要带 `i:` 前缀**（`code=i:a,i:b`）：少一个前缀整批
+        `rc=102` 空回 —— 最初就是踩了这个坑（写成了 `i:a,b`）。
+      · 一次批量拿全 6 个指数，0.15–0.28s（不是每条一个请求）。
+      · 个股没有免费形态：`i:1.600519` rc=102、`s:600519` 回 11313 行期权（垃圾）。
+      · `f124` 带得回来 → `_inject_ts` 能打上 `_ts`，盘中新鲜度闸门照常生效。
+    """
+    out = {}
+    _sids = [str(x) for x in ids if _is_index_secid(x)]
+    if not _sids:
+        return out
+    _code = ",".join("i:" + _s for _s in _sids)
+    _d = _free_http_json(f"{_EM_FREE}?key={_FREE_QUOTE_KEYS}&code={_code}", timeout=15)
+    if not isinstance(_d, dict):
+        return out
+    _data = _d.get("data")
+    if not isinstance(_data, dict):
+        return out
+    _rows = _data.get("diff")
+    if not isinstance(_rows, list) or not _rows:
+        return out
+    _by_short = {}
+    for _x in _rows:
+        if isinstance(_x, dict) and _x.get("f12"):
+            _by_short[str(_x["f12"])] = _x
+    for _sid in _sids:
+        _x = _by_short.get(_sid.split(".")[-1])
+        if not isinstance(_x, dict):
+            continue
+        _r = {}
+        for _k, _v in _x.items():
+            if _k in _FREE_QUOTE_X100:
+                _r[_k] = (_v / 100.0) if isinstance(_v, (int, float)) else _v
+            else:
+                _r[_k] = _v
+        if _is_hk(_sid):
+            for _k in _FREE_QUOTE_HK_NULL:
+                if _r.get(_k) == 0:
+                    _r[_k] = None
+        out[_sid] = _r
+    if out:
+        try:
+            _inject_ts(out)
+        except Exception:
+            pass
+    return out
 
 
 def _em_free_rows(fs, keys=None, budget_s=None):
