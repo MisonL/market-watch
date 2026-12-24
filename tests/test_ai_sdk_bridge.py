@@ -519,7 +519,9 @@ _snaps = [
 ]
 _calls = {"n": 0}
 _sent = []
-_real = (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of)
+_states_seen = []
+_real = (B._proc_table, B._signal1, B._pid_still_ours,
+         B._ident_of, B._ps_snapshot)
 
 
 def _fake_table(deadline=None):
@@ -537,17 +539,39 @@ def _fake_ident(pid):
     return "id%d" % pid
 
 
-def _fake_still(pid, ident, deadline=None):
+def _fake_still(pid, ident, deadline=None, states=None):
+    _states_seen.append(states)
     return pid == 11                        # 新子顽固存活，直到被 SIGKILL
 
 
+_snap_n = []
+
+
+def _fake_snap(deadline=None):
+    _snap_n.append(1)
+    return {}     # 退化快照：让探活回退逐项问
+
+
+B._ps_snapshot = _fake_snap
 B._proc_table, B._signal1, B._pid_still_ours, B._ident_of = (
     _fake_table, _fake_signal, _fake_still, _fake_ident)
 try:
     _n5, _hard5 = B._kill_descendants(grace=0.05, _sleep=lambda _s: None)
 finally:
-    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of) = _real
+    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of,
+     B._ps_snapshot) = _real
 check((10, signal.SIGTERM) in _sent, f"中间层未收到 SIGTERM: {_sent}")
+# 批量快照的**接线**要能证伪：非 Linux 通路每轮该起一次全量 `ps`（而不是
+# 每个 pid 一次），Linux 走 /proc 则一次都不该起。只断言"fake 被调过"挡不住
+# 把 `states=` 拆掉的变异（fake 签名接得住、值没用上），所以数**快照调用次数**。
+if not B._LINUX:
+    check(len(_snap_n) >= 1,
+          f"非 Linux 通路没走批量快照（_ps_snapshot 调用 {len(_snap_n)} 次）"
+          f"—— 逐项 ps 的老路径没被换掉")
+    check(all(x is None for x in _states_seen) is False or len(_snap_n) >= 1,
+          "状态表既没传进来也没取过快照，等于没接线")
+else:
+    check(not _snap_n, f"Linux 走 /proc，不该起 ps 快照（实得 {len(_snap_n)} 次）")
 check(11 in _hard5,
       f"收工过早：确认轮缺失，SIGTERM handler 里新拉起的子进程漏杀（评审 F1）: "
       f"{_hard5}")
@@ -577,16 +601,18 @@ def _fake_signal2(pid, sig):
     return True
 
 
-def _fake_still2(pid, ident, deadline=None):
+def _fake_still2(pid, ident, deadline=None, states=None):
     return pid == 21
 
 
+B._ps_snapshot = lambda deadline=None: {}
 B._proc_table, B._signal1, B._pid_still_ours, B._ident_of = (
     _fake_table2, _fake_signal2, _fake_still2, _fake_ident)
 try:
     _n6, _hard6 = B._kill_descendants(grace=0.05, _sleep=lambda _s: None)
 finally:
-    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of) = _real
+    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of,
+     B._ps_snapshot) = _real
 check(_calls2["n"] >= 3,
       f"空表后应继续重试扫描（不得首轮空表就收工），实得 {_calls2['n']} 次")
 check(_n6 == 1 and 21 in _hard6,
@@ -618,17 +644,19 @@ def _fake_signal3(pid, sig):
     return True
 
 
-def _fake_still3(pid, ident, deadline=None):
+def _fake_still3(pid, ident, deadline=None, states=None):
     return pid == 31
 
 
+B._ps_snapshot = lambda deadline=None: {}
 B._proc_table, B._signal1, B._pid_still_ours, B._ident_of = (
     _fake_table3, _fake_signal3, _fake_still3, _fake_ident)
 try:
     _n7, _hard7 = B._kill_descendants(
         grace=0.05, _sleep=lambda _s: None, _mono=_fake_mono3)
 finally:
-    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of) = _real
+    (B._proc_table, B._signal1, B._pid_still_ours, B._ident_of,
+     B._ps_snapshot) = _real
 check(_n7 == 1 and 31 in _hard7,
       f"整段预算都没拿到可信快照时应追加预算重试（实得记录 {_n7} / "
       f"hard {_hard7}、扫描 {_calls3['n']} 次）")

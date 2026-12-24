@@ -560,8 +560,37 @@ def _ps_is_zombie(pid, deadline=None):
     return st.startswith("Z")
 
 
-def _pid_still_ours(pid, ident, deadline=None):
-    """登记过的 pid 是否**仍是当初那个进程**（僵尸算已死：杀不动，也不该占预算）。"""
+def _zombie_states(deadline=None):
+    """一次 `ps` 拿全部进程状态 -> `{pid: state}`；退化/失败返回 None。
+
+    `[实测]` 2026-12-24 本机并行套件（load 17–20×核数）里单次 `ps` 快照要
+    2.6s，而清理循环原本是**每个登记 pid 各起一次 `ps`** 问僵尸 —— 候选池
+    十几个后代时，单轮就吃掉几十秒，整个 `_kill_descendants` 跑过自己的
+    6s 预算，看门狗 `AI_KILL_GRACE=10s` 在清理中途把桥 SIGKILL 掉，补刀
+    消失。改成一轮一次全量快照（顺带把 pid 数从 N 次降到 1 次）。
+    快照不可信（空表/看不见本进程）时返回 None，调用方回退逐项问。
+    """
+    try:
+        tab = _ps_snapshot(deadline)
+    except Exception:
+        return None
+    if not tab or os.getpid() not in tab:
+        return None
+    out = {}
+    for _p, _t in tab.items():
+        if isinstance(_t, (tuple, list)) and len(_t) >= 2:
+            out[_p] = _t[1]
+    return out or None
+
+
+def _pid_still_ours(pid, ident, deadline=None, states=None):
+    """登记过的 pid 是否**仍是当初那个进程**（僵尸算已死：杀不动，也不该占预算）。
+
+    `states` 是 `_zombie_states()` 一轮一次的全量状态表；给了就不再为单个
+    pid 起 `ps`。表里查不到该 pid 时**保守按活着**（可能只是快照早于它死亡），
+    让它进补刀名单 —— 对已死进程发 SIGKILL 是 ESRCH，无害；反过来把还活着的
+    进程漏掉才是孤儿。
+    """
     if _LINUX:
         parsed, gone = _read_stat(pid)
         if gone:
@@ -579,6 +608,9 @@ def _pid_still_ours(pid, ident, deadline=None):
         return False
     # 非 Linux 没有 /proc，僵尸只能问 ps：它是我们的直接子进程，没人 reap
     # 就会一直"活着"，白占整个宽限预算（补刀本身对它无意义）。
+    if states is not None:
+        _st = states.get(pid)
+        return True if _st is None else _st != "Z"
     return not _ps_is_zombie(pid, deadline)
 
 
@@ -657,8 +689,11 @@ def _kill_descendants(grace=None, _sleep=time.sleep, _mono=time.monotonic):
                 recorded[p] = _ident_of(p)
                 _signal1(p, signal.SIGTERM)
                 new_seen = True
+        # Linux 走 /proc（`_pid_still_ours` 不问 ps）；其余平台一轮一次
+        # 全量快照，而不是每个 pid 起一次 `ps`（见 `_zombie_states` 的实测）。
+        _states = None if _LINUX else _zombie_states(deadline)
         alive = {p: i for p, i in recorded.items()
-                 if _pid_still_ours(p, i, deadline)}
+                 if _pid_still_ours(p, i, deadline, states=_states)}
         if not alive:
             if not new_seen and snap_ok:
                 break           # 空且无新增且**快照可信**：已确认收工
