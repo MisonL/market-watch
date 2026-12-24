@@ -3210,7 +3210,14 @@ def _capped_note(hot) -> str:
     _c = hot.get("members_capped")
     if not (isinstance(_c, list) and _c):
         return ""
-    return (f"（其中 {len(_c)} 个板块的成分股按接口上限只取到 600 只，"
+    # 上限值从结果里取（`hot.members_cap`），不在渲染层写死 600：常量改了而
+    # 文案没跟上 = 推送里印一个假数字，比不写更坏。旧缓存/手搓夹具缺这个键时
+    # 退回不带数字的措辞（宁可少说一个数，也不说一个可能对不上的数）。
+    _cap = hot.get("members_cap")
+    if not (isinstance(_cap, int) and not isinstance(_cap, bool) and _cap > 0):
+        return (f"（其中 {len(_c)} 个板块的成分股被接口上限截断，"
+                f"热点参与按子集算）")
+    return (f"（其中 {len(_c)} 个板块的成分股按接口上限只取到 {_cap} 只，"
             f"热点参与按子集算）")
 
 

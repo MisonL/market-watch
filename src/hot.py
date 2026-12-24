@@ -1138,7 +1138,7 @@ def analyze(top=8):
                  f"无资金/家数/60日涨幅）—— 涨跌榜用 {len(_deg)} 个粗分类")
             return {"strong":[],"start":[],"top_up":_tu,"top_dn":_td,
                     "pool":0,"dedup":len(_deg),"members_unseen":0,
-                    "members_capped":[],
+                    "members_capped":[], "members_cap":FREE_MEMBERS_CAP,
                     "_sector_meta":dict(_LAST_SECTOR_META)}
         # ⚠️ 候选池为空有**两个完全不同的原因**，原日志只写「clist 可能被限流」
         # 把排查方向带偏了：
@@ -1157,7 +1157,11 @@ def analyze(top=8):
             _log(f"hot: 候选池为空 —— clist 取到 {len(raw)} 个板块但全被本地过滤"
                  f"条件滤光（盘前/低成交额时段 f6 尚未累计，低于 3 亿门槛）")
         return {"strong":[],"start":[],"top_up":[],"top_dn":[],
-                "pool":0,"dedup":0}
+                "pool":0,"dedup":0,
+                # 与另外两条返回路径同形（缺键会让消费端用 .get 兜，但三条
+                # 路径键集一致更好排查——面板直接读这几个键）。
+                "members_unseen":_unseen,
+                "members_capped":[], "members_cap":FREE_MEMBERS_CAP}
 
     # 第一轮打分：不含量比（自算需逐个拉K线，故延后；f10 已在构造时入行）
     def _score(rs, with_vr):
@@ -1393,6 +1397,9 @@ def analyze(top=8):
             # 拉到）不同，这些板块**进了**排序，只是名单是子集 —— 推送必须
             # 说清，否则"算法选出的热点"会被读成全量口径的结果。
             "members_capped":_capped_of([r["code"] for r in rows]),
+            # 上限值跟着结果走，别让渲染层自己写死一个 600（改了常量而文案没跟上
+            # 是本仓库反复出现的那类"代码与说明不一致"）。
+            "members_cap":FREE_MEMBERS_CAP,
             # **完整度跟着结果走，不靠调用方补**（2026-12-01）。
             # 原先是 `analyze_cached()` 在拿到 `analyze()` 的返回值后再补一行
             # `r["_sector_meta"] = dict(_LAST_SECTOR_META)` —— 于是**任何直接

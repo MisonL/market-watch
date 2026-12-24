@@ -43,12 +43,43 @@ check(hot._capped_of([]) == [], "_capped_of([]) 应为空")
 check(hot._capped_of(["BK9999"]) == [], "没有截断板块时不该报")
 
 # ---------- 3. 披露串 ----------
-h = {"_sector_meta": {"state": "complete"}, "members_capped": ["BK0800", "BK0854"]}
+h = {"_sector_meta": {"state": "complete"}, "members_capped": ["BK0800", "BK0854"],
+     "members_cap": 600}
 cov = A._sector_coverage(h)
 check("2 个板块" in cov and "600" in cov and "子集" in cov,
       f"披露串没写清数量/上限/子集: {cov!r}")
 check(cov.startswith("（") and cov.endswith("）"),
       f"披露串应是完整括号（要能并进已有标注）: {cov!r}")
+
+# ---------- 3b. 上限值跟着结果走，渲染层不写死 600 ----------
+_cap600 = A._sector_coverage({"_sector_meta": {"state": "complete"},
+                              "members_capped": ["BK0800"], "members_cap": 600})
+check("600 只" in _cap600, f"带 members_cap 时应印上限值: {_cap600!r}")
+_nocap = A._sector_coverage({"_sector_meta": {"state": "complete"},
+                             "members_capped": ["BK0800"]})
+check("600" not in _nocap and "截断" in _nocap,
+      f"缺 members_cap（旧缓存）时必须退回不带数字的措辞: {_nocap!r}")
+_dirty = A._sector_coverage({"_sector_meta": {"state": "complete"},
+                             "members_capped": ["BK0800"], "members_cap": "600"})
+check("600" not in _dirty and "截断" in _dirty,
+      f"members_cap 形状脏时必须安全退回: {_dirty!r}")
+_cap700 = A._sector_coverage({"_sector_meta": {"state": "complete"},
+                              "members_capped": ["BK0800"], "members_cap": 700})
+check("700 只" in _cap700,
+      f"文案没有跟着上限值走（改常量后仍印 600 就是假数字）: {_cap700!r}")
+
+# ---------- 3c. analyze() 的返回路径都带这三个键（面板/渲染直接读） ----------
+_orig_fetch = hot.fetch_sectors
+try:
+    hot.fetch_sectors = lambda: []          # 候选池为空那条返回路径
+    _r0 = hot.analyze()
+finally:
+    hot.fetch_sectors = _orig_fetch
+for _k in ("members_unseen", "members_capped", "members_cap"):
+    check(_k in _r0, f"analyze() 空池路径缺键 {_k}（三条返回路径键集应一致）: {sorted(_r0)}")
+check(_r0.get("members_cap") == hot.FREE_MEMBERS_CAP,
+      f"members_cap 应是 FREE_MEMBERS_CAP，实得 {_r0.get('members_cap')!r}")
+check(_r0.get("members_capped") == [], f"空池时 members_capped 应为空: {_r0.get('members_capped')}")
 
 # ---------- 4. 没截断时逐字不变（不制造噪音） ----------
 check(A._sector_coverage({"_sector_meta": {"state": "complete"}}) == "",
@@ -65,7 +96,7 @@ check(A._sector_coverage({"_sector_meta": {"state": "complete"},
 
 # ---------- 5. 已有标注时并进同一个括号（不出现「（…）（…）」） ----------
 hp = {"_sector_meta": {"state": "partial", "got": 900, "total": 1071},
-      "members_capped": ["BK0800"]}
+      "members_capped": ["BK0800"], "members_cap": 600}
 covp = A._sector_coverage(hp)
 check(covp.count("（") == covp.count("）"),
       f"括号不配对: {covp!r}")
