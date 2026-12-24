@@ -1,0 +1,97 @@
+"""成分股被接口硬顶截断（600 行）的板块，要在推送里说清「热点参与按子集算」。
+
+[实测] 2026-12-24：免费接口对成分股不分页，25 个板块声明 total>600 而每次
+恰好回 600 行（BK0596 3898→600、BK0800 761→600、BK0854 676→600…）。
+这些板块**进了**候选池、也参与排序（与 members_unseen 压根没拉到不同），
+只是名单是子集 —— 推送若不说，读者会把"算法选出的热点"当全量口径结果。
+
+判据必须**落盘跟着缓存走**：`members()` 命中缓存时不发请求，无从知道那份
+600 条的名单是接口上限还是板块真只有 600 只；而绝大多数轮次都是命中缓存。
+本文件钉住：登记/读取/交集/披露串 + `_sector_coverage` 的包装不破坏既有返回。
+"""
+import os, sys, tempfile, atexit, shutil, json, time
+if "MW_DIR" not in os.environ:
+    _td = tempfile.mkdtemp(prefix="mw_t_")
+    os.environ["MW_DIR"] = _td
+    atexit.register(shutil.rmtree, _td, ignore_errors=True)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import hot, analyze as A
+
+_ok = 0
+def check(cond, msg):
+    global _ok
+    assert cond, "❌ " + msg
+    _ok += 1
+
+# 隔离到临时文件（绝不碰生产 state）
+_TMP = tempfile.mkdtemp(prefix="mw_cap_")
+hot.CAPPED_FILE = os.path.join(_TMP, "members_capped.json")
+
+# ---------- 1. 登记 → 读取 ----------
+hot._mark_capped("BK0800", 600, 761)
+hot._mark_capped("BK0854", 600, 676)
+d = json.load(open(hot.CAPPED_FILE, encoding="utf-8"))
+check(d["BK0800"] == {"got": 600, "decl": 761, "ts": d["BK0800"]["ts"]},
+      f"登记内容不对: {d.get('BK0800')}")
+check(hot.capped_codes() == {"BK0800", "BK0854"},
+      f"读回来的集合不对: {hot.capped_codes()}")
+
+# ---------- 2. 只披露"候选池里真的被截断的" ----------
+check(hot._capped_of(["BK0800", "BK9999"]) == ["BK0800"],
+      f"交集应只留候选池里的截断板块: {hot._capped_of(['BK0800','BK9999'])}")
+check(hot._capped_of([]) == [], "_capped_of([]) 应为空")
+check(hot._capped_of(["BK9999"]) == [], "没有截断板块时不该报")
+
+# ---------- 3. 披露串 ----------
+h = {"_sector_meta": {"state": "complete"}, "members_capped": ["BK0800", "BK0854"]}
+cov = A._sector_coverage(h)
+check("2 个板块" in cov and "600" in cov and "子集" in cov,
+      f"披露串没写清数量/上限/子集: {cov!r}")
+check(cov.startswith("（") and cov.endswith("）"),
+      f"披露串应是完整括号（要能并进已有标注）: {cov!r}")
+
+# ---------- 4. 没截断时逐字不变（不制造噪音） ----------
+check(A._sector_coverage({"_sector_meta": {"state": "complete"}}) == "",
+      "完整且无截断时必须返回空串（既有契约）")
+check(A._sector_coverage({"_sector_meta": {"state": "complete"},
+                          "members_capped": []}) == "",
+      "members_capped=[] 必须等同于没有")
+check(A._sector_coverage({"_sector_meta": {"state": "complete"},
+                          "members_capped": None}) == "",
+      "members_capped=None 必须安全（旧缓存）")
+check(A._sector_coverage({"_sector_meta": {"state": "complete"},
+                          "members_capped": "BK0800"}) == "",
+      "members_capped 形状异常必须安全（不能当列表用）")
+
+# ---------- 5. 已有标注时并进同一个括号（不出现「（…）（…）」） ----------
+hp = {"_sector_meta": {"state": "partial", "got": 900, "total": 1071},
+      "members_capped": ["BK0800"]}
+covp = A._sector_coverage(hp)
+check(covp.count("（") == covp.count("）"),
+      f"括号不配对: {covp!r}")
+check("）（" not in covp,
+      f"出现了「（…）（…）」两个并排括号: {covp!r}")
+check("；其中 1 个板块" in covp, f"没并进已有标注: {covp!r}")
+check("仅取到 900/1071" in covp, f"原有标注被弄丢了: {covp!r}")
+
+# ---------- 6. 30 天没再登记的条目会被清掉 ----------
+_old = json.load(open(hot.CAPPED_FILE, encoding="utf-8"))
+_old["BK0001"] = {"got": 600, "decl": 700, "ts": int(time.time()) - 40 * 86400}
+json.dump(_old, open(hot.CAPPED_FILE, "w", encoding="utf-8"))
+hot._mark_capped("BK0900", 600, 731)
+d2 = json.load(open(hot.CAPPED_FILE, encoding="utf-8"))
+check("BK0001" not in d2, f"40 天前的陈旧登记没被清掉: {sorted(d2)}")
+check("BK0900" in d2 and "BK0800" in d2, f"有效登记被误删: {sorted(d2)}")
+
+# ---------- 7. 写盘失败不许影响取数（只留痕） ----------
+hot.CAPPED_FILE = "/proc/definitely/not/writable/x.json"
+try:
+    hot._mark_capped("BK1111", 600, 800)
+    _threw = False
+except Exception:
+    _threw = True
+check(not _threw, "_mark_capped 写盘失败时抛异常了（会拖垮取数）")
+check(hot.capped_codes() == set(), f"读不到时应返回空集: {hot.capped_codes()}")
+
+shutil.rmtree(_TMP, ignore_errors=True)
+print(f"ALL PASS ({_ok} 个断言)")

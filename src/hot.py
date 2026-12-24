@@ -360,8 +360,56 @@ FREE_MEMBERS_CAP = 600
 #: 但接口哪天可能改（真改了就该补上），每天试一次足够，且一天内文件
 #: 不会被 `_sweep_members()` 当过期删掉（TTL 7 天 > 1 天）。
 _RETRY_CAPPED_S = 86400
+#: 被接口硬顶截断的板块名单（`{code: {"got":600,"decl":761,"ts":...}}`）。
+#: 落在 `members/` 之外（那里只放缓存 JSON，`_sweep_members` 按 TTL 扫），
+#: 供推送/面板说清"哪些板块的热点参与是按子集算的"。
+CAPPED_FILE = os.path.join(CACHE_DIR, "members_capped.json")
 
 _swept = [False]          # 本轮是否已清扫过过期缓存
+
+def _mark_capped(code, got, decl):
+    """把"该板块成分股被接口硬顶截断"登记到 `CAPPED_FILE`（供推送披露）。
+
+    为什么需要落盘而不是进程内集合：`members()` 命中缓存时**不发请求**，
+    也就无从知道那份 600 条的名单是"接口只给这么多"还是"板块真只有 600 只"
+    —— 而绝大多数轮次都是命中缓存。所以判据必须跟着缓存一起存下来。
+    失败绝不影响取数（这只是披露用）。
+    """
+    try:
+        _d = M._load_json(CAPPED_FILE, {})
+        if not isinstance(_d, dict):
+            _d = {}
+        _now = int(time.time())
+        # 过期清理：被截断的板块会随接口变化而变化，不清理这份名单会只增不减。
+        # 30 天没再登记 = 该板块已不再截断（或早已不在候选池），丢掉。
+        for _k in [k for k, v in _d.items()
+                   if not (isinstance(v, dict)
+                           and isinstance(v.get("ts"), int)
+                           and _now - v["ts"] < 30 * 86400)]:
+            _d.pop(_k, None)
+        _d[str(code)] = {"got": int(got), "decl": int(decl), "ts": _now}
+        if M._atomic_write_json(CAPPED_FILE, _d) is False:
+            _log(f"截断名单写盘失败（{code}）—— 推送不会披露这一条", "ERR")
+    except Exception as _e:
+        _log(f"截断名单登记异常（忽略）: {type(_e).__name__}: {_e}", "ERR")
+
+
+def _capped_of(codes):
+    """给定板块代码集合，返回其中"被接口硬顶截断"的那些（排好序）。"""
+    try:
+        return sorted(capped_codes() & {str(c) for c in codes})
+    except Exception:
+        return []
+
+
+def capped_codes():
+    """已登记为"成分股被接口硬顶截断"的板块代码集合（读盘，失败返回空集）。"""
+    try:
+        _d = M._load_json(CAPPED_FILE, {})
+        return set(_d) if isinstance(_d, dict) else set()
+    except Exception:
+        return set()
+
 
 def _sweep_members():
     """删除过期的成分股缓存文件。每轮最多执行一次。
@@ -548,6 +596,7 @@ def members(code):
                             # "已过 TTL"的文件**删掉**，于是下一轮 `_old` 为空、
                             # 永远看不到"上次也是这些行"，重试永不收敛。
                             _retry = _RETRY_CAPPED_S
+                            _mark_capped(code, len(ids), _decl)
                             M._daily_log_once(
                                 "hot", f"members-capped-{code}",
                                 f"板块 {code} 成分股按接口上限截断"
@@ -1089,6 +1138,7 @@ def analyze(top=8):
                  f"无资金/家数/60日涨幅）—— 涨跌榜用 {len(_deg)} 个粗分类")
             return {"strong":[],"start":[],"top_up":_tu,"top_dn":_td,
                     "pool":0,"dedup":len(_deg),"members_unseen":0,
+                    "members_capped":[],
                     "_sector_meta":dict(_LAST_SECTOR_META)}
         # ⚠️ 候选池为空有**两个完全不同的原因**，原日志只写「clist 可能被限流」
         # 把排查方向带偏了：
@@ -1338,6 +1388,11 @@ def analyze(top=8):
             # 推送里据此标注，面板也可以展示。0 之外的值一定意味着
             # 候选池比"所有板块都能评估"时更小。
             "members_unseen":_unseen,
+            # 候选池里"成分股被接口硬顶截断"的板块（2026-12-24）：它们的
+            # 热点参与是按已取到的那 600 只算的。与 members_unseen（压根没
+            # 拉到）不同，这些板块**进了**排序，只是名单是子集 —— 推送必须
+            # 说清，否则"算法选出的热点"会被读成全量口径的结果。
+            "members_capped":_capped_of([r["code"] for r in rows]),
             # **完整度跟着结果走，不靠调用方补**（2026-12-01）。
             # 原先是 `analyze_cached()` 在拿到 `analyze()` 的返回值后再补一行
             # `r["_sector_meta"] = dict(_LAST_SECTOR_META)` —— 于是**任何直接

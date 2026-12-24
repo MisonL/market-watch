@@ -3195,7 +3195,26 @@ def _sector_gap_severe(hot) -> bool:
     return False
 
 
-def _sector_coverage(hot) -> str:
+def _capped_note(hot) -> str:
+    """候选池里「成分股被接口硬顶截断」的披露；没有则返回空串（2026-12-24）。
+
+    与 `members_unseen`（成分股压根没拉到、**不进**候选池）是两回事：
+    这些板块**进了**排序，只是名单是接口上限那 600 只的子集 —— 它们的
+    热点参与、以及按成分股重叠做的去重（Jaccard/重叠系数），都只在那 600
+    只上算。`[实测]` 2026-12-24：25 个板块声明 total>600 而接口每次恰好回
+    600 行（BK0596 3898→600、BK0800 761→600…），其中 BK0800/0854/0900/1205
+    已在候选池里。所以推送必须说清，否则"算法选出的热点"会被读成全量口径。
+    """
+    if not isinstance(hot, dict):
+        return ""
+    _c = hot.get("members_capped")
+    if not (isinstance(_c, list) and _c):
+        return ""
+    return (f"（其中 {len(_c)} 个板块的成分股按接口上限只取到 600 只，"
+            f"热点参与按子集算）")
+
+
+def _sector_coverage_base(hot) -> str:
     """"板块名单完整度"的一句话标注；完整时返回空串（不占版面）。
 
     ⚠⚠ 2026-11-30（用户实报）：13:33 那条推送里
@@ -3353,6 +3372,25 @@ def _sector_coverage(hot) -> str:
         return ""              # 名单完整 + 全部评估过：闭嘴
     # unknown / 缺键：不知道更要说出来，否则和"确定完整"长得一样
     return "（板块名单完整度未确认，名次仅供参考）"
+
+
+def _sector_coverage(hot) -> str:
+    """名单完整度标注 + 成分股截断披露。
+
+    ⚠️ 包装而不是在每个 `return` 处各写一遍：`_sector_coverage_base` 有
+    8 个返回点（degraded / partial×4 / complete×3 / unknown），逐个追加
+    一定会漏掉某一个 —— 本仓库已经栽过多次"同一逻辑只在一处落实"。
+    """
+    _b = _sector_coverage_base(hot)
+    _n = _capped_note(hot)
+    if not _n:
+        return _b
+    if not _b:
+        return _n
+    # 已有标注形如「（…）」：把截断披露并进同一个括号，避免「（…）（…）」
+    if _b.endswith("）"):
+        return _b[:-1] + "；" + _n[1:]
+    return _b + _n
 
 
 def _fmt_yi(v):
