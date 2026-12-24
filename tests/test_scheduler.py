@@ -214,6 +214,24 @@ check('_log("jobs: " + ", ".join(_job_desc(n, iv) for n, _s, iv, _p in _jobs)'
       "启动日志没走 _job_desc（日历型任务会显示成误导性的 86400s）")
 check(S._job_desc("warm", 86400) == "warm/每天08:30",
       f"日历型任务的日志描述不对：{S._job_desc('warm', 86400)}")
+# ⚠️ 2026-12-24：selfcheck 也必须是日历型。它原先只有 `RUN_AT_START` +
+# 86400 间隔 → 触发时刻**锚在容器启动那一刻**（实测 12-19 部署 20:07、
+# 12-23 部署 20:10，自检就永远 20:11 跑），而 `[数据存活/回退链]` 的判据
+# 是「同一小时内有没有成功取数」—— 盘外跑只会记「非盘中，本轮跳过」，
+# 等于这条存活检查从上线起没真正执行过一次。槽必须落在**连续竞价时段**。
+_sc_slot = S.DAILY_AT.get("selfcheck")
+check(_sc_slot is not None,
+      "selfcheck 没有日历槽 —— 触发时刻会锚在容器启动那一刻，盘外跑等于"
+      "存活检查从不执行")
+if _sc_slot:
+    _sm = int(_sc_slot[0]) * 60 + int(_sc_slot[1])
+    check(9 * 60 + 30 <= _sm < 11 * 60 + 30 or 13 * 60 <= _sm < 15 * 60,
+          f"selfcheck 的槽 {_sc_slot[0]:02d}:{_sc_slot[1]:02d} 不在连续竞价时段内"
+          " —— [数据存活/回退链] 又会判「非盘中，本轮跳过」")
+    check(S._job_desc("selfcheck", 86400) == f"selfcheck/每天{_sc_slot[0]:02d}:{_sc_slot[1]:02d}",
+          f"selfcheck 的日志描述不对：{S._job_desc('selfcheck', 86400)}")
+    check(S._held_next("selfcheck", 86400, 1798000000.0) is None,
+          "selfcheck 槽撞上慢轮时必须保持到期（补跑），不能推到明天")
 check(S._job_desc("collect", 300) == "collect/300s",
       f"interval 型任务的日志描述不对：{S._job_desc('collect', 300)}")
 
@@ -369,6 +387,20 @@ check(len(_sp_c) == 2 and abs(_sp_c[1] - _hm8(8, 30)) <= 1.5,
 # 场景 D —— 间隔型 job 撞上慢轮：**不连跑**（这是场景 B 的对照组）。
 # 若把同一套"保持到期"用到 interval 上，慢轮一结束就会立刻再起一轮，
 # 300s 节拍打成 0s，日志里立刻出现"慢轮吞掉了调度"的假信号。
+# 场景 E —— selfcheck 走日历槽而不是"启动时刻 + 24h"（2026-12-24）。
+# 凌晨启动的容器若按间隔语义，下次自检要到次日凌晨；改成日历槽后当天
+# 上午的连续竞价时段就该再跑一次。
+_sp_e = _drive((1, 30), (11, 0),
+               jobs=[("selfcheck", "src/selfcheck.py", 86400, False)])
+check(len(_sp_e) == 2,
+      f"selfcheck 应触发 2 次（启动即跑 + 上午日历槽），实得 {len(_sp_e)}：{_sp_e}"
+      f"（若为 1，说明 selfcheck 又变回了间隔型）")
+if len(_sp_e) == 2:
+    _sc_at = S.DAILY_AT.get("selfcheck") or (10, 35)
+    check(abs(_sp_e[1] - _hm8(*_sc_at)) <= 1.5,
+          f"selfcheck 第二个槽必须落在 {_sc_at[0]:02d}:{_sc_at[1]:02d}，实得偏差 "
+          f"{_sp_e[1] - _hm8(*_sc_at):.1f}s")
+
 _sp_d = _drive((8, 29), (8, 55), run_seconds=400,
                jobs=[("collect", "src/collect.py", 300, False)])
 # 每轮 400s > 节拍 300s → 每次到点都在跑，于是自然地"隔一拍跑一次"

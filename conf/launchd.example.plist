@@ -16,6 +16,11 @@
     marketcollect    → src/collect.py      StartInterval 300      必需
     marketwebui      → src/webui.py        KeepAlive true         必需
     marketselfcheck  → src/selfcheck.py    StartInterval 86400 + RunAtLoad  必需
+                     （容器侧调度器另有 DAILY_AT 10:35 的墙钟槽：自检只按
+                      间隔跑时触发时刻锚在启动那一刻，几乎总在盘外，而
+                      [数据存活/回退链] 要"同一小时内有成功取数"才判得动。
+                      想让本机也在盘中自检，就把 StartInterval 换成
+                      StartCalendarInterval Hour=10 Minute=35 + RunAtLoad）
     marketagent      → agent/run.py        StartInterval 3600      [调研 Agent] 用
     marketproxy      → SSH SOCKS5 隧道（ssh -N -D 127.0.0.1:1080 …）  [定时任务] 代理隧道判定
     marketwarm       → tools/warm_members.py StartCalendarInterval 08:30  [预热任务]/[成分股缓存] 用
