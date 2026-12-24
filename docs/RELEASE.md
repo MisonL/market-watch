@@ -54,8 +54,13 @@ bash tools/verify_multi_env.sh          # 约 12 分钟；SKIP_LOCAL=1 可只跑
 # 1) 本机：全绿 + 打 tag（同第 1 节）
 bash tests/run_all.sh && python3 src/selfcheck.py; echo rc=$?
 # 2) 把源码同步到 81.4 的构建目录（不带 .git/state/logs/密钥类 conf）
+#    ⚠️ 2026-12-24：`agent/.venv/` 与 `agent/memory.md` 必须排掉。漏掉它们
+#    时构建目录从 6.4MB 涨到 265MB（实测 mw-build-v60），而 `Dockerfile.ai`
+#    只 COPY agent/src、agent/run.py、agent/uv.lock、pyproject.toml ——
+#    传过去的 156MB 虚拟环境和写过的 memory.md 一个都用不上，纯属白送。
 rsync -az --exclude '.git/' --exclude 'state/' --exclude 'logs/' \
   --exclude '__pycache__/' --exclude 'agent/state/' \
+  --exclude 'agent/.venv/' --exclude 'agent/memory.md' \
   --exclude 'conf/config.json' --exclude 'conf/plan.md' \
   ~/.market-watch/ 172.16.81.4:/home/qdm/mw-build-<sha>/
 # 3) 在 81.4 上分两层构建（Dockerfile.ai 的 pip/npm 需要代理 build-arg）
