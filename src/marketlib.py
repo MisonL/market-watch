@@ -7311,6 +7311,101 @@ _FREE_X100 = ("f3", "f8", "f10", "f24", "f69", "f184")
 _FREE_UNUSED = ("f20", "f21", "f66")
 
 
+# ── 免费接口的失败冷却（2026-12-27）────────────────────────────────
+# 为什么必须有：`data.eastmoney.com` 现在是**三条链的首选**（板块列表主扫、
+# 成分股、指数兜底），而它挂在 `_free_http_json` 这条**独立直连**通道上 ——
+# 那条通道刻意不走 `cj()`，所以 push2 那套 `dead_hosts`/熔断/冷却**一概管不到它**。
+# `[实测]` 2026-12-27 容器内拿不可路由地址模拟挂死：
+#   · 一次成分股请求白等 **20.0s**（`curl -m 20` 打满）；
+#   · 一次指数兜底白等 **15.0s**；
+#   · 而 `hot.MEMBERS_BUDGET = 40s` —— **挂两次就把一整轮成分股预算吃光**，
+#     其余板块全部 `members()` 返回 None、被踢出候选池，正是 2026-12-01
+#     「候选池只剩 1 条、推送照写今日涨幅 TOP3」那个病形的另一个入口。
+# 12-25 一天有 883 个板块走这条免费路，没有冷却就是每轮重复交这个学费。
+#
+# ⚠️ 只对**传输层**失败计数（curl 非 0 / 空响应 / 不是 JSON）。
+# "返回了合法 JSON 但没有数据"（如 `rc=102`、`diff` 空）**不算失败** ——
+# 那是这条查询本身没数据，不是站点坏了；拿它冷却会让一次空查询
+# 关掉全天 883 个板块的免费通道（同 2026-11-23「限流不是故障，不该按故障
+# 冷却」那条教训，只是这里换成"无数据不是故障"）。
+FREE_COOL_BASE = 300          # 秒；第 n 次连续失败冷却 min(BASE*n, MAX)
+FREE_COOL_MAX = 900           # 秒；封顶，避免站点恢复后还要等很久
+_FREE_COOL_FILE = p_cache("em_free_cool.json")
+
+
+def _free_cool_state():
+    """读冷却状态 `(until, n)`。文件坏/缺/值脏一律 (0.0, 0) = 不冷却。"""
+    try:
+        _d = _load_json(_FREE_COOL_FILE, {}) or {}
+        if not isinstance(_d, dict):
+            return 0.0, 0
+        _u = float(_d.get("until") or 0.0)
+        _n = int(_d.get("n") or 0)
+        return _u, _n
+    except Exception:
+        return 0.0, 0
+
+
+def _free_cooling(now=None):
+    """免费接口现在是否在冷却中。"""
+    _u, _ = _free_cool_state()
+    return _u > (now if now is not None else time.time())
+
+
+def _free_cool_trip(reason=""):
+    """记一次传输层失败并武装冷却（连续失败递增，封顶 `FREE_COOL_MAX`）。"""
+    _now = time.time()
+    _out = {"n": 1, "secs": FREE_COOL_BASE}
+
+    def _mut(d):
+        if not isinstance(d, dict):
+            d = {}
+        try:
+            _n = int(d.get("n") or 0) + 1
+        except (TypeError, ValueError):
+            _n = 1
+        _n = max(1, _n)
+        _secs = min(FREE_COOL_BASE * _n, FREE_COOL_MAX)
+        d["n"] = _n
+        d["until"] = _now + _secs
+        d["t"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        d["why"] = str(reason)[:100]
+        _out["n"], _out["secs"] = _n, _secs
+        return d
+
+    try:
+        _locked_update(_FREE_COOL_FILE, _mut)
+    except Exception:
+        pass                    # 写坏只退化成"不冷却"，绝不能拖垮取数
+    _source_bump("em_free_cool", 1)
+    _daily_log_once("data.eastmoney.com", "emfree-cool",
+                    f"免费接口 data.eastmoney.com 传输层失败（第 {_out['n']} 次，"
+                    f"{reason or '未知'}）—— 冷却 {_out['secs']}s，"
+                    "期间直接走 push2/云端，不再每轮白等超时")
+    return _out["secs"]
+
+
+def _free_cool_clear():
+    """成功一次就清零计数（否则站点恢复后仍被旧连击压着）。"""
+    try:
+        _, _n = _free_cool_state()
+        if not _n:
+            return False            # 已经是干净状态，不写盘（每天 883 次调用）
+        # ⚠️ 必须**就地改** `d`：`_locked_update` 落盘的是它传进来的那个
+        # dict，`mutate` 的返回值只用来表达 `False=不写`（见其源码
+        # `if mutate(d) is False: return False`，之后写的是 `d` 本身）。
+        # 写成 `lambda d: {...}` 会原样把旧内容写回去 —— 清零**静默失效**，
+        # 站点恢复后仍被旧的连击压着最长 900s（实测：测试里 n 停在 4）。
+        def _clr(d):
+            d["n"] = 0
+            d["until"] = 0.0
+            d["t"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _locked_update(_FREE_COOL_FILE, _clr)
+        return True
+    except Exception:
+        return False
+
+
 def _free_http_json(url, timeout=15):
     """免费接口用的**直连 curl**（不走 `cj`：那条链失败会掉进 firecrawl/
     keenable 付费兜底，等于免费源没免费）。失败返回 None，不抛。
@@ -7318,16 +7413,24 @@ def _free_http_json(url, timeout=15):
     也不走 `_edge_args()` 的固定边缘 IP —— 那套是为 push2 的"边缘"准备的；
     data.eastmoney.com 的解析结果直接用。
     """
+    if _free_cooling():
+        return None                 # 冷却中：一个字节都不发（省下的正是那 20s）
     try:
         _r = subprocess.run(
             ["curl", "-s", "-m", str(timeout), "-A", UA,
              "-H", "Referer: https://data.eastmoney.com/", url],
             capture_output=True, text=True, timeout=timeout + 5)
         if _r.returncode != 0 or not _r.stdout.strip():
+            _free_cool_trip(f"curl rc={_r.returncode}/空响应")
             return None
-        return json.loads(_r.stdout)
-    except Exception:
+        _j = json.loads(_r.stdout)
+    except Exception as _e_fc:
+        # JSON 解析失败 = 拿回来的不是 JSON（HTML 错误页/网关页）——
+        # 同样按传输层失败处理，它每次也要白等满超时。
+        _free_cool_trip(f"{type(_e_fc).__name__}")
         return None
+    _free_cool_clear()
+    return _j
 
 
 # ---------- 免费指数行情（2026-12-24） ----------
