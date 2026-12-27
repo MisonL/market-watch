@@ -114,6 +114,58 @@ d2 = json.load(open(hot.CAPPED_FILE, encoding="utf-8"))
 check("BK0001" not in d2, f"40 天前的陈旧登记没被清掉: {sorted(d2)}")
 check("BK0900" in d2 and "BK0800" in d2, f"有效登记被误删: {sorted(d2)}")
 
+# ---------- 6b. 命中缓存时也要推断"正好卡在硬顶"并补登记 ----------
+# [实测] 2026-12-27 生产：`members/` 下正好 600 只的缓存有 **25 份**，
+# 而 `members_capped.json` 只有 1 条 —— 另外 24 份是登记逻辑上线**之前**
+# 写的，之后 7 天（MEMBERS_TTL）一直命中缓存、永不重拉，于是推送把
+# 「25 个板块按子集算」说成了「1 个板块」。
+_cap2 = os.path.join(_TMP, "members_capped2.json")
+_cache2 = os.path.join(_TMP, "members2")
+os.makedirs(_cache2, exist_ok=True)
+_old_cache, _old_cap, _old_swept = hot.CACHE, hot.CAPPED_FILE, hot._swept[0]
+hot.CACHE, hot.CAPPED_FILE = _cache2, _cap2
+hot._swept[0] = True            # 别让清扫把我造的夹具当过期文件删了
+try:
+    def _mk(_code, _n):
+        with open(os.path.join(_cache2, _code + ".json"), "w", encoding="utf-8") as _f:
+            json.dump([str(600000 + _i) for _i in range(_n)], _f)
+    _mk("BK0700", 600)      # 正好硬顶 → 该推断登记
+    _mk("BK0701", 599)      # 差一只 → 不该登记（595~599 实测一个都没有）
+    _mk("BK0702", 40)       # 正常小板块
+    check(len(hot.members("BK0700")) == 600, "缓存命中失败")
+    _d3 = (json.load(open(_cap2, encoding="utf-8"))
+           if os.path.exists(_cap2) else {})   # 没登记过时文件都还不存在
+    check("BK0700" in _d3, f"600 只的缓存没被推断登记: {sorted(_d3)}")
+    check(_d3.get("BK0700", {}).get("decl") == 0,
+          f"推断登记的声明数应为 0（命中缓存时无从知道）: {_d3.get('BK0700')}")
+    check("BK0701" not in _d3 and "BK0702" not in _d3,
+          f"没卡到顶的板块被误登记: {sorted(_d3)}")
+    check(hot._capped_of(["BK0700", "BK0701", "BK0702"]) == ["BK0700"],
+          f"披露交集没算上推断项: {hot._capped_of(['BK0700','BK0701','BK0702'])}")
+    # 已在名单里就不该每次读缓存都重写 —— 用**写盘调用计数**判，
+    # 不能拿 ts 比：ts 是秒级整数，同一秒内的两次写看不出区别（实测会漏）。
+    _orig_mark = hot._mark_capped
+    _marks = []
+    hot._mark_capped = lambda *a, **k: (_marks.append(a), _orig_mark(*a, **k))[1]
+    try:
+        hot.members("BK0700")
+        hot._mark_capped_inferred("BK0700", 600)
+    finally:
+        hot._mark_capped = _orig_mark
+    check(not _marks, f"已在名单里仍重写 JSON: {_marks}")
+    # 真拉到 600/761 的登记不能被推断项覆盖成"未知"
+    hot._mark_capped("BK0700", 600, 761)
+    _d5 = (json.load(open(_cap2, encoding="utf-8"))
+           if os.path.exists(_cap2) else {})
+    check(_d5["BK0700"]["decl"] == 761, f"已知声明数被推断值盖掉: {_d5['BK0700']}")
+    hot._mark_capped_inferred("BK0700", 600)
+    _d6 = (json.load(open(_cap2, encoding="utf-8"))
+           if os.path.exists(_cap2) else {})
+    check(_d6["BK0700"]["decl"] == 761,
+          f"推断登记把已知的 decl 降级成 0（信息不该倒退）: {_d6['BK0700']}")
+finally:
+    hot.CACHE, hot.CAPPED_FILE, hot._swept[0] = _old_cache, _old_cap, _old_swept
+
 # ---------- 7. 写盘失败不许影响取数（只留痕） ----------
 hot.CAPPED_FILE = "/proc/definitely/not/writable/x.json"
 try:

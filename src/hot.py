@@ -387,11 +387,25 @@ def _mark_capped(code, got, decl):
                            and isinstance(v.get("ts"), int)
                            and _now - v["ts"] < 30 * 86400)]:
             _d.pop(_k, None)
-        _d[str(code)] = {"got": int(got), "decl": int(decl), "ts": _now}
+        # `decl=0` = 推断出来的（命中缓存时无从知道声明总数），不是"真只有 600"。
+        _d[str(code)] = {"got": int(got), "decl": int(decl or 0), "ts": _now}
         if M._atomic_write_json(CAPPED_FILE, _d) is False:
             _log(f"截断名单写盘失败（{code}）—— 推送不会披露这一条", "ERR")
     except Exception as _e:
         _log(f"截断名单登记异常（忽略）: {type(_e).__name__}: {_e}", "ERR")
+
+
+def _mark_capped_inferred(code, got):
+    """命中缓存时的推断登记：`decl=0` 表示"声明数未知"（没发请求，无从知道）。
+
+    已经在名单里就**什么都不做**（避免每次读缓存都重写一遍 JSON）。
+    """
+    try:
+        if str(code) in capped_codes():
+            return
+    except Exception:
+        return
+    _mark_capped(code, got, 0)
 
 
 def _capped_of(codes):
@@ -470,6 +484,18 @@ def members(code):
                 # 只接受"非空字符串列表"；不合法就当缓存未命中，重新拉取。
                 if isinstance(_c, list) and _c and all(
                         isinstance(x, str) and x for x in _c):
+                    # ⚠️ 2026-12-27：**命中缓存的 600 只也是截断**，必须补登记。
+                    # `[实测]` 名单里只有 BK1705 一条，而 `members/` 下正好
+                    # 600 只的文件有 **25 个**（BK0800/BK0854/BK0596/BK0707…），
+                    # 其中 24 个是本次改动上线**之前**写的缓存 —— 拉取时还没有
+                    # 登记逻辑，之后 7 天内一直命中缓存，于是推送只说
+                    # 「其中 1 个板块」，把 25 个的偏差说成了 1 个。
+                    # 判据用"长度正好等于硬顶"：`[实测]` 1063 份缓存里
+                    # 595~599 只的板块**一个都没有**（长度分布是 3/9/10/…的
+                    # 小数值 + 25 个整 600），所以 600 这个数是接口顶，
+                    # 不是板块真只有 600 只。
+                    if len(_c) >= FREE_MEMBERS_CAP:
+                        _mark_capped_inferred(code, len(_c))
                     return set(_c)
                 M.log(f"成分股缓存形状异常（{code}），重新拉取", "CFG")
         except Exception: pass

@@ -3317,6 +3317,14 @@ def _daily_log_once(host, key, msg):
             _k = f"{key}|{host}"
             if _h.get(_k) == _today:
                 return False                # 今天已经报过
+            # ⚠️ 2026-12-27：**只保留今天的键**。这份名单的语义就是"今天是否
+            # 已经报过一次"，判据又是 `_h.get(_k) == _today` —— 隔日条目
+            # **永远不会再命中**，纯属死重。
+            # `[实测]` 生产 `perm_dead_warn.json` 已积到 **1755 条 / 75KB**
+            # （最早 2026-09-30），而每报一条新的都要 flock + 整份读改写 75KB；
+            # 12-25 那天 883 次成分股免费取数就是 883 次这种重写。
+            for _stale in [k for k, v in _h.items() if v != _today]:
+                _h.pop(_stale, None)
             _h[_k] = _today
             d["date"] = _today
             d["hosts"] = _h
@@ -6704,6 +6712,7 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                 for _x in _fq.values():
                     _x["_src"] = "em_free"
                 out.update(_fq)
+                _source_bump("em_free_quote", len(_fq))
                 _daily_log_once("em_free_quote", "hit",
                                 f"指数行情走免费接口 data.eastmoney.com"
                                 f"（{len(_fq)}/{len(_idx_miss)} 项）—— "
@@ -7505,6 +7514,12 @@ def clist(fs, fields, pz=100, max_pn=12, fid="f3", po=1, budget_s=None,
             budget_s=budget_s)
         if _fr:
             _what = "成分股" if fs.startswith("b:") else "板块列表"
+            # 免费渠道的**日用量**要能在面板/自检里查到，不能只靠会轮转的日志。
+            # `[实测]` 12-25 用免费接口取了 883 个板块的成分股，而
+            # `source_stat.json` 那天只有 em/em_push2/em_push2_http/em_his_http
+            # 四个键 —— 免费源占了多少比例，账上完全看不见。
+            _source_bump("em_free_members" if fs.startswith("b:")
+                         else "em_free_sectors", len(_fr))
             _daily_log_once("em_free", "hit:" + fs,
                             f"{_what}走免费接口 data.eastmoney.com"
                             f"（{fs}，{len(_fr)}/{_ftot}）—— "
