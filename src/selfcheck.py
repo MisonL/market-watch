@@ -23901,6 +23901,33 @@ def _main(ok_all):
         print(f"  ℹ️  云端兜底（今日）：{_fb_bits}"
               f" —— 兜底通道健康度，不参与置红")
 
+    # 免费渠道（今日）一行，同样**不进 ❌ 语义**（2026-12-27）。
+    # 为什么和云端兜底并列打印：`data.eastmoney.com` 现在是板块列表主扫 /
+    # 成分股 / 指数兜底三条链的**首选**，"今天省了多少付费调用"本该是
+    # 第一眼能看到的数 —— 而此前它只活在会轮转的 watch.log 里
+    # （`[实测]` 12-25 有 883 行「成分股走免费接口」，`source_stat.json`
+    # 当天却只有 em*/em_push2* 四个付费键，免费占比查不出来）。
+    # `cool` = 传输层失败冷却次数，>0 说明免费源今天抖过。
+    try:
+        import marketlib as _frM
+        _ss = _frM._load_json(_frM.SOURCE_STAT_FILE, {}) or {}
+        _row = _ss.get(datetime.date.today().isoformat())
+        _row = _row if isinstance(_row, dict) else {}
+        _fr_bits = "，".join(
+            f"{_lbl}={_row[_k]}"
+            for _k, _lbl in (("em_free_sectors", "板块列表"),
+                             ("em_free_members", "成分股"),
+                             ("em_free_quote", "指数行情"),
+                             ("em_free_cool", "失败冷却"))
+            if isinstance(_row.get(_k), int) and _row[_k])
+        if _fr_bits:
+            print(f"  ℹ️  免费渠道（今日）：{_fr_bits}"
+                  f" —— 首选免费源，不消耗 firecrawl/keenable；不参与置红")
+        else:
+            print("  ℹ️  免费渠道（今日）：暂无计数（今天还没走免费接口取数）")
+    except Exception as _e_fr:
+        print(f"  ℹ️  免费渠道计数读不到: {type(_e_fr).__name__}: {_e_fr}")
+
     if not ok_all:
         # ⚠️ 有异常时**也要报未验证数** —— 否则那批"检查项自己崩了"
         # （既置 ❌ 又计数）的项，其未验证计数在结论行里**看不见**。
