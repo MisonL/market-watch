@@ -129,9 +129,28 @@ check(_tail.index("_arm_hard_cap(") < _tail.index("asyncio.run("),
       "主线程根本走不到那一行，看门狗永远装不上")
 
 # ---------- ④⑤⑥⑥b 端到端（需要 agent/.venv；CI 没有 → 显式未验证） ----------
+# ⚠️ 2026-12-27：判据从「venv 存在且可执行」升级为「venv **真能 import SDK**」。
+# `[实测]` 本机 brew 12-23 23:36 把 openssl@3 升成 openssl@4 之后，
+# `agent/.venv/.../cryptography/.../_rust.abi3.so` 链接的
+# `/usr/local/opt/openssl@3/lib/libssl.3.dylib` 不复存在，`import claude_agent_sdk`
+# 直接 dlopen 失败；而旧判据只看 `os.access(_PY, X_OK)` —— 于是端到端子进程
+# 一启动就以 rc=1 死掉，本文件报出「看门狗早退了」，把**环境坏了**说成
+# **看门狗坏了**，指错了排查方向。
+_venv_why = ""
 if not os.access(_PY, os.X_OK):
+    _venv_why = "agent/.venv 未构建"
+else:
+    try:
+        _rv = subprocess.run([_PY, "-c", "import claude_agent_sdk"],
+                             capture_output=True, text=True, timeout=90)
+        if _rv.returncode != 0:
+            _venv_why = ("import claude_agent_sdk 失败："
+                         + " ".join((_rv.stderr or _rv.stdout or "").split())[-120:])
+    except Exception as _e:
+        _venv_why = f"探测 venv 异常：{type(_e).__name__}: {_e}"
+if _venv_why:
     print(f"ALL PASS (调研 Agent 硬上界看门狗 {_ok} 个断言；"
-          f"端到端④⑤⑥⑥b 未验证：agent/.venv 未构建，仅生产机验证 —— 跳过≠通过)")
+          f"端到端④⑤⑥⑥b **未验证**：{_venv_why} —— 仅生产机验证，跳过≠通过)")
     sys.exit(0)
 
 # ---------- ④⑤⑥ 端到端：真能退出、真先落盘、真不早退 ----------

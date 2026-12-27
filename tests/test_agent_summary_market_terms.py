@@ -46,8 +46,15 @@ _m = importlib.util.module_from_spec(_spec)
 try:
     _spec.loader.exec_module(_m)
 except Exception as _e:        # 系统 python 下缺 claude_agent_sdk
-    print(f"SKIP: 无法加载 agent 模块（{type(_e).__name__}: {_e}）"
-          f"\n      请用 agent/.venv/bin/python 运行本文件")
+    # ⚠️ 2026-12-27：必须**压成一行**、且 `SKIP` 出现在**最后一行**。
+    # `tests/run_all.sh` 的判据是"rc=0 且**最后一行**含 SKIP"（见它的汇总段），
+    # 而这里的异常文本原本会带出 dlopen 的多行报错 + 第二行提示
+    # 「请用 agent/.venv/bin/python 运行本文件」—— 最后一行不含 SKIP，
+    # 于是**环境不可用**被汇总成 ❌ 失败（12-27 brew 把 openssl@3 升成
+    # openssl@4、agent/.venv 的 cryptography 断链，就是这么被误报的）。
+    _why = " ".join(str(_e).split())[:160]
+    print(f"SKIP: 无法加载 agent 模块（{type(_e).__name__}: {_why}）"
+          f" —— 请用 agent/.venv/bin/python 运行本文件；跳过≠通过")
     raise SystemExit(0)
 
 # ── 必须放行：市场口径（主语是资金/标的/行业，不是"我"）──
