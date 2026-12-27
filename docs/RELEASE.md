@@ -48,6 +48,18 @@
 #    远端副本缺 agent/.venv（4 条会被判"解释器缺失"跳过）；那 4 条只能在
 #    生产容器里跑（镜像装了 SDK）。三条都绿才算真绿。
 #    `[实测]` 2026-12-21：本地 159/0、远端 155/0（4 跳过）、容器 4/4。
+#    ⚠️ 2026-12-27：本机 `agent/.venv` 会因 **Homebrew 升 openssl 大版本**而断链。
+#    `[实测]` 12-23 23:36 brew 把 openssl@3 换成 openssl@4，而 venv 里
+#    `cryptography/hazmat/bindings/_rust.abi3.so` 的 LC_LOAD_DYLIB 仍写死
+#    `/usr/local/opt/openssl@3/lib/libssl.3.dylib` → `import claude_agent_sdk`
+#    dlopen 失败，表现为套件里 5 条 agent 用例突然变红/变跳过（**与代码无关**）。
+#    修法二选一：`brew install openssl@3`（没有瓶子，是源码构建，约 10 分钟；装完
+#    它仍是 **unlinked** 状态、`/usr/local/opt/openssl@3` 不一定在，要
+#    `ln -sfn ../Cellar/openssl@3/<版本> /usr/local/opt/openssl@3` 补上 —— **brew
+#    完成后才会清除中间产物，链接要在它跑完之后建**，否则会被再删一次），
+#    或 `uv pip install --python agent/.venv/bin/python --reinstall --no-binary :all:
+#    cryptography==<锁版本>`（rust 构建 >15 分钟，本机实测 900s 没编完）让它链到 openssl@4。
+#    判据：`agent/.venv/bin/python3 -c "import claude_agent_sdk"` 静默返回。
 #    第 ④ 步顺手做「生产 src vs HEAD」对账 —— 忘了部署/部署的不是 HEAD 会露出来。
 bash tools/verify_multi_env.sh          # 约 12 分钟；SKIP_LOCAL=1 可只跑后两段
 
