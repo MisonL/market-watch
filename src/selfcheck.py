@@ -22804,6 +22804,24 @@ def _main(ok_all):
         _leak = [f"{_mn}.{_n}" for (_mn, _mod, _n), _f in _SNAP0.items()
                  if (_mn, _n) not in _LEAK_EXEMPT
                  and _snap_id(getattr(_mod, _n, None)) is not _f]
+        # ⚠️ 2026-12-27：**条件**豁免 `marketlib._PERM_DEAD_LOG_FILE`。
+        # 入口的 `_daily_once_shield()` 把它全局指到
+        # `_sc_daily_once_<pid>.json`，直到 `_main()` 跑完才由 finally 还原 ——
+        # 与 `LOG` / `_atomic_write_json` 同性质（那两条走 `_sk_stubbed` 排除表），
+        # 不处理的话本项**每天必然误报**（实测：`有 1 个符号被桩掉后未还原：
+        # ['marketlib._PERM_DEAD_LOG_FILE']`）。
+        # 但不能无条件豁免：12 处探针都重定向过它，漏还原正是要抓的缺陷。
+        # 所以只有"当前值 == 本轮临时名单"才摘掉；指向别处照旧报，
+        # 并由 `_pdw_verdict()` 给出可定位的三态说明。
+        _pdw_sym = "marketlib._PERM_DEAD_LOG_FILE"
+        if _pdw_sym in _leak:
+            try:
+                import marketlib as _ml_pdw
+                _pdw_cur = _ml_pdw._PERM_DEAD_LOG_FILE
+            except Exception:
+                _pdw_cur = None
+            if PDW_SHIELD_PATH[0] and _pdw_cur == PDW_SHIELD_PATH[0]:
+                _leak.remove(_pdw_sym)
         # ⚠️⚠️ **名单覆盖面自检**（2026-10-04 第七轮新增）。
         # 上面的 `_leak` 只能抓"名单里的符号漏还原"；而名单**本身**
         # 若漏了某个被桩符号，那个符号漏还原也查不出来 ——

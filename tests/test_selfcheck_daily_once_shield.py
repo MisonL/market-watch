@@ -115,6 +115,17 @@ try:
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
     check("_pdw_verdict" in _m_calls, "_main() 没调 _pdw_verdict（三态判据没接线）")
 
+    # ---------- 4c. 桩泄漏检查要**条件**豁免它（否则每天误报） ----------
+    # [实测] 不看这一步的话 `[桩泄漏]` 会打「有 1 个符号被桩掉后未还原：
+    # ['marketlib._PERM_DEAD_LOG_FILE']」—— 而它是入口全局重定向、由 finally
+    # 还原的设计行为。豁免必须带条件（只在"仍指向本轮临时名单"时），
+    # 否则 12 处探针真漏还原也查不出来。
+    _cond = any(isinstance(_if, ast.If)
+                and "PDW_SHIELD_PATH" in ast.unparse(_if.test)
+                and "_leak" in ast.unparse(_if)
+                for _if in ast.walk(_main_fn))
+    check(_cond, "_leak 没有按 PDW_SHIELD_PATH 做条件豁免 —— 自检会每天误报桩泄漏")
+
     # ---------- 5. 生产路径还原助手不依赖探针常量 ----------
     check(SC._prod_perm_dead_path().endswith("perm_dead_warn.json"),
           f"还原路径不对: {SC._prod_perm_dead_path()}")
