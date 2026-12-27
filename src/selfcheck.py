@@ -2798,6 +2798,61 @@ def _result_line(rc, n_err, n_unv, ts=None, n_na=0):
             f"na={n_na} at={ts}")
 
 
+def _shape_probe_now(today=None, back_days=60):
+    """[采集取数形状] 反向对照的基准时刻：最近一个 **A股与港股都开市** 的日子的 10:00。
+
+    `[实测]` 2026-12-26（周六）10:41 自检假红的成因：本项原先只按 **A股**
+    交易日回溯，于是钉到 12-25（周五）—— 而 12-25 A 股开市、**港股圣诞休市**，
+    夹具里的恒生科技事件被 `hk_session_open(now)` 正确地挡掉（那是功能正确），
+    反向对照就拿到 0 事件 → 报「正常 q 产出 0 事件（守卫把功能挡掉了）」。
+    12-25 当天跑却是绿的，因为那天的动态 σ 恰好 <= 2.5；12-26 阈值涨到 2.7
+    （IDX3S 是 EWMA 动态值），同一个 -2.5% 就不再触发 —— **判据没变，夹具变红**，
+    典型的"输入依赖了今天必须是某种日子"。
+    取不到两市同开的一天时退回"A 股交易日"（极端连休），此时靠
+    `_shape_probe_q()` 里那条与日历无关的板块资金支保证有事件。
+    """
+    import datetime as _dt
+    import marketlib as _M
+    _base = (today or _dt.datetime.now()).replace(hour=10, minute=0,
+                                                  second=0, microsecond=0)
+    _fallback = None
+    for _bk in range(0, back_days + 1):
+        _cand = _base - _dt.timedelta(days=_bk)
+        _d = _cand.date()
+        if not _M.is_trading_day(_d, warn=False):
+            continue
+        if _fallback is None:
+            _fallback = _cand
+        if _M.is_hk_trading_day(_d, warn=False):
+            return _cand
+    return _fallback or _base
+
+
+def _shape_probe_q(watch_items=None):
+    """反向对照用的"正常 q"：三条互不依赖的触发支，保证至少出一条事件。
+
+    · 恒生科技 f2=5000 —— 走**静态价格**阈值（`hstech_up`），要港股开市；
+    · 上证指数 f3=-30.0 —— **故意取到任何动态 σ 阈值都不可能容纳**的量级
+      （`IDX3S` 是 EWMA σ，实测已在 2.7~7.83 之间漂移；夹具写死 -2.5 会在
+      σ 抬高那天静默不触发，正是 12-26 假红的另一半）。这里要验的是
+      "守卫没把正常路径挡死"，不是"数字像真"，所以取极值是刻意的；
+    · 首个可触发的 watch 板块 f184=50 —— **与日历、与 σ 都无关**，只要 A 股
+      开市就必出 `fund_*`，是极端连休日也能验证的兜底支。
+    """
+    import marketlib as _M
+    _q = {"124.HSTECH": {"f2": 5000.0, "f3": 1.5, "f14": "恒生科技"},
+          "1.000001": {"f2": 3000.0, "f3": -30.0, "f14": "上证指数"}}
+    _items = watch_items if watch_items is not None else list(_M._cfg_items("watch"))
+    for _seg, _it in _items:
+        _c0 = _M._cfg_id(_it, "code")
+        if not _c0 or _it.get("no_trigger"):
+            continue
+        _q[_M._sid(_c0)] = {"f14": _it.get("name") or _c0,
+                            "f184": 50.0, "f62": 5e8}
+        break
+    return _q
+
+
 def main():
     # launchd 以 umask 022 重建 StandardOutPath/StandardErrorPath → 644；
     # 每次启动收敛一次（2026-10-08 安全审查 P2）。M 在本文件是**局部
@@ -7483,6 +7538,16 @@ def _main(ok_all):
                           f"重试 1 次后仍卡死，已终止"
                           f"（累计 {_t.time() - _t0:.1f}s）—— CLI 或网络异常，"
                           f"真实分析轮次同样会卡死（**本轮未验证**）")
+                    # ⚠️ 2026-12-27：把 stderr 尾巴一并打出来。
+                    # `[实测]` 12-26（周六）10:41 这一项变红时，消息只说
+                    # 「CLI 或网络异常」，事后完全无法分流是**通道挂了**还是
+                    # 我方闸门掐早了 —— 而今天 10:36 同一项 4s 就返回 OK，
+                    # 只能推断"当时是瞬时故障"。`run_with_idle_watchdog` 本来
+                    # 就会在 stderr 里带上来源标记（首字节闸门 / 空闲闸门 /
+                    # 进程退出），空输出分支也一直在打 stderr —— 唯独这条
+                    # 最该打的分支没打。
+                    _se_tail = (_se or "").strip().replace("\n", " ")[-200:]
+                    print(f"      → 终止来源（stderr 尾）：{_se_tail!r}")
                     ok_all = False
                 el = _t.time() - _t0
                 got = (r.stdout or "").strip()
@@ -11758,13 +11823,10 @@ def _main(ok_all):
         # 依赖了"今天必须是交易日"。
         # 做法：从今天往前找最近的交易日，把基准时刻钉在那天 10:00。
         # 这样任何一天跑自检，④ 的输入语义都相同。
-        _now10 = _dt10.datetime.now().replace(hour=10, minute=0, second=0,
-                                             microsecond=0)
-        for _bk10 in range(0, 40):
-            _cand10 = _now10 - _dt10.timedelta(days=_bk10)
-            if M.is_trading_day(_cand10.date(), warn=False):
-                _now10 = _cand10
-                break
+        # ⚠️ 基准时刻与夹具都抽成模块级纯函数（`_shape_probe_now` /
+        # `_shape_probe_q`），这样"周末/港股休市/σ 漂移"三种场景可以在测试里
+        # 逐个模拟今天来验，而不是等下一个周六生产自检自己变红。
+        _now10 = _shape_probe_now()
         # ① `_q` 是 collect 里**唯一的取值入口** —— 它必须保证返回值是
         #    dict 或 None。调用方一律 `x = _q(...)` 后 `x.get(...)`，
         #    非 dict 会 AttributeError，而 evaluate() 被 _main 裸调用，
@@ -11815,11 +11877,11 @@ def _main(ok_all):
                     if not isinstance(_out10, list):
                         _bad10.append(f"_as_news_list({_r10!r}) 返回非 list")
         # ④ 反向：正常 q 必须照常产出事件（守卫不能把功能一起挡掉）
-        _qok10 = {"124.HSTECH": {"f2": 5000.0, "f3": 1.5, "f14": "恒生科技"},
-                  "1.000001": {"f2": 3000.0, "f3": -2.5, "f14": "上证指数"}}
+        _qok10 = _shape_probe_q()
         _k10 = [e["k"] for e in _C10.evaluate(_qok10, None, _now10)]
         if not _k10:
-            _bad10.append("正常 q 产出 0 事件（守卫把功能挡掉了）")
+            _bad10.append(f"正常 q 产出 0 事件（基准 {_now10}，"
+                          "守卫把功能挡掉了）")
         if _bad10:
             print(f"  ❌ {len(_bad10)} 处：")
             for _x10 in _bad10:
