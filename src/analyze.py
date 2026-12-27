@@ -6373,7 +6373,19 @@ def main():
         now=_now
         force="--force" in sys.argv; dry="--dry" in sys.argv
         if not trading(now.date()):
-            _log("非交易日"); _st["status"]="not_trading_day"; return
+            # ⚠️ 2026-12-27：改为**每日一条**。原先每轮 `_log("非交易日")`，
+            # 而 watch 每 300s 一轮 → 一天 288 行、一个周末 ≈ 580 行。
+            # `[实测]` 12-27（周日）watch.log 共 172 行，其中 **163 行（94%）**
+            # 就是这一句；周五交易日全天 1360 行里它占满整夜。
+            # 「每轮确实跑过、且判为休市」的证据本来就在 `runs.jsonl`
+            # （status=not_trading_day，12-26 当天 576 条），日志重复它没意义。
+            # 同型教训见本文件 5659 行（「AI 通道熔断中」按轮去重）与
+            # marketlib `_daily_log_once` 的注释（proxy 兜底 187 行/小时）。
+            M._daily_log_once(
+                "watch", "non-trading-day",
+                "非交易日（休市）—— 本轮不做分析与推送；每轮仍写 runs.jsonl"
+                "（status=not_trading_day），此日志每日一条")
+            _st["status"]="not_trading_day"; return
         hm=now.hour*60+now.minute
         # 窗口上界必须 >= 最后一个槽位的 TTL 结束时刻，否则 TTL 形同虚设：
         # 15:00 的 TTL 是 20 分钟（到 15:19），而原先上界写死 15:05 ——

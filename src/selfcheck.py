@@ -2853,6 +2853,101 @@ def _shape_probe_q(watch_items=None):
     return _q
 
 
+#: 自检期间「每日一次」名单被全局按进临时文件时的路径（None = 屏蔽没生效）。
+#: 副作用判据要靠它区分"屏蔽在位"与"探针漏还原"，测试也要读它。
+PDW_SHIELD_PATH = [None]
+#: 挂屏蔽前它指向哪儿（还原用**存下来的值**，不在还原时重新算路径 ——
+#: 与探针的 save/restore 同一套语义，屏蔽前后必须严格互逆）。
+PDW_PREV_PATH = [None]
+
+
+def _daily_once_shield(M):
+    """把 `marketlib._PERM_DEAD_LOG_FILE` 指到临时名单，返回该路径（失败返回 None）。
+
+    为什么必须连它一起屏蔽：自检入口处的全局 `M.LOG = os.devnull`
+    只挡了**日志落盘**，而 `_daily_log_once()` 是"先写注册表、再打日志"——
+    注册表照旧写**生产** `perm_dead_warn.json`。于是自检跑掉的是文字、
+    留下的是**键**。
+    `[实测]` 2026-12-27：`hit|em_free_quote` 键被 11:19 与 13:33 两次启动自检
+    写掉，而 watch.log / selfcheck.out 里一行「指数行情走免费接口」都没有。
+    后果落在最要紧的那天：盘中 push2 真挂了、免费兜底顶上，10:35 的自检
+    先把当日键吃掉并吞掉文字，白天那条唯一的诊断行就**永远不会出现**
+    （`hit:b:BKxxxx|em_free`、`edge-bypass`、`members-budget` 同理）。
+    探针们本来就有自己的 `_PERM_DEAD_LOG_FILE` 重定向（12 处），
+    这里补的是**没被任何探针包住**的那些真实取数路径。
+    """
+    try:
+        import tempfile as _tf_dos
+        _tmp = os.path.join(_tf_dos.gettempdir(),
+                            f"_sc_daily_once_{os.getpid()}.json")
+        # 上一轮被 SIGKILL 时 finally 不会执行，临时名单会留在 /tmp。
+        # 按 pid 命名 = 每次跑都换一个新文件，留着就是**只增不减**。
+        # 只清 24h 前的、且清得掉才清（不是自己建的文件本来也没权限）。
+        try:
+            import glob as _g_dos
+            _cut = time.time() - 86400
+            for _stale in _g_dos.glob(os.path.join(os.path.dirname(_tmp),
+                                                   "_sc_daily_once_*.json*")):
+                if _stale == _tmp or _stale == _tmp + ".lock":
+                    continue
+                try:
+                    if os.path.getmtime(_stale) < _cut:
+                        os.remove(_stale)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        PDW_PREV_PATH[0] = M._PERM_DEAD_LOG_FILE
+        M._PERM_DEAD_LOG_FILE = _tmp
+        PDW_SHIELD_PATH[0] = _tmp
+        return _tmp
+    except Exception:
+        PDW_SHIELD_PATH[0] = None
+        return None
+
+
+def _pdw_verdict(cur, shield, prod):
+    """`_PERM_DEAD_LOG_FILE` 当前指向的三态判定。返回 None=正常，字符串=问题。
+
+    为什么要抽成纯函数：这三态里"指向生产"恰恰是**要报**的（说明入口屏蔽
+    没生效，本轮真实取数会把当天的诊断键吃掉），而它看起来最"正常"。
+    判据留在检查段内部就没法逐态驱动测试，删掉任一分支都测不出来。
+    """
+    if shield and cur == shield:
+        return None                         # 全局屏蔽在位（本轮设计如此）
+    if cur == prod:
+        return ("自检入口的「每日一次」名单屏蔽未生效（仍指向生产 "
+                f"{prod!r}）—— 本轮真实取数会吃掉生产 perm_dead_warn.json "
+                "的当日键，真故障那天 watch.log 就看不到那条唯一诊断")
+    return (f"_PERM_DEAD_LOG_FILE 仍指向 {cur!r}（应为 {prod!r} 或本轮临时名单 "
+            f"{shield!r}）—— 探针没还原，后续检查项会读到假数据")
+
+
+def _daily_once_unshield(M, path):
+    """还原名单路径并删掉临时文件（含 `.lock` 侧车）。"""
+    if not path:
+        return
+    try:
+        # 还原成**挂屏蔽前那份**（生产路径），而不是在还原时重新算一遍：
+        # 重新算会把"探针当时指向别处"这种状态也洗掉，掩盖真问题。
+        M._PERM_DEAD_LOG_FILE = (PDW_PREV_PATH[0] if PDW_PREV_PATH[0]
+                                 else _prod_perm_dead_path())
+    except Exception:
+        pass
+    for _q in (path, path + ".lock"):
+        try:
+            os.remove(_q)
+        except Exception:
+            pass
+    PDW_SHIELD_PATH[0] = None
+    PDW_PREV_PATH[0] = None
+
+
+def _prod_perm_dead_path():
+    """生产那份每日一次名单的路径（还原用，与探针的常量指向无关）。"""
+    return p_cache("perm_dead_warn.json")
+
+
 def main():
     # launchd 以 umask 022 重建 StandardOutPath/StandardErrorPath → 644；
     # 每次启动收敛一次（2026-10-08 安全审查 P2）。M 在本文件是**局部
@@ -2961,6 +3056,7 @@ def main():
     # 注释开头批评的那种元层面失败。`[实测]`：给 marketlib 注入语法错后
     # 跑自检，输出仅 `=== 盯盘系统自检 … ===` 一行。
     _LOG_BAK = None
+    _PDW_BAK = None
     # ⚠️⚠️ 2026-11-09（复核）：自检全程**关闭熔断**。
     # `_save_st_ck` 判成败看 `save_st` 的返回值，而本文件有 6 处探针把
     # `save_st` 桩成 `lambda st: None`（只想让它"不写盘"，不测写盘路径）。
@@ -2983,6 +3079,10 @@ def main():
             import marketlib as _Mb
             _LOG_BAK = _Mb.LOG
             _Mb.LOG = os.devnull
+            # ⚠️ 2026-12-27：光屏蔽 LOG 不够 —— `_daily_log_once` 是
+            # "先写注册表、再打日志"，注册表仍写生产（原因与实测见
+            # `_daily_once_shield` 的 docstring）。
+            _PDW_BAK = _daily_once_shield(_Mb)
         except Exception:
             pass
         # ⚠️ **「有异常 ⟹ 输出里必有 ❌」不变量**（运行时守卫）。
@@ -3187,6 +3287,12 @@ def main():
             try:
                 import marketlib as _Mb2
                 _Mb2.LOG = _LOG_BAK
+            except Exception:
+                pass
+        if _PDW_BAK:
+            try:
+                import marketlib as _Mb3
+                _daily_once_unshield(_Mb3, _PDW_BAK)
             except Exception:
                 pass
         # 还原熔断开关（见入口处的说明）。
@@ -23317,7 +23423,18 @@ def _main(ok_all):
             "_KC_FAIL_FILE": p_cache("keenable_fail.json"),
             "_KC_USAGE_FILE": p_cache("keenable_usage.json"),
         }
+        # ⚠️ 2026-12-27：`_PERM_DEAD_LOG_FILE` 在本轮里**本该**指向临时名单
+        # （入口处的全局屏蔽），所以这里既不能把它当"探针没还原"报红，
+        # 也不能反过来放过"屏蔽根本没生效"（那样自检又会吃掉当天的键）。
+        # 判据写成三态：生产路径 = 屏蔽没生效 → 报；临时名单 = 正常；
+        # 其它任何路径 = 探针漏还原 → 报。
+        _pdw_bad = _pdw_verdict(_Msc._PERM_DEAD_LOG_FILE, PDW_SHIELD_PATH[0],
+                                _prod_perm_dead_path())
+        if _pdw_bad:
+            _bad_sc.append(_pdw_bad)
         for _cn, _cv in _const_now.items():
+            if _cn == "_PERM_DEAD_LOG_FILE" and _cv == PDW_SHIELD_PATH[0]:
+                continue
             if _cv != _const_want[_cn]:
                 _bad_sc.append(f"{_cn} 仍指向 {_cv!r}（应为 {_const_want[_cn]!r}）"
                                f"—— 探针没还原，后续检查项会读到假数据")
