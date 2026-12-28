@@ -2923,6 +2923,82 @@ def _pdw_verdict(cur, shield, prod):
             f"{shield!r}）—— 探针没还原，后续检查项会读到假数据")
 
 
+# 计划窗口判据（2026-12-28 改）。
+# 背景：用户明确表示**取消计划**，要求把截止日提醒停掉。而旧判据是
+# 「`deadline_dates` 为空 → ❌」，照旧判就会在清空后的**每一天**报红并推群
+# —— 一个把"用户的选择"当故障的假红。
+# 但也不能简单反过来"空表永远正常"：`webui.cfg_deadline_dates()` 读不到
+# 或形状坏时**也**返回 `[]`（那是 P1/P4 修过的静默失效形态），于是
+# "配置文件被覆盖/键丢了/写成裸字符串" 这三种真事故都会伪装成"已取消"。
+# 所以判据必须读**原始 JSON** 分四态，且抽成纯函数（可直接驱动 + 可变异）：
+#   缺键 / 形状坏  → ❌ 置红（真缺陷）
+#   显式空表 `[]`  → ℹ️ 已取消，不置红
+#   有日期         → ✅ 照旧（含"落在休市日"与"全部过期"两条既有判据）
+_DL_NO_KEY = object()      # 哨兵：区分「键不存在」与「显式空表」
+
+
+def _deadline_verdict(raw, today=None, is_trading=None):
+    """→ `(置红?, [要打印的行])`。`raw` 传 `_DL_NO_KEY` 表示 sectors.json 没这个键。"""
+    _t = today or datetime.date.today()
+    if raw is _DL_NO_KEY:
+        return True, [
+            "  ❌ sectors.json **没有** deadline_dates 键 —— 配置被覆盖/丢档",
+            "     → 截止提醒会静默消失，且与『已取消计划』在 `config()` 里同为空，",
+            "        分不清是人的选择还是事故。要取消请**显式**写空数组"
+            "（`deadline_dates` 取值为空列表）"]
+    if not isinstance(raw, list):
+        # 裸字符串会被 `cfg_deadline_dates` 的列表推导逐字符遍历、
+        # 非 list 时它回 []（P4 实测形态）→ 面板 n/a、提醒静默失效
+        return True, [
+            f"  ❌ deadline_dates 形状不是 list（{type(raw).__name__}: "
+            f"{str(raw)[:40]}）—— `cfg_deadline_dates` 会回空，"
+            "截止提醒与面板同时静默失效"]
+    if not raw:
+        return False, [
+            "  ℹ️ 计划窗口**已取消**（`deadline_dates: []`，2026-12-28 用户决定）",
+            "     截止提醒不启用；要恢复计划时把最后一日填回来即可（必须是交易日）"]
+    _bad = []
+    _parsed = {}
+    for _d in raw:
+        try:
+            _parsed[_d] = datetime.date.fromisoformat(str(_d))
+        except (TypeError, ValueError):
+            _bad.append(str(_d)[:20])
+    _lines = []
+    _red = False
+    if _bad:
+        _red = True
+        _lines.append(f"  ❌ {len(_bad)} 个截止日不是 ISO 日期（{', '.join(_bad)}）"
+                      "—— 这些日期永远匹配不上，当天不会有截止提醒")
+    _ok_dates = sorted(d for d in _parsed)
+    _fut = [d for d in _ok_dates if _parsed[d] >= _t]
+    _past = [d for d in _ok_dates if _parsed[d] < _t]
+    _hol = []
+    if callable(is_trading):
+        try:
+            _hol = [d for d in _fut if not is_trading(_parsed[d])]
+        except Exception:
+            _hol = []          # 判据本身异常时不据此置红，下面单独留痕
+    if _hol:
+        _red = True
+        _lines.append(f"  ❌ {len(_hol)} 个截止日落在**休市日**"
+                      "（当天 analyze 早退，不会产生任何截止提醒）："
+                      f"{', '.join(_hol)}")
+    _lines.append(f"  {'✅' if not _red else '  '} {len(_ok_dates)} 个截止日："
+                  f"{', '.join(_ok_dates)}")
+    if _fut:
+        _n = (_parsed[_fut[0]] - _t).days
+        _lines.append(f"     下一个 {_parsed[_fut[0]]}（{_n} 天后）")
+    else:
+        # 全部过期是计划周期的正常状态（2026-10-02 的假红教训），不置红
+        _lines.append("     ⚠️  所有截止日均已过期 —— 计划进入新窗口后需更新"
+                      "（非故障，不置红）")
+    if _past:
+        _lines.append(f"     ℹ️  已过期 {len(_past)} 个：{', '.join(_past)}"
+                      "（不会误触发，可清理）")
+    return _red, _lines
+
+
 def _daily_once_unshield(M, path):
     """还原名单路径并删掉临时文件（含 `.lock` 侧车）。"""
     if not path:
@@ -15653,54 +15729,18 @@ def _main(ok_all):
     print("\n[计划窗口]")
     try:
         import marketlib as _M2
-        _dd = sorted((_M2.config() or {}).get("deadline_dates") or [])
-        _t = datetime.date.today()
-        if not _dd:
-            print("  ❌ deadline_dates 为空 —— 计划窗口最后一日不会有截止提醒")
-            # 空表 = 截止提醒这条推送当天**不会存在**。原先只打 ⚠️ 且
-            # 不置 ok_all，于是"截止提醒整天静默"这种情况自检照样报绿。
+        # ⚠️ 读**原始文件**而不是 `config()`：后者对缺键/坏形状一律回空，
+        # 那样就分不出"用户取消计划"与"配置文件被覆盖"（2026-12-28 改）。
+        _raw_cfg = _M2._load_json(_M2._CFG_PATH, _DL_NO_KEY)
+        _red_dl, _dl_lines = _deadline_verdict(
+            _raw_cfg.get("deadline_dates", _DL_NO_KEY)
+            if isinstance(_raw_cfg, dict) else _DL_NO_KEY,
+            datetime.date.today(), _M2.is_trading_day)
+        for _dl_ln in _dl_lines:
+            print(_dl_ln)
+        if _red_dl:
             ok_all = False
-        else:
-            _fut = [d for d in _dd if datetime.date.fromisoformat(d) >= _t]
-            _past = [d for d in _dd if datetime.date.fromisoformat(d) < _t]
-            # ⚠️ 截止日必须是**交易日**，否则当天一条截止提醒都发不出：
-            # analyze.main() 在 `if not trading(now.date())` 就 return
-            # not_trading_day，**根本走不到 detect()**，而 deadline 是 detect()
-            # 产出的。原先本项只查排序、不查交易日。
-            # 实测（2026-09-27）：把 deadline_dates 设成 ["2026-10-01"]（国庆）
-            #   -> "✅ 1 个截止日：2026-10-01  下一个 2026-10-01（4 天后）"
-            #   而 is_trading_day(2026-10-01) = False -> 当天 0 条截止提醒
-            _hol = [d for d in _fut if not _M2.is_trading_day(
-                datetime.date.fromisoformat(d))]
-            if _hol:
-                print(f"  ❌ {len(_hol)} 个截止日落在**休市日**"
-                      f"（当天不会产生任何截止提醒）：{', '.join(_hol)}")
-                ok_all = False
-            print(f"  {'✅' if not _hol else '  '} "
-                  f"{len(_dd)} 个截止日：{', '.join(_dd)}")
-            if _fut:
-                _nxt = datetime.date.fromisoformat(_fut[0])
-                _n = (_nxt - _t).days
-                print(f"     下一个 {_nxt}（{_n} 天后）")
-            else:
-                # ⚠️ **不置 ok_all** —— 截止日全部过期是**计划周期的正常状态**，
-                # 不是系统故障：窗口结束后到下一次配置新窗口之间，必然处于
-                # 这个状态，且本行紧接着的 ℹ️ 就说明"不会误触发，可清理"。
-                # 原实现置了 ok_all=False，于是**计划窗口结束后的每一天**
-                # 自检都必然报 `总体: ⚠️ 有异常` —— 一个每天必现的假红，
-                # 而它又不打 ❌，"见上"二字指不到任何可 grep 的东西。
-                # `[实测]` 2026-10-02：deadline_dates=['2026-09-24','2026-09-30']
-                # 全部过期 -> 全量自检 **零 ❌** 却报 `总体: ⚠️ 有异常，见上`，
-                # 排查时无从下手（全文件 144 处 ok_all=False 里只有 4 处
-                # 用 ⚠️ 而非 ❌ 标记，这是其中最典型的一个）。
-                print("     ⚠️  所有截止日均已过期 —— 计划进入新窗口后需更新"
-                      "（非故障，不置红）")
-            if _past:
-                print(f"     ℹ️  已过期 {len(_past)} 个：{', '.join(_past)}"
-                      f"（不会误触发，可清理）")
     except Exception as e:
-        # ⚠️ 检查项抛异常 = 本项什么都没验证成 —— 计入未验证。
-        # 与 ok_all=False 并存：前者说「没跑到」，后者说「要人看」。
         _unverified[0] += 1
         print(f"  ❌ {e}"); ok_all = False
 

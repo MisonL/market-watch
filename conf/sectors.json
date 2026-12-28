@@ -1,5 +1,5 @@
 {
- "_说明": "盯盘板块配置。watch=固定监控（抓数+触发判断），push=推送必带，algo_top=算法选热点取前N，deadline_dates=计划窗口最后一日。改此文件即时生效，无需重启。watch 条目可加 no_trigger:true —— 表示只取数、不单独产出异动事件（如 BK0465 仅作备用口径）。thresholds 支持日期专用覆盖：加 hstech_up_MMDD（如 hstech_up_0925）即为该日单独设触发线，当日优先于通用的 hstech_up，过期后自动失效。 deadline_dates 留空会让自检 [计划窗口] 报红（截止提醒会整天静默）；窗口结束后保留过期日期无害（自检仅提示），开新窗口时替换为该窗口最后一日。",
+ "_说明": "盯盘板块配置。watch=固定监控（抓数+触发判断），push=推送必带，algo_top=算法选热点取前N，deadline_dates=计划窗口最后一日。改此文件即时生效，无需重启。watch 条目可加 no_trigger:true —— 表示只取数、不单独产出异动事件（如 BK0465 仅作备用口径）。thresholds 支持日期专用覆盖：加 hstech_up_MMDD（如 hstech_up_0925）即为该日单独设触发线，当日优先于通用的 hstech_up，过期后自动失效。 deadline_dates 是计划窗口最后一日（必须是交易日）；显式写成 [] 表示『计划已取消』，自检打 ℹ️ 不置红；**键丢了**才会报红（那是配置丢档，与『已取消』分得开）。有日期时：窗口结束后保留过期日期无害（自检仅提示），开新窗口时替换为该窗口最后一日。",
  "watch": [
   {
    "code": "90.BK1036",
@@ -163,7 +163,5 @@
   "fund_pct": 15,
   "hstech_drop": -1.5
  },
- "deadline_dates": [
-  "2026-11-20"
- ]
+ "deadline_dates": []
 }

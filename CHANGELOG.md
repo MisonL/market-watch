@@ -223,6 +223,18 @@
 
 ### Changed
 
+- **取消计划：截止日提醒停用，`[计划窗口]` 判据改成三态**（2026-12-28，`.38`）。
+  用户决定「取消计划」。旧判据是「`deadline_dates` 为空 → ❌ 置红」—— 清空后
+  会**每天报红并推群**（把用户的选择当故障）。改成读**原始 sectors.json** 的四态
+  纯函数 `selfcheck._deadline_verdict()`：缺键 ❌（配置丢档）/ 形状坏 ❌（裸字符串
+  会被 `cfg_deadline_dates` 吞成空）/ 显式空表 ℹ️ 已取消不置红 / 有日期照旧
+  （坏 ISO 元素 ❌、休市日 ❌、全部过期 ⚠️ 不置红）。`conf/sectors.json` 的
+  `deadline_dates` 改为 `[]`，`_说明` 同步。
+  变异体 `deadline-dates-empty`（清空→应报红，已反）→ 换成 `deadline-key-missing`
+  与 `deadline-dates-scalar` 两条。守卫 `tests/test_deadline_dates_cancelled.py`
+  （22 断言 + 8 组变异全红）。
+
+
 - `tests/test_sector_coverage_label.py` 的「analyze() 必须带 `_sector_meta`」判据
   改成**按每条 return 取字典**并**剥掉行内注释**再判（2026-12-24）。两条都必要：
   ① 原写法是"从第一个 `members_unseen` 起截 900 字符"，本次给候选池为空那条

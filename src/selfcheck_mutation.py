@@ -1606,15 +1606,26 @@ MUTANTS = [
      "def _has_data(d, key=None):\n    return True  # 注入：恒判为有货",
      "_has_data 恒真 → 空包/错误页被当成有货"),
 
-    # --- [计划窗口] deadline_dates 清空（[计划窗口] 应抓）---
-    # 真缺陷形态：**sectors.json** 的 deadline_dates 为空 → 截止提醒这条
-    # 推送当天不存在（历史缺陷：原先只打 ⚠️ 不置位，整天静默仍报绿）。
+    # --- [计划窗口] deadline_dates **键丢失**（[计划窗口] 应抓）---
+    # 2026-12-28 改：用户**取消计划**后，显式空表 `[]` 是合法状态（ℹ️ 不置红），
+    # 所以旧变异体"清空 → 应报红"已经反了 —— 留着它等于用变异体把假红焊死。
+    # 换成真缺陷形态：**键整个不见了**（配置被覆盖/丢档）。它与"已取消"在
+    # `config()` 里同为空，只有读原始 sectors.json 才分得开，正是本项的判别力。
     # ⚠️ `config()` 读的是 sectors.json（不是 config.json）—— 数据注入
     # 型变异必须先确认目标文件，否则锚点静默不匹配。
-    ("deadline-dates-empty",
+    ("deadline-key-missing",
      "__DATA_SECTORS_JSON__",
      "", "",
-     "sectors.json deadline_dates 清空 → 截止提醒整天静默"),
+     "sectors.json 丢了 deadline_dates 键 → 与『已取消』无法区分，自检必须报红"),
+
+    # --- [计划窗口] 写成裸字符串（[计划窗口] 应抓）---
+    # 2026-10-29/11-01 修过的真实事故形态：`"deadline_dates": "2027-01-05"`
+    # 时 `cfg_deadline_dates` 逐字符遍历/回空 → 面板 n/a、提醒静默失效。
+    # 自检必须把"形状坏"和"已取消"分开报。
+    ("deadline-dates-scalar",
+     "__DATA_SECTORS_JSON__",
+     "", "",
+     "deadline_dates 写成裸字符串 → 被当成空表（已取消），自检必须报红"),
 
     # --- [指数阈值同源] STATIC_SIGMA 被复制（[指数阈值同源] 应抓）---
     # 真缺陷形态：alert.STATIC_SIGMA 从"引用 marketlib 的同一对象"变成
@@ -7751,10 +7762,13 @@ def _inj_vr_base_toplevel_list(S, name, old, new):
     return True
 
 
-def _inj_deadline_dates_empty(S, name, old, new):
-    """数据注入型变异体注入器（由 apply_mutant 按名字分派）。"""
-    # 数据注入型：沙箱 sectors.json 的 deadline_dates 清空。
-    # ⚠️ `config()` 读的是 sectors.json（`_CFG_PATH`），不是 config.json。
+def _inj_deadline_cfg(S, name, old, new, mode):
+    """数据注入型变异体注入器（由 apply_mutant 按名字分派）。
+
+    mode="drop" → 删掉 `deadline_dates` **键**（配置丢档形态）
+    mode="scalar" → 把值写成裸字符串（形状坏形态，`cfg_deadline_dates` 会吞成空）
+    ⚠️ `config()` 读的是 sectors.json（`_CFG_PATH`），不是 config.json。
+    """
     import json as _js
     _sp2 = os.path.join(S, "conf", "sectors.json")
     if not os.path.exists(_sp2):
@@ -7763,12 +7777,24 @@ def _inj_deadline_dates_empty(S, name, old, new):
         _d = _js.load(open(_sp2, encoding="utf-8"))
     except Exception:
         return False
-    if "deadline_dates" not in _d:
+    if not isinstance(_d, dict):
         return False
-    _d["deadline_dates"] = []
+    _d.setdefault("deadline_dates", [])
+    if mode == "drop":
+        _d.pop("deadline_dates", None)
+    else:
+        _d["deadline_dates"] = "2027-01-05"
     with open(_sp2, "w", encoding="utf-8") as _fh:
         _js.dump(_d, _fh, ensure_ascii=False)
     return True
+
+
+def _inj_deadline_key_missing(S, name, old, new):
+    return _inj_deadline_cfg(S, name, old, new, "drop")
+
+
+def _inj_deadline_dates_scalar(S, name, old, new):
+    return _inj_deadline_cfg(S, name, old, new, "scalar")
 
 
 def _inj_news_time_not_str(S, name, old, new):
@@ -8240,7 +8266,8 @@ _INJECTORS['plan-md-threshold-drift'] = _inj_plan_md_stale_position
 _INJECTORS['panel-trusts-fired'] = _inj_panel_trusts_fired
 _INJECTORS['webhook-missing'] = _inj_webhook_missing
 _INJECTORS['vr-base-toplevel-list'] = _inj_vr_base_toplevel_list
-_INJECTORS['deadline-dates-empty'] = _inj_deadline_dates_empty
+_INJECTORS['deadline-key-missing'] = _inj_deadline_key_missing
+_INJECTORS['deadline-dates-scalar'] = _inj_deadline_dates_scalar
 _INJECTORS['news-time-not-str'] = _inj_news_time_not_str
 _INJECTORS['state-hourly-retry-type'] = _inj_state_hourly_retry_type
 _INJECTORS['sandbox-carries-real-webhook'] = _inj_sandbox_carries_real_webhook
