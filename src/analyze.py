@@ -5875,7 +5875,13 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             if _ut[2]:
                 _ut_txt += f"（缓存读 {_ut[2]}）"
             if _ut[4]:
-                _ut_txt += f" · 成本 ${_ut[4]:.4f}"
+                # ⚠️ 标「估算」：这个数是 CLI 按**它自己的价目表**算的
+                # （`[实测]` 2026-12-28 本地真调用：一句"只回复 OK"、
+                # 全新会话 → 输入 38266 token（系统提示/工具定义就占这么多）
+                # + 输出 56，CLI 报 $0.386）。生产走 `--model <网关模型>`
+                # 时实际账单按网关计价，两者未必相等 —— 拿它当"花了多少钱"
+                # 会误导，当"相对规模/趋势"看是对的。
+                _ut_txt += f" · 估算成本 ${_ut[4]:.4f}"
         M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or 'CLI 默认')} "
               f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符{_ut_txt} · rc={_rc} "
               f"· 预算 {(_budget if _budget is not None else -1):.0f}s"
