@@ -1102,8 +1102,11 @@ MUTANTS = [
     # 是两件事 —— 早退轮次（非交易日/时间窗外）会被读成"取数瞬间完成"。
     ("runlog-attrib-zero-default",
      "runlog.py",
-     "        if _v is None:\n            continue\n",
-     "        if _v is None:\n            _v = 0   # 注入：缺省写成 0\n",
+     # ⚠️ 2026-12-28：锚点带上 for 头一行 —— token 用量那组字段用了同样的
+     # `if _v is None: continue` 形态，裸两行变得**不唯一**（失配检查会报
+     # 「出现 2 次」）。带上下文才定位得到 data_ms/ai_ms 这一处。
+     "    for _k, _v in ((\"data_ms\", data_ms), (\"ai_ms\", ai_ms)):\n        if _v is None:\n            continue\n",
+     "    for _k, _v in ((\"data_ms\", data_ms), (\"ai_ms\", ai_ms)):\n        if _v is None:\n            _v = 0   # 注入：缺省写成 0\n",
      "[执行流水新鲜度] 未传 data_ms 时不得写该键"
      "（写成 0 会把「没走到取数」读成「取数瞬间完成」）",
      "未传 data_ms 时仍写了该键"),
@@ -4943,7 +4946,7 @@ MUTANTS = [
     # 11-20 排查 AI 变慢时只能手工跑 CLI 才知道是 claude-fable-5。
     ("ai-observability-log-removed",
      "analyze.py",
-     '        M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or \'CLI 默认\')} "\n              f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符 · rc={_rc} "\n              f"· 预算 {(_budget if _budget is not None else -1):.0f}s"\n              f" · effort {M.AI_EFFORT or \'CLI 默认\'}"\n              f" · 驱动 {M.ai_driver()}"\n              f"{\'（被掐停）\' if _to else \'\'}"\n              # ⚠️ `dry` **不是**本函数的可见名（它是 main() 的局部量）——\n              # 第一版直接写了 `if dry`，NameError 被 `_invoke` 外层那句\n              # `except Exception: pass` **静默吞掉**，日志一条都不出，\n              # 而我以为是"没走到这里"。用模块级判定函数 `_dry_flag_active()`\n              # 才是对的（同名函数本就在，见 768 行）。\n              f"{\'（dry）\' if _dry_flag_active() else \'\'}", "AI")',
+     '        M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or \'CLI 默认\')} "\n              f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符{_ut_txt} · rc={_rc} "\n              f"· 预算 {(_budget if _budget is not None else -1):.0f}s"\n              f" · effort {M.AI_EFFORT or \'CLI 默认\'}"\n              f" · 驱动 {M.ai_driver()}"\n              f"{\'（被掐停）\' if _to else \'\'}"\n              # ⚠️ `dry` **不是**本函数的可见名（它是 main() 的局部量）——\n              # 第一版直接写了 `if dry`，NameError 被 `_invoke` 外层那句\n              # `except Exception: pass` **静默吞掉**，日志一条都不出，\n              # 而我以为是"没走到这里"。用模块级判定函数 `_dry_flag_active()`\n              # 才是对的（同名函数本就在，见 768 行）。\n              f"{\'（dry）\' if _dry_flag_active() else \'\'}", "AI")',
      "        pass  # 注入：删掉 AI 留痕",
      "[AI 调用留痕] 留痕日志被删 → 「今天用哪个模型」又变成查不到，"
      "「变慢了」分不清是换模型还是同模型变慢",
