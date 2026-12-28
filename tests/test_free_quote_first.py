@@ -53,13 +53,15 @@ def _mk_payload(ids):
     return {"data": {"total": len(diff), "diff": diff}}
 
 
-def _install(free_ids=None, fetch_ok=True):
+def _install(free_ids=None, fetch_ok=True, first_free_empty=False):
     """free_ids=None → 免费源按请求全回；[] → 免费源空回；其余 → 只回这些。"""
     _reset()
 
     def _free(url, timeout=15):
         _calls["free"] += 1
         _calls["url"] = url
+        if first_free_empty and _calls["free"] == 1:
+            return {}                       # 首跳空回 → 逼它走主机 + 缺项兜底
         if free_ids is None:
             _ids = url.split("code=", 1)[1].split("&", 1)[0].split(",")
             _ids = [x[2:] for x in _ids]
@@ -154,10 +156,12 @@ try:
     # ---------- 6b. 主源全失败时，缺项兜底也认板块 ----------
     # 这是 12-24 那条"指数兜底"的延伸：板块序列只在 HTTPS 主机上有可信数据，
     # 那台一挂就整段失明；免费接口的 `i:90.BKxxxx` 能顶上（12-28 实测八项全同）。
-    _install(fetch_ok=False)
+    _install(fetch_ok=False, first_free_empty=True)
     q6b = M.quotes(["90.BK1036"], allow_backup=True)
     check(q6b.get("90.BK1036", {}).get("_src") == "em_free",
           f"主源失败后板块没被免费兜底接上: {q6b}")
+    check(_calls["free"] >= 2 and _calls["fetch"] == [["90.BK1036"]],
+          f"没走到缺项兜底那条路（免费首跳就该空回、主机该失败）: {_calls}")
 
     # ---------- 7. 预算耗尽：免费与主机都不发包 ----------
     _install()

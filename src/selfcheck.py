@@ -23917,7 +23917,7 @@ def _main(ok_all):
             f"{_lbl}={_row[_k]}"
             for _k, _lbl in (("em_free_sectors", "板块列表"),
                              ("em_free_members", "成分股"),
-                             ("em_free_quote", "指数行情"),
+                             ("em_free_quote", "指数/板块行情"),
                              ("em_free_cool", "失败冷却"))
             if isinstance(_row.get(_k), int) and _row[_k])
         if _fr_bits:
