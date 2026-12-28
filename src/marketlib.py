@@ -1375,6 +1375,72 @@ def ai_extract_model(raw: str) -> str:
     return ""
 
 
+def ai_extract_usage(raw):
+    """从 stream-json 的 `result` 事件里取 token 用量，返回原始 dict（取不到给 `{}`）。
+
+    为什么要它：`AI 调用：… 原始 N 字符` 里的 N 是**事件流长度**（含逐字
+    delta），不是输入也不是输出规模 —— 用它判断"prompt 是否在膨胀"是错的。
+    两种驱动的 `result` 事件都带 `usage`（CLI 原生 stream-json 与
+    `ai_sdk_run.py` 的映射一致），所以一个解析器同时覆盖 `MW_AI_DRIVER`
+    的两种取值。**不抛异常**：这是可观测性，不能反过来把取正文的路径弄挂。
+    """
+    out = {}
+    if not raw:
+        return out
+    try:
+        for _line in str(raw).splitlines():
+            if '"type":"result"' not in _line and '"type": "result"' not in _line:
+                continue          # 绝大多数行是 delta，先按字节粗筛再解析
+            try:
+                _j = json.loads(_line)
+            except Exception:
+                continue
+            if not isinstance(_j, dict) or _j.get("type") != "result":
+                continue
+            _u = _j.get("usage")
+            if isinstance(_u, dict):
+                out = dict(_u)
+            _c = _j.get("total_cost_usd")
+            if isinstance(_c, (int, float)) and not isinstance(_c, bool):
+                out["total_cost_usd"] = float(_c)
+    except Exception:
+        return out
+    return out
+
+
+def ai_usage_totals(u):
+    """`usage` dict → `(输入, 输出, 缓存读, 缓存写, 成本)`，脏值一律退化成 0。
+
+    上游给的是 int / float / 字符串数字 / None 都可能（不同版本字段不齐），
+    而这里的结果要进 runs.jsonl 与日志，必须是干净数值 —— 但**不能**因为
+    一个脏字段就抛异常把整轮埋点弄没。
+    """
+    def _n(*keys):
+        if not isinstance(u, dict):
+            return 0
+        for _k in keys:
+            _v = u.get(_k)
+            if isinstance(_v, bool) or _v is None:
+                continue
+            if isinstance(_v, (int, float)):
+                return int(_v)
+            try:
+                return int(float(str(_v).strip()))
+            except (TypeError, ValueError):
+                continue
+        return 0
+    _cost = 0.0
+    if isinstance(u, dict):
+        _c = u.get("total_cost_usd")
+        if isinstance(_c, (int, float)) and not isinstance(_c, bool):
+            _cost = float(_c)
+    return (_n("input_tokens"),
+            _n("output_tokens"),
+            _n("cache_read_input_tokens"),
+            _n("cache_creation_input_tokens"),
+            _cost)
+
+
 def ai_extract_text(raw: str) -> str:
     """从 claude CLI stdout 取出**正文**文本。
 

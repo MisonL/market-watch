@@ -122,6 +122,13 @@
 > `[实测]` 用新镜像起一次性容器只读挂载补丁文件跑 `--limit 40`：
 > 免费列表 1071 个板块、`DONE ok=40 miss=0 err=0`。
 
+> **AI 每次调用的 token 用量进日志与流水**（2026-12-28）：日志行
+> `AI 调用：… 耗时 Xs · 原始 N 字符 · tokens 入 A 出 B（缓存读 C）· 成本 $…`，
+> `state/history/runs.jsonl` 的 end 记录带 `ai_in / ai_out / ai_cache_read /
+> ai_cost`（缺省不写：取不到用量不冒充 0）。`原始 N 字符` 是 stream-json
+> **事件流**长度（含逐字 delta），不能当规模看 —— 规模以 `tokens 入/出` 为准。
+> 累计成本的查看：`python3 -c "import json;print(sum(json.loads(l).get('ai_cost') or 0 for l in open('state/history/runs.jsonl')))"`
+
 > **A 股指数与板块行情也是免费优先**（2026-12-28）：`quotes()` 先问
 > `data.eastmoney.com` 的 `i:<secid>` 快照，取不到才走主机/付费兜底。
 > `[实测]` 12-28 早盘（12-19 的出口封锁未解、push2 直连全灭）每轮 21 个标的

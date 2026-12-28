@@ -25,7 +25,8 @@ stdout 映射（硬约束：紧凑分隔符、中文不转义。marketlib 的
   SystemMessage    -> {"type":"system","subtype":...,"model":...}
   StreamEvent      -> {"type":"stream_event","session_id":...,"event":<原始事件>}
   AssistantMessage -> {"type":"assistant","message":{"content":[...]},...}
-  ResultMessage    -> {"type":"result","is_error":...,"result":...,"session_id":...}
+  ResultMessage    -> {"type":"result","is_error":...,"result":...,"session_id":...,
+                        "usage":{...},"total_cost_usd":...,"num_turns":...}
 text 模式（--output-format text）：结束时一次性输出正文。
 
 会话（常驻上下文）：`state/ai_session.json = {"date","session_id"}`。
@@ -349,7 +350,16 @@ async def _run(o, prompt, cli, cfg, sdk_mod):
         _emit({"type": "result",
                "is_error": bool(getattr(result, "is_error", False)),
                "result": getattr(result, "result", None),
-               "session_id": getattr(result, "session_id", None)})
+               "session_id": getattr(result, "session_id", None),
+               # ⚠️ 2026-12-28：把 token 用量带出来。此前桥里**丢掉了**
+               # ResultMessage.usage —— 于是日志只有「耗时 103s · 原始
+               # 796018 字符」，而"原始字符"是 stream-json 事件流的长度
+               # （含逐字 delta，比正文大一到两个数量级），既不能当输入
+               # 规模也不能当输出规模。每轮 AI 到底吃掉多少 token、
+               # 是不是 prompt 在膨胀，**没有任何数据可看**。
+               "usage": getattr(result, "usage", None),
+               "total_cost_usd": getattr(result, "total_cost_usd", None),
+               "num_turns": getattr(result, "num_turns", None)})
 
     if not stderr_mode:
         sys.stdout.write(text)

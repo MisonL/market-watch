@@ -855,6 +855,14 @@ def _elapsed_ms(t0):
 # 归因要的是"这轮在 AI 上总共花了多久"，不是单次调用耗时。
 _ROUND_AI_MS: list[int] = []
 
+# **本轮 AI 的 token 累计**（2026-12-28）。同 `_ROUND_AI_MS`：模块级可变容器、
+# `_main()` 开头清零、`_invoke()` 每次调用后累加、end 记录带出。
+# 为什么单独立这一份：日志里的 `原始 N 字符` 是 stream-json **事件流**长度
+# （含逐字 delta），比正文大一到两个数量级 —— 既不是输入规模也不是输出规模，
+# 拿它判断"prompt 是否在膨胀"是错的。真正能回答这个问题的是 `usage`。
+_ROUND_AI_TOK: dict = {"in": 0, "out": 0, "cache_read": 0, "cache_write": 0,
+                       "cost": 0.0, "calls": 0}
+
 # **本轮首调的生效上限**（秒；单元素列表，同 `_ROUND_AI_MS` 写法）。
 # 收盘槽位（失效前只压不抬）与普通槽位（2026-12-07 W1 P2 起的
 # 只压不抬收缩）共用：记下首调实得 cap，重试/重写取 min。
@@ -5857,8 +5865,19 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
         _mdl = M.ai_extract_model(_so or "")
         _dt_ai = time.monotonic() - _t
         _nch = len((_so or ""))
+        # ⚠️ token 用量**必须在 `ai_extract_text` 之前**取：那个函数会把
+        # 事件流换成正文，`usage` 就跟着没了（同 `_mdl` 的约束）。
+        # 取不到（文本模式/老驱动）就是空元组 —— 日志里少一段，不写 0。
+        _ut = M.ai_usage_totals(M.ai_extract_usage(_so or ""))
+        _ut_txt = ""
+        if _ut[0] or _ut[1]:
+            _ut_txt = f" · tokens 入 {_ut[0]} 出 {_ut[1]}"
+            if _ut[2]:
+                _ut_txt += f"（缓存读 {_ut[2]}）"
+            if _ut[4]:
+                _ut_txt += f" · 成本 ${_ut[4]:.4f}"
         M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or 'CLI 默认')} "
-              f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符 · rc={_rc} "
+              f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符{_ut_txt} · rc={_rc} "
               f"· 预算 {(_budget if _budget is not None else -1):.0f}s"
               f" · effort {M.AI_EFFORT or 'CLI 默认'}"
               f" · 驱动 {M.ai_driver()}"
@@ -5914,6 +5933,16 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # `[实测]` 2026-10-29 09:20/09:26 两轮盘前简报即因此失败
             # （另一处 `_t0` NameError 更早抛出，两个 bug 叠加）。
             _ROUND_AI_MS.append(int((time.monotonic() - _t) * 1000))
+            # token 累计（2026-12-28）：按调用累加，一轮多次调用（首次 +
+            # 重写）合计后由 end 记录带出 → 面板/流水能回答「今天 AI 吃了
+            # 多少 token、每次多少」。`_ut` 在上面算好，这里只做加法。
+            if _ut[0] or _ut[1]:
+                _ROUND_AI_TOK["in"] += _ut[0]
+                _ROUND_AI_TOK["out"] += _ut[1]
+                _ROUND_AI_TOK["cache_read"] += _ut[2]
+                _ROUND_AI_TOK["cache_write"] += _ut[3]
+                _ROUND_AI_TOK["cost"] += _ut[4]
+                _ROUND_AI_TOK["calls"] += 1
         except Exception:
             pass
         return _out, _to, _rc, (_se or ""), time.monotonic() - _t
@@ -6360,6 +6389,8 @@ def main():
     # 耗时归因的累加器/标记同样重置（见 _ROUND_DATA_MS / _ROUND_AI_MS 定义处）
     _ROUND_DATA_MS = None
     _ROUND_AI_MS.clear()
+    _ROUND_AI_TOK.update({"in": 0, "out": 0, "cache_read": 0, "cache_write": 0,
+                          "cost": 0.0, "calls": 0})
     _ROUND_AI_FIN.clear()
     _ROUND_AI_FALLBACK.clear()
     _ROUND_STRUCT_PARTIAL.clear()
@@ -6482,7 +6513,12 @@ def main():
                 ai_ms=(sum(_ROUND_AI_MS) if _ROUND_AI_MS else None),
                 ai_fallback=bool(_ROUND_AI_FALLBACK),
                 struct_partial=bool(_ROUND_STRUCT_PARTIAL),
-                ai_stall=(_ROUND_AI_STALL[0] if _ROUND_AI_STALL else None))
+                ai_stall=(_ROUND_AI_STALL[0] if _ROUND_AI_STALL else None),
+                ai_in=(_ROUND_AI_TOK["in"] or None),
+                ai_out=(_ROUND_AI_TOK["out"] or None),
+                ai_cache_read=(_ROUND_AI_TOK["cache_read"] or None),
+                ai_cost=(round(_ROUND_AI_TOK["cost"], 6)
+                         if _ROUND_AI_TOK["cost"] else None))
         # ⚠️ 2026-12-19（复审 P3）：置位必须**紧贴**上面那次 end 写入之后、
         # 且在同一个 finally 里 —— 若 SIGTERM 落在 end 写入的过程中，
         # 处理器会再补一条 terminated，runs.jsonl 里出现两条 end。

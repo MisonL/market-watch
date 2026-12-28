@@ -527,7 +527,10 @@ def run(script: str, status: Status, phase: str = "end", t0=None,
         data_ms: int | None = None, ai_ms: int | None = None,
         ai_fallback: bool | None = None,
         struct_partial: bool | None = None,
-        ai_stall: str | None = None, with_beat: bool = True):
+        ai_stall: str | None = None,
+        ai_in: int | None = None, ai_out: int | None = None,
+        ai_cache_read: int | None = None, ai_cost: float | None = None,
+        with_beat: bool = True):
     # 每一轮都落一次心跳（不分 phase）—— 它只回答“这个任务最近一次真正
     # 跑起来是什么时候”。主链路**停摆**是唯一没有任何信号的故障形态
     # （见 BEAT_FILE 处的 11-08 事故）。放在这里是因为 analyze/collect 都必经过它。
@@ -605,6 +608,23 @@ def run(script: str, status: Status, phase: str = "end", t0=None,
             continue
         try:
             rec[_k] = int(_v)
+        except (TypeError, ValueError):
+            pass
+    # `ai_in` / `ai_out` / `ai_cache_read` / `ai_cost`：本轮 AI 的 token 用量
+    # （2026-12-28）。此前一行只有「原始 N 字符」（那是 stream-json 事件流
+    # 长度，含逐字 delta，判断不了 prompt 是否膨胀）。四个都是缺省不写：
+    # 取不到用量（老驱动/文本模式）就不该写 0 冒充"用了 0 token"。
+    for _k, _v, _t in (("ai_in", ai_in, int), ("ai_out", ai_out, int),
+                       ("ai_cache_read", ai_cache_read, int)):
+        if _v is None:
+            continue
+        try:
+            rec[_k] = _t(_v)
+        except (TypeError, ValueError):
+            pass
+    if ai_cost is not None:
+        try:
+            rec["ai_cost"] = round(float(ai_cost), 6)
         except (TypeError, ValueError):
             pass
     # `ai_fallback`：本轮推送文本是**模板兜底**（AI 零产出/不合规）而非

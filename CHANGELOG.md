@@ -5,6 +5,24 @@
 ## [Unreleased]
 ### Fixed
 
+- **AI 调用开始记 token 用量（入/出/缓存读/成本）**（2026-12-28，`.35`）。
+  `[实测]` 生产日志一直是 `AI 调用：… 耗时 103s · 原始 796018 字符`，而这个
+  「原始字符」是 **stream-json 事件流长度**（正文被拆成逐字 delta 事件），
+  既不是输入 token 也不是输出 token；全库 grep `input_tokens` **0 命中** ——
+  这条要按 token 付钱的链，每轮吃了多少、prompt 是否在膨胀，**没有任何数据**。
+  修法：SDK 桥把 `ResultMessage.usage` / `total_cost_usd` 转发出来（此前丢弃）；
+  `marketlib.ai_extract_usage()` 解析 `result` 事件（CLI 原生与桥两种驱动同一
+  解析器），`ai_usage_totals()` 把脏值归一成整数；analyze 在 `ai_extract_text`
+  **之前**取用量（取晚了事件流已被换成正文），日志里加 `· tokens 入 X 出 Y
+  （缓存读 Z）· 成本 $…`，并按轮累加后写进 runs.jsonl 的 `ai_in/ai_out/
+  ai_cache_read/ai_cost`（取不到用量不写 0 冒充）。
+  守卫 `tests/test_ai_usage_accounting.py`（25 断言，含"用量必须在抽正文之前
+  取"的顺序断言）；变异 8 组（解析器空回 / bool 当数值 / 不认字符串数字 /
+  取不到也写 0 / 桥不转发 usage / 用量取在抽正文之后 / 不累加 / 轮次不清零）
+  全部变红。回归：`test_ai_sdk_bridge` 100 断言、`test_ai_observability` 38 断言
+  等 7 个 AI 相关文件全绿。
+
+
 - **A 股指数行情改「免费优先」**（2026-12-28，`.34`）。`quotes()` 现在先问
   `data.eastmoney.com` 的 `i:<secid>` 快照，取不到才走主机 / firecrawl / keenable。
   `[实测]` 12-28 早盘（12-19 的出口封锁仍未解，push2 直连全灭）：每轮 4 个 A 股
