@@ -217,6 +217,37 @@ for _frag in ("--target deps", "--target app",
     check(_frag in _bl,
           f"构建命令行里少了 `{_frag}`（只在注释里出现不算）—— 顺序漏一步就退回旧链")
 check("mw-img-clean.sh" in BUILD, "构建脚本没调镜像/缓存清理钩子")
+
+# ---------- 7b. deps 镜像必须「存在即复用」，清理钩子必须留着它 ----------
+# 实测教训：deps 每条层都命中缓存的情况下，只要重新 build 一次，镜像 ID 仍会变
+# （config 带 created 时间戳），BuildKit 认 `FROM <本地镜像>` 按 ID 认亲 →
+# AI 段 apt/node/npm/keenable/pip/uv 又全跑一遍（第一版就是这么 3m12s 白建）。
+check(re.search(r'^if .*docker image inspect "\$DEPS_TAG"', BUILD, re.M),
+      "deps 没有「已存在就复用」的分支 —— 每次重建就等于每次换镜像 ID，下游全废")
+check("DEPS_HASH=" in BUILD and "mw-deps-${DEPS_HASH}" in BUILD,
+      "deps tag 没按内容哈希打 —— 靠人工 bump 版本号迟早忘")
+check("requirements.txt" in BUILD and "AS deps" in BUILD,
+      "deps 哈希的输入没包含 requirements.txt 与 deps 段（依赖变了却复用旧镜像）")
+check("FORCE_DEPS" in BUILD, "缺 FORCE_DEPS 逃生阀（依赖没变但基础 digest 换时要能强制重建）")
+check(re.search(r'^DEPS_TAG=market-watch:mw-\$\{VER\}-deps', BUILD, re.M) is None,
+      "还留着按部署版本号给 deps 打 tag 的旧写法")
+
+CLEAN = _read("tools/img_clean.sh")
+check(re.search(r"grep '\^market-watch:mw-deps-'", CLEAN),
+      "清理脚本没保留 mw-deps-* —— 它会把依赖镜像删掉，进而毁掉整条下游缓存")
+# ⚠️ 同样只认命令行：脚本注释里就写着「这版参数名是 --max-used-space」，
+# 用整文 in 判断会让"把 prune 换成 true"这种缺陷漏网（变异验证实测）。
+_prune = [l for l in CLEAN.splitlines()
+          if not l.strip().startswith("#") and "docker builder prune" in l]
+check(len(_prune) == 1,
+      f"`docker builder prune` 命令行有 {len(_prune)} 条（应为 1 条）")
+check(_prune and "--max-used-space" in _prune[0] and "GB" in _prune[0],
+      "prune 命令没带大小上限（默认只有 60 天时长策略，实测堆到 66GB/磁盘 82%）")
+check("unused=true" not in CLEAN.split("docker builder prune")[-1].splitlines()[0],
+      "prune 用了 `--filter unused=true`（实测对本 driver 是空操作，收不到东西）")
+_rc2 = subprocess.run(["bash", "-n", os.path.join(_ROOT, "tools", "img_clean.sh")],
+                      capture_output=True, text=True)
+check(_rc2.returncode == 0, f"tools/img_clean.sh 语法不过: {_rc2.stderr.strip()[:160]}")
 check("DEPS-BUILD-FAILED" in BUILD and "BASE-BUILD-FAILED" in BUILD
       and "AI-BUILD-FAILED" in BUILD,
       "构建脚本某一步失败时必须留下可 grep 的标记（静默失败过：漏清理钩子）")

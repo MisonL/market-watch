@@ -15,8 +15,9 @@
 # ## 三层链（缓存治理的核心）
 #
 #   deps  = Dockerfile 的 deps stage：基础镜像(钉 digest) + apt + 用户 +
-#           `pip install -r requirements.txt` + ENV/EXPOSE/ENTRYPOINT/CMD。
-#           只随 requirements.txt / 基础 digest 变，改 src **不动它**。
+#           `pip install -r requirements.txt` + mkdir/chown /app +
+#           ENV/EXPOSE/ENTRYPOINT/CMD。tag 按 `requirements.txt + deps 段` 的
+#           内容哈希（`mw-deps-<hash>`），**存在即复用**（见下面第 1 步的实测说明）。
 #   app   = deps + 源码 COPY（发布镜像 `market-watch:mw-<版本>`，可独立跑）。
 #   sdk   = Dockerfile.ai：`FROM ${DEPS}` + node/npm(claude-code)/keenable/pip/uv
 #           这些重层，**最后**才 `COPY --from=appimg /app /app` 落源码
@@ -30,18 +31,33 @@ VER=${1:?用法: build_images.sh <版本> [日志]}
 LOG=${2:-$HOME/mw-build-${VER}.log}
 cd "$(dirname "$0")/.." || exit 1
 
-DEPS_TAG=market-watch:mw-${VER}-deps
 APP_TAG=market-watch:mw-${VER}
 SDK_TAG=market-watch:mw-sdk-${VER}
 
 : > "$LOG"
 
-# 1) 公共依赖层。代理照旧只在 AI 构建里显式传（apt/pip 走 daemon 的
-#    systemd 环境代理，与拆分前 `docker build -t mw-<版本> .` 完全一致）。
-if ! docker build --target deps -t "$DEPS_TAG" . >> "$LOG" 2>&1; then
-  echo "DEPS-BUILD-FAILED" >> "$LOG"; exit 12
+# 1) 公共依赖层 —— **已存在就复用，绝不每次重建**。
+# ⚠️ 这是整个缓存治理的命门。`[实测]` 2026-12-28：即使 deps 的每条层都命中
+# 缓存（一个字节都没多装），只要重新 build 一次，产出的**镜像 ID 就变**
+# （config 里带 `created` 时间戳），而 BuildKit 认 `FROM <本地镜像>` 是按
+# 那个 ID 认亲 —— 于是 AI 段的 apt/node/npm/keenable/pip/uv 又全部重跑。
+# 第一版我把父层从「应用镜像」换成「每次重建的 deps」，实测照样 3m12s 全重做。
+# 结论：deps 必须**按内容哈希打 tag 并复用**。requirements.txt 或 deps 段
+# 一改，哈希变 → 自动重建；没改 → 直接复用现成镜像（ID 不变，AI 层才 CACHED）。
+if ! DEPS_HASH=$(sha256sum requirements.txt \
+      <(sed -n '/AS deps$/,/^FROM deps AS app$/p' Dockerfile) 2>/dev/null | sha256sum | cut -c1-12) \
+   || [ -z "$DEPS_HASH" ]; then
+  echo "DEPS-HASH-FAILED" >> "$LOG"; exit 13
 fi
-echo "=== deps build ok $(date +%T) ===" >> "$LOG"
+DEPS_TAG=market-watch:mw-deps-${DEPS_HASH}
+if [ "${FORCE_DEPS:-0}" != "1" ] && docker image inspect "$DEPS_TAG" >/dev/null 2>&1; then
+  echo "=== deps 复用 $DEPS_TAG（未重建，保住下游层的缓存）===" >> "$LOG"
+else
+  if ! docker build --target deps -t "$DEPS_TAG" . >> "$LOG" 2>&1; then
+    echo "DEPS-BUILD-FAILED" >> "$LOG"; exit 12
+  fi
+  echo "=== deps build ok $(date +%T) ===" >> "$LOG"
+fi
 
 # 2) 应用镜像（无 AI 层的干净产物，回滚/对照用）
 if ! docker build --target app -t "$APP_TAG" . >> "$LOG" 2>&1; then
