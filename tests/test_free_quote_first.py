@@ -40,6 +40,8 @@ def _reset():
 
 
 def _mk_payload(ids):
+    import time as _t
+    _nowts = int(_t.time())
     diff = []
     for i in ids:
         last = i.split(".")[-1]
@@ -47,7 +49,7 @@ def _mk_payload(ids):
         diff.append({"f12": last, "f13": f13, "f14": "x", "f2": 358372,
                      "f3": 14, "f4": 509, "f6": 5.4e11, "f24": -896,
                      "f62": 763351808, "f104": 1214, "f105": 1024,
-                     "f184": 14, "f124": 1798099917})
+                     "f184": 14, "f124": _nowts})
     return {"data": {"total": len(diff), "diff": diff}}
 
 
@@ -88,7 +90,7 @@ try:
           f"来源没标成 em_free（事后回放会认错源）: {q}")
     check(_calls["free"] == 1 and not _calls["fetch"],
           f"免费优先没生效（免费调用 {_calls['free']} 次、主机被调 {len(_calls['fetch'])} 次）")
-    check(any("A 股指数走免费接口" in m for _, m in _calls["dlo"]),
+    check(any("走免费接口" in m for _, m in _calls["dlo"]),
           f"没记每日一条说明: {_calls['dlo']}")
     check(abs(q["1.000001"].get("f2", 0) - 3583.72) < 1e-6,
           f"定点没还原: {q['1.000001'].get('f2')}")
@@ -98,14 +100,20 @@ try:
     check(_ss.get(datetime.date.today().isoformat(), {}).get("em_free_quote") == 2,
           f"em_free_quote 没记数（面板与自检那行要读它）: {_ss}")
 
-    # ---------- 2. 混合批次：指数走免费，板块仍走主机 ----------
+    # ---------- 2. 混合批次：指数与板块走免费，个股仍走主机 ----------
+    # [实测] 12-28 同分钟与 push2 对：90.BK1036/1037 的 f2/f3/f6/f24/f62/
+    # f104/f105/f184 **八项全同** —— 板块才是每轮 21 个标的里的大头（12 个）。
     _install()
-    q2 = M.quotes(["1.000001", "90.BK1036"], allow_backup=False)
+    q2 = M.quotes(["1.000001", "90.BK1036", "1.600519"], allow_backup=False)
     check(q2.get("1.000001", {}).get("_src") == "em_free"
-          and q2.get("90.BK1036", {}).get("_src") not in (None, "em_free"),
-          f"混合批次来源不对: {q2}")
-    check(_calls["fetch"] == [["90.BK1036"]],
-          f"免费拿到的指数又被主机重复请求了（白花钱）: {_calls['fetch']}")
+          and q2.get("90.BK1036", {}).get("_src") == "em_free"
+          and q2.get("1.600519", {}).get("_src") not in (None, "em_free"),
+          f"混合批次来源不对: { {k: v.get('_src') for k, v in q2.items()} }"
+          f" fetch={_calls['fetch']}")
+    check(_calls["fetch"] == [["1.600519"]],
+          f"免费拿到的指数/板块又被主机重复请求了（白花钱）: {_calls['fetch']}")
+    check("i:90.BK1036" in _calls["url"] and "1.600519" not in _calls["url"],
+          f"免费请求 code 形态不对（板块要 i: 前缀、个股不该发）: {_calls['url'][-100:]}")
 
     # ---------- 3. 开关关掉就不走免费 ----------
     _install()
@@ -142,6 +150,14 @@ try:
     check(_calls["free"] == 0 and _calls["hk"] >= 1,
           f"港股被免费优先抢了: free={_calls['free']} hk={_calls['hk']}")
     check(q6.get("100.HSI", {}).get("_src") != "em_free", "港股标成了 em_free")
+
+    # ---------- 6b. 主源全失败时，缺项兜底也认板块 ----------
+    # 这是 12-24 那条"指数兜底"的延伸：板块序列只在 HTTPS 主机上有可信数据，
+    # 那台一挂就整段失明；免费接口的 `i:90.BKxxxx` 能顶上（12-28 实测八项全同）。
+    _install(fetch_ok=False)
+    q6b = M.quotes(["90.BK1036"], allow_backup=True)
+    check(q6b.get("90.BK1036", {}).get("_src") == "em_free",
+          f"主源失败后板块没被免费兜底接上: {q6b}")
 
     # ---------- 7. 预算耗尽：免费与主机都不发包 ----------
     _install()

@@ -112,13 +112,18 @@ def check():
     _row = {"f2": 1000.0, "f3": -1.0, "f12": "BK1036", "f14": "x",
             "_ts_missing": True}
     _cap_log = []
-    _orig = (M.log, M._fetch, M.datetime)
+    _orig = (M.log, M._fetch, M.datetime, M._free_quote_rows)
     M.log = lambda msg, tag=None: _cap_log.append(f"[{tag}] {msg}")
     M._fetch = lambda *a, **k: {"90.BK1036": _row}
+    # ⚠️ 2026-12-28：板块行情现在**免费优先**（`quotes()` 先问
+    # data.eastmoney.com 的 `i:90.BKxxxx`，实测与 push2 八项全同）。
+    # 桩空它，本段才测得到「`_fetch` 回来的无戳行」这条路径 ——
+    # 否则免费先接走，日志里是「免费顶上」而不是本段要的「无时间戳放行」。
+    M._free_quote_rows = lambda ids: {}
     try:
         M.quotes(["90.BK1036"])
     finally:
-        M.log, M._fetch, M.datetime = _orig
+        M.log, M._fetch, M.datetime, M._free_quote_rows = _orig
     assert any("无时间戳" in m and "放行" in m for m in _cap_log), (
         "新鲜度闸门必须对无时间戳的行留痕（实测日志：" + repr(_cap_log[:3]) + "）")
 

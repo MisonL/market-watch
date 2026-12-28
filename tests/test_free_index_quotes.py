@@ -8,12 +8,17 @@
   · 个股没有免费形态（`i:1.600519` rc=102）。
 本文件钉住这四条口径 + 接线顺序（免费在腾讯/新浪之前）。
 """
-import os, sys, tempfile, atexit, shutil, json
+import os, sys, time, tempfile, atexit, shutil, json
 if "MW_DIR" not in os.environ:
     _td = tempfile.mkdtemp(prefix="mw_t_")
     os.environ["MW_DIR"] = _td
     atexit.register(shutil.rmtree, _td, ignore_errors=True)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+# ⚠️ 夹具里的 `f124` 必须是**当下一刻**：`quotes()` 末尾有盘中新鲜度
+# 闸门（阈值 20 分钟），写死历史时间戳会让本文件在交易时段内整段被
+# 丢掉 → 只有周末/收盘后跑得绿（12-28 09:45 实测翻红）。
+_TS_NOW = int(time.time())
+_TS_OLD = _TS_NOW - 3600   # 专门用来验"陈旧行该被闸门丢掉"
 import marketlib as M
 
 _ok = 0
@@ -38,11 +43,11 @@ _PAYLOAD = {"data": {"total": 2, "diff": [
     # 上证：f2 358372→3583.72、f3 14→0.14、f24 -896→-8.96、f184 14→0.14
     {"f12": "000001", "f13": 1, "f14": "上证指数", "f2": 358372, "f3": 14,
      "f4": 509, "f6": 540369178834.8, "f24": -896, "f62": 763351808,
-     "f104": 1214, "f105": 1024, "f184": 14, "f124": 1798099917},
+     "f104": 1214, "f105": 1024, "f184": 14, "f124": _TS_NOW},
     # 恒指：push2 对 f62/f104/f105/f184 给 None，免费源给 0 → 必须归 None
     {"f12": "HSI", "f13": 100, "f14": "恒生指数", "f2": 2269741, "f3": 46,
      "f4": 10392, "f6": 93402677248, "f24": -745, "f62": 0,
-     "f104": 0, "f105": 0, "f184": 0, "f124": 1798099917},
+     "f104": 0, "f105": 0, "f184": 0, "f124": _TS_NOW},
 ]}}
 M._free_http_json = lambda url, timeout=15: (_seen.append(url), _PAYLOAD)[1]
 r = M._free_quote_rows(["1.000001", "100.HSI"])
@@ -64,15 +69,44 @@ for _k in M._FREE_QUOTE_HK_NULL:
 check(isinstance(_a.get("_ts"), str) and len(_a["_ts"]) == 14,
       f"没打上 _ts（f124 带回来了却没用）: {_a.get('_ts')!r}")
 
-# ---------- 3. 只认指数 + f12 后缀对不上不建键（防错位） ----------
+# ---------- 3. 只认指数/板块 + f12 后缀对不上不建键（防错位） ----------
+# 2026-12-28：`i:90.BKxxxx` 也能服务（实测与 push2 八项全同），故 90.* 现在算数；
+# 个股仍然没有免费形态（`i:1.600519` rc=102）。
 _seen.clear()
-r2 = M._free_quote_rows(["1.600519", "90.BK1036"])
-check(r2 == {} and not _seen, f"非指数不该发请求: {_seen}")
+r2 = M._free_quote_rows(["1.600519"])
+check(r2 == {} and not _seen, f"个股不该发请求: {_seen}")
+_seen.clear()
+M._free_http_json = lambda url, timeout=15: (_seen.append(url), {"data": {"diff": [
+    {"f12": "BK1036", "f13": 90, "f14": "半导体", "f2": 193162, "f3": -143,
+     "f6": 2.2e10, "f24": -2932, "f62": -1194594112, "f104": 18, "f105": 172,
+     "f184": -532, "f124": _TS_NOW}]}})[1]
+r2b = M._free_quote_rows(["90.BK1036"])
+check(_seen and "code=i:90.BK1036" in _seen[0],
+      f"板块没按 i: 前缀发请求: {_seen}")
+check("90.BK1036" in r2b and abs(r2b["90.BK1036"]["f2"] - 1931.62) < 1e-6
+      and abs(r2b["90.BK1036"]["f3"] - (-1.43)) < 1e-9
+      and r2b["90.BK1036"]["f62"] == -1194594112
+      and abs(r2b["90.BK1036"]["f184"] - (-5.32)) < 1e-9,
+      f"板块行字段没按同一套口径还原: {r2b}")
+check(isinstance(r2b["90.BK1036"].get("_ts"), str),
+      f"板块行没打 _ts（新鲜度闸门会当无戳放行）: {r2b}")
 _seen.clear()
 _bad = {"data": {"diff": [{"f12": "399006", "f2": 223804, "f3": 48}]}}
 M._free_http_json = lambda url, timeout=15: (_seen.append(url), _bad)[1]
 r3 = M._free_quote_rows(["1.000001"])
 check(r3 == {}, f"f12 对不上（要 000001 给了 399006）仍建了键 —— 会错位: {r3}")
+
+# ---------- 3b. 免费回来的行也要过盘中新鲜度闸门 ----------
+# 不是"顺便"：这条链的产物会直接进推送，站点抽风回一份一小时前的快照时
+# 必须丢掉、继续往下找源，而不是把旧点位当现价推给用户。
+_seen.clear()
+M._free_http_json = lambda url, timeout=15: (_seen.append(url), {"data": {"diff": [
+    {"f12": "BK1036", "f13": 90, "f14": "半导体", "f2": 193162, "f3": -143,
+     "f62": -1, "f184": -532, "f124": _TS_OLD}]}})[1]
+_rb = M._free_quote_rows(["90.BK1036"])
+check(_rb.get("90.BK1036", {}).get("_ts", "").startswith(
+        time.strftime("%Y%m%d%H", time.localtime(_TS_OLD))),
+      f"一小时前的行没带出旧 _ts（闸门拿不到依据）: {_rb}")
 
 # ---------- 4. 接线：quotes() 缺指数 → 免费顶上，且不再掉进腾讯/新浪 ----------
 _calls = []

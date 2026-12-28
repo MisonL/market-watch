@@ -6549,7 +6549,9 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
     # 09:17 与 09:22 两轮就记了 `firecrawl ok=11`（付费），而免费接口的指数
     # 快照与 push2 **逐位一致**（12-24 实测 6 条：f2/f3/f24/f62/f104/f105 全同）。
     # 这条与板块列表/成分股的"免费优先"是同一条口径：免费源是更省的取法。
-    # 只接管 **A 股指数**（1.000xxx / 0.399xxx）：
+    # 只接管 **A 股指数与板块**（1.000xxx / 0.399xxx / 90.BKxxxx）：
+    #   · 板块同样逐位一致（12-28 实测 90.BK1036/1037 八项全同），
+    #     每轮 21 个标的里有 12 个是 watch 板块 —— 这才是大头；
     #   · 港股走腾讯（那条链本来就是免费的，且 `alert` 对 HK 行的 `_src`
     #     有专门判据，别动）；
     #   · 个股没有免费形态（12-24 实测 `i:1.600519` rc=102；`s:600519` 回
@@ -6557,7 +6559,8 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
     # 失败就照旧往下走（免费只是更省，不是替掉一条能跑的链路）。
     if (a and not data_expired()
             and (os.environ.get("MW_FREE_SECTORS") or "1") != "0"):
-        _a_idx = [i for i in a if _is_index_secid(i) and not _is_hk(i)]
+        _a_idx = [i for i in a
+                  if _is_free_quote_secid(i) and not _is_hk(i)]
         if _a_idx:
             _fq0 = _free_quote_rows(_a_idx)
             _fq0 = _valid_quotes(_fq0) if _fq0 else None
@@ -6568,7 +6571,7 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                 _source_bump("em_free_quote", len(_fq0))
                 _daily_log_once(
                     "em_free_quote_first", "hit",
-                    f"A 股指数走免费接口 data.eastmoney.com（首选，"
+                    f"A 股指数与板块行情走免费接口 data.eastmoney.com（首选，"
                     f"{len(_fq0)}/{len(_a_idx)} 项）—— 不消耗 firecrawl/keenable")
                 a = [i for i in a if i not in out]
     if a:
@@ -6732,7 +6735,7 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
     # firecrawl/keenable；腾讯/新浪没有主力净额与涨跌家数，走它们会丢市场宽度，
     # 所以顺序是 免费 → 腾讯/新浪。
     if miss:
-        _idx_miss = [i for i in miss if _is_index_secid(i)]
+        _idx_miss = [i for i in miss if _is_free_quote_secid(i)]
         if _idx_miss and not data_expired():
             _fq = _free_quote_rows(_idx_miss)
             _fq = _valid_quotes(_fq) if _fq else None
@@ -6742,7 +6745,7 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                 out.update(_fq)
                 _source_bump("em_free_quote", len(_fq))
                 _daily_log_once("em_free_quote", "hit",
-                                f"指数行情走免费接口 data.eastmoney.com"
+                                f"指数/板块行情走免费接口 data.eastmoney.com"
                                 f"（{len(_fq)}/{len(_idx_miss)} 项）—— "
                                 f"不消耗 firecrawl/keenable")
                 miss = [i for i in miss if i not in out]
@@ -7490,8 +7493,23 @@ def _is_index_secid(i):
     return p in ("100", "124")
 
 
+# ⚠️ 2026-12-28：免费 `i:` 形态**也能服务板块**（90.BKxxxx），不只是指数。
+# `[实测]` 同一分钟内与 push2 逐字段对比（90.BK1036 / 90.BK1037）：
+#   f2 1932.0=1932.0、f3 -1.41=-1.41、f6 23384962665=23384962665、
+#   f24 -29.31=-29.31、f62 -1234508608=-1234508608、
+#   f104 23=23、f105 168=168、f184 -5.28=-5.28 —— **八项全同**。
+#   混批也行：`code=i:1.000001,i:90.BK1036,i:90.BK1037` → rc=0 回 3 行。
+#   而个股仍然没有免费形态（`90.BK1036` 不带 `i:` → rc=102；
+#   `i:1.600519` rc=102，见 `test_free_index_quotes` 第 3 节）。
+# 这条把 watch 板块（每轮 21 个标的里的 12 个）也搬到免费通道上。
+def _is_free_quote_secid(s):
+    """免费 `i:` 形态能服务的标的：指数 + 板块（90.*）。"""
+    _s = str(s)
+    return _is_index_secid(_s) or _s.startswith("90.")
+
+
 def _free_quote_rows(ids):
-    """免费接口取**指数**行情，返回 `{secid: row}`（未打 `_src`、已打 `_ts`）。
+    """免费接口取**指数/板块**行情，返回 `{secid: row}`（未打 `_src`、已打 `_ts`）。
 
     失败返回 `{}`，**不抛异常** —— 这只是"更省的一跳"，坏了要能静默退回
     腾讯/新浪。四条实测口径（2026-12-24）：
@@ -7502,7 +7520,7 @@ def _free_quote_rows(ids):
       · `f124` 带得回来 → `_inject_ts` 能打上 `_ts`，盘中新鲜度闸门照常生效。
     """
     out = {}
-    _sids = [str(x) for x in ids if _is_index_secid(x)]
+    _sids = [str(x) for x in ids if _is_free_quote_secid(x)]
     if not _sids:
         return out
     _code = ",".join("i:" + _s for _s in _sids)
