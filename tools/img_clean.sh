@@ -59,9 +59,25 @@ done
 echo "[clean] 删除 $N 个陈旧镜像"
 rm -f "$KEEP_FILE"
 
-# 构建缓存上限（LRU）。`[实测]` 这版 Docker 29.6 的参数名是 --max-used-space，
-# 老写法 --keep-storage 不存在；而 `--filter unused=true` 对本 driver 是空操作
-# （实测报 Total: 0B，什么都没收）。
-docker builder prune --max-used-space "${KEEP_GB}GB" -f >/dev/null 2>&1 || true
+# ---- 构建缓存回收 ----
+# `[实测]` 2026-12-28 三条都要记着，否则规则是假的：
+#   ① `--filter unused=true` 对本 driver 是空操作（Total: 0B）。
+#   ② `--max-used-space 16GB` 也**不兜上限**：缓存 19.27GB 超限时照样 Total: 0B
+#      —— 它只在"本来就可回收"的那部分里生效，别把它当硬上限用。
+#   ③ 真正可预期的是按闲置时长收：`--filter until=168h` 实测收走 1.057GB。
+# 所以：常态只收闲置 > IDLE_H 的（绝不碰刚建好的 deps/node/npm 链，缓存治理的
+# 意义就在复用这条链）；只有当缓存涨到硬上限 CEIL_GB 时，才退化成"收掉所有
+# 未引用"的紧急制动 —— 代价是下一次构建要重跑 npm（约 4 分钟），
+# 比把共享宿主机的盘写满划算。
+IDLE_H=${IDLE_H:-336}          # 14 天
+CEIL_GB=${CEIL_GB:-30}
+docker builder prune --filter "until=${IDLE_H}h" -f >/dev/null 2>&1 || true
+_used_gb=$(docker system df --format '{{.Type}}\t{{.Size}}' | awk -F'\t' '/^Build Cache/ {print $2}' \
+           | sed -E 's/[^0-9.]//g' | awk '{u=$1; if ($0 ~ /TB/) u=$1*1024; print int(u+0.5)}')
+if [ -n "${_used_gb:-}" ] && [ "${_used_gb}" -gt "$CEIL_GB" ]; then
+  echo "[clean] Build Cache ${_used_gb}GB > 上限 ${CEIL_GB}GB → 紧急回收全部未引用缓存" \
+       "（下一次构建会重跑 node/npm/pip 链，约 4 分钟）"
+  docker builder prune -f >/dev/null 2>&1 || true
+fi
 docker system df | sed -n '1p;5p'
 df -h / | tail -1

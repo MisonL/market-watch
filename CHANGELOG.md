@@ -246,8 +246,14 @@
   改成：deps 按 `sha256(requirements.txt + deps 段)` 打 tag
   （`market-watch:mw-deps-<hash>`）、**已存在即复用**，另给 `FORCE_DEPS=1` 逃生阀；
   清理脚本 `tools/img_clean.sh`（同样从宿主入仓，同一个手抄教训）必须保留全部
-  `mw-deps-*`——删掉它就毁掉整条下游缓存；缓存上限从 10GB 放宽到 16GB（要装得下
-  这条完整链）。`[实测]` 对照：同父层连建两次 sdk → **11 层 CACHED、0 层重跑**。
+  `mw-deps-*`——删掉它就毁掉整条下游缓存。
+  回收规则也按实测改过：`[实测]` `--max-used-space 16GB` 在缓存 19.27GB（已超限）时
+  仍然 **Total: 0B**、根本不兜上限，`--filter unused=true` 同样是空操作；只有
+  `--filter until=<闲置时长>` 真能收（实测收走 1.057GB）。所以常态只收闲置 >14 天的
+  （绝不碰刚建好的 deps/node/npm 链），另设 `CEIL_GB=30` 硬上限才退化成收全部未引用。
+  这条完整链）。
+  `[实测]` 对照：同父层连建两次 sdk → **11 层 CACHED、0 层重跑**；改一处源码后整条
+  构建 **13.1 秒**（修正前同样的改动是 3m12s）。
   守卫 `tests/test_dockerfile_cache_stability.py`（74 断言，23 组变异全红）——
   判据一律按**指令/命令行**解析、不按字符串：注释里原样写着
   `COPY --from=appimg /app /app`、`--target deps`、`--max-used-space`，用 `in`

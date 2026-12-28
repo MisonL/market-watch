@@ -97,7 +97,8 @@ bash tools/build_images.sh <YYYYMMDD>.N ~/mw-build-<批次>.log   # 成功会打
 #    `mw-deps-*`。`[实测]` 对照：同父层连建两次 sdk → 11 层 CACHED、0 层重跑。
 #    宿主侧 `~/mw-img-clean.sh` 已改成薄壳，真身在 `tools/img_clean.sh`：保留
 #    CUR / rollback-* / 最新 2 个 mw-sdk-* / 最新 2 个 mw-2* / **全部 mw-deps-***，
-#    并把 Build Cache 按 LRU 收到 16GB（要装得下这条完整依赖链）。
+#    并把 Build Cache 按**闲置时长**回收（`--filter until=336h`；实测 `--max-used-space`
+#    不兜上限、`--filter unused=true` 是空操作），只在涨过 CEIL_GB=30 时才收全部未引用。
 # 4) 换 tag 并重建容器（compose 只认 compose.override.yaml 里的 image 行）
 #    ⚠️ 2026-12-22：这一段已经有脚本版 —— `tools/safe_redeploy.sh`（拷到宿主
 #    `/home/qdm/safe_redeploy.sh` 后用）。它把下面 4)~5) 全包住，并且强制执行

@@ -239,10 +239,15 @@ check(re.search(r"grep '\^market-watch:mw-deps-'", CLEAN),
 # 用整文 in 判断会让"把 prune 换成 true"这种缺陷漏网（变异验证实测）。
 _prune = [l for l in CLEAN.splitlines()
           if not l.strip().startswith("#") and "docker builder prune" in l]
-check(len(_prune) == 1,
-      f"`docker builder prune` 命令行有 {len(_prune)} 条（应为 1 条）")
-check(_prune and "--max-used-space" in _prune[0] and "GB" in _prune[0],
-      "prune 命令没带大小上限（默认只有 60 天时长策略，实测堆到 66GB/磁盘 82%）")
+check(any("--filter" in l and "until=" in l for l in _prune),
+      "prune 没按闲置时长收 —— 实测 `--max-used-space` 不兜上限（缓存超限时 "
+      "Total: 0B），`--filter unused=true` 也是空操作，只有 until 真能收")
+check("--max-used-space" not in "\n".join(_prune),
+      "还在用 `--max-used-space` 当硬上限（实测不生效，会让人以为有兜底）")
+check("CEIL_GB" in CLEAN and "docker builder prune -f" in CLEAN,
+      "缺硬上限紧急制动（缓存涨回几十 GB 时得有个刹车）")
+check(not _prune or "unused=true" not in "\n".join(_prune),
+      "用了 `--filter unused=true`（实测对本 driver 是空操作，收不到东西）")
 check("unused=true" not in CLEAN.split("docker builder prune")[-1].splitlines()[0],
       "prune 用了 `--filter unused=true`（实测对本 driver 是空操作，收不到东西）")
 _rc2 = subprocess.run(["bash", "-n", os.path.join(_ROOT, "tools", "img_clean.sh")],
