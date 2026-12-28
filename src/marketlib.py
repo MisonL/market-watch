@@ -6543,6 +6543,34 @@ def quotes(ids, fields="f2,f3,f6,f12,f14,f24,f62,f104,f105,f184",
                     f"基点不同，见 _codes_for_host），本轮该源未成功", "FEED")
         return got
 
+    # ── 免费优先：A 股指数先问 data.eastmoney.com（2026-12-28）────────
+    # 为什么从"兜底"提前到"首选"：`[实测]` 12-28 早盘（12-19 的出口封锁还没解，
+    # push2 直连全灭）每轮 4 个 A 股指数都要经 `cj` 掉进 firecrawl 兜底 ——
+    # 09:17 与 09:22 两轮就记了 `firecrawl ok=11`（付费），而免费接口的指数
+    # 快照与 push2 **逐位一致**（12-24 实测 6 条：f2/f3/f24/f62/f104/f105 全同）。
+    # 这条与板块列表/成分股的"免费优先"是同一条口径：免费源是更省的取法。
+    # 只接管 **A 股指数**（1.000xxx / 0.399xxx）：
+    #   · 港股走腾讯（那条链本来就是免费的，且 `alert` 对 HK 行的 `_src`
+    #     有专门判据，别动）；
+    #   · 个股没有免费形态（12-24 实测 `i:1.600519` rc=102；`s:600519` 回
+    #     11313 行期权垃圾）。
+    # 失败就照旧往下走（免费只是更省，不是替掉一条能跑的链路）。
+    if (a and not data_expired()
+            and (os.environ.get("MW_FREE_SECTORS") or "1") != "0"):
+        _a_idx = [i for i in a if _is_index_secid(i) and not _is_hk(i)]
+        if _a_idx:
+            _fq0 = _free_quote_rows(_a_idx)
+            _fq0 = _valid_quotes(_fq0) if _fq0 else None
+            if _fq0:
+                for _x0 in _fq0.values():
+                    _x0["_src"] = "em_free"
+                out.update(_fq0)
+                _source_bump("em_free_quote", len(_fq0))
+                _daily_log_once(
+                    "em_free_quote_first", "hit",
+                    f"A 股指数走免费接口 data.eastmoney.com（首选，"
+                    f"{len(_fq0)}/{len(_a_idx)} 项）—— 不消耗 firecrawl/keenable")
+                a = [i for i in a if i not in out]
     if a:
         # ⚠️ 2026-11-21（P1）：`_try_hosts` 内部也有闸，但这里再判一次是
         # 为了**不打无谓的日志**（否则每台主机都记一条"预算耗尽"）。

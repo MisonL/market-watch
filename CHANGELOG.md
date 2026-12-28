@@ -5,6 +5,21 @@
 ## [Unreleased]
 ### Fixed
 
+- **A 股指数行情改「免费优先」**（2026-12-28，`.34`）。`quotes()` 现在先问
+  `data.eastmoney.com` 的 `i:<secid>` 快照，取不到才走主机 / firecrawl / keenable。
+  `[实测]` 12-28 早盘（12-19 的出口封锁仍未解，push2 直连全灭）：每轮 4 个 A 股
+  指数都要经 `cj` 掉进 firecrawl 兜底，09:17 与 09:22 两轮就记了 `firecrawl ok=11`
+  （付费）；而免费接口的指数快照与 push2 **逐位一致**（12-24 实测六条：
+  f2/f3/f24/f62/f104/f105 全同）—— 每 5 分钟付一次费换一份免费就能拿到的数。
+  只接管 A 股指数：港股仍走腾讯（那条链本来就免费，且 `alert` 对 HK 行的 `_src`
+  有专门判据）；个股没有免费形态（`i:1.600519` rc=102）。失败/坏值（f2<=0）
+  照旧退回主机路径；`MW_FREE_SECTORS=0` 一键关掉。
+  守卫 `tests/test_free_quote_first.py`（19 断言）；变异 8 组中 7 组变红，
+  1 组是等价变异（`_a_idx=list(a)`：`_free_quote_rows` 内部已按 `_is_index_secid`
+  过滤，板块代码进不了 URL）。顺带把 `test_tun_adaptation`、`test_data_budget`
+  的免费路径桩空（它们测的是主机/备用源那条路的发包数，实测不桩会真发 curl）。
+
+
 - **免费首选接口加上传输层失败冷却（`em_free_cool.json`）**（2026-12-27，`.33`）。
   `data.eastmoney.com` 现在是板块列表主扫 / 成分股 / 指数兜底三条链的首选，
   而它走 `_free_http_json` 这条**独立直连**（刻意不进 `cj()`，否则免费源一失败

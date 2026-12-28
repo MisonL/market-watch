@@ -465,7 +465,11 @@ import marketlib as _M8
 # 后续用例看到 cj 是假的、发包数恒为 0，报"闸门把正常重试也拦了"的假 ❌。
 # 这类"stub 套 stub"的测试污染极难从现象反推，只能靠纪律：快照与替换分离。
 _save8 = {"cj": _M8.cj, "hk": _M8._hk_quotes_via_tencent,
-          "log": _M8.log, "dlo": _M8._daily_log_once}
+          "log": _M8.log, "dlo": _M8._daily_log_once,
+          # ⚠️ 2026-12-28：A 股指数现在免费优先（`quotes()` 先问
+          # data.eastmoney.com）—— 本文件的用例数的是「主机/备用源发了几个包」，
+          # 不桩空免费那条就会真发 curl（实测这一项从 2s 涨到 39s）。
+          "free": _M8._free_quote_rows}
 import feeds as _fd8
 _save8["backup"] = _fd8.backup_quotes
 
@@ -478,6 +482,7 @@ def _stub8():
         _c.__setitem__("hk", _c["hk"] + 1), {})[1]
     _M8.log = lambda m, lv=None: None
     _M8._daily_log_once = lambda *a, **k: None
+    _M8._free_quote_rows = lambda ids: {}
     _fd8.backup_quotes = lambda codes: (
         _c.__setitem__("backup", _c["backup"] + 1), {})[1]
     return _c
@@ -488,6 +493,7 @@ def _unstub8():
     _M8._hk_quotes_via_tencent = _save8["hk"]
     _M8.log = _save8["log"]
     _M8._daily_log_once = _save8["dlo"]
+    _M8._free_quote_rows = _save8["free"]
     _fd8.backup_quotes = _save8["backup"]
     _M8.set_data_deadline(None)
 

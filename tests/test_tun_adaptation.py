@@ -70,6 +70,12 @@ _orig_le = M._ordered_real_em_hosts
 try:
     M._ordered_em_hosts = lambda: [HTTPS1, HTTPS2, HTTP1]
     M.data_expired = lambda: False
+    # ⚠️ 2026-12-28：A 股指数现在**免费优先**（`quotes()` 先问
+    # data.eastmoney.com），本段要测的是「HTTPS 全 SITE_DOWN 时明文 HTTP
+    # 候选仍取得到」那条主机路径 —— 所以把免费那条桩空，否则 `_src` 会
+    # 是 `em_free`、取不到数也不经过 HTTP1，本段就测不到它要测的东西。
+    _tun_saved_free = M._free_quote_rows
+    M._free_quote_rows = lambda ids: {}
 
     def _fake_fetch(host, codes, fields):
         if host.startswith("https://"):
@@ -83,6 +89,13 @@ try:
     check(all(_out[c].get("_src", "").endswith("_http")
               for c in ("1.000001", "1.000300")),
           "数据来源没标成明文 HTTP 主机（_src 错了，事后无法回放）")
+    # 免费优先那条单独一句：开着免费源时 A 股指数**不该**再走主机
+    M._free_quote_rows = lambda ids: {i: {"f2": 3500.0, "f3": 1.0, "f12": i[-6:]}
+                                      for i in ids}
+    _out_f = M.quotes(["1.000001", "1.000300"], allow_backup=False)
+    check(all(_out_f[c].get("_src") == "em_free" for c in ("1.000001", "1.000300")),
+          f"A 股指数没走免费优先（应是 em_free）: {_out_f}")
+    M._free_quote_rows = _tun_saved_free
 
     # -----------------------------------------------------------------------
     # 3. _fallback_get：兜底成功必须清零站点连击，否则直连失败会把兜底关掉
