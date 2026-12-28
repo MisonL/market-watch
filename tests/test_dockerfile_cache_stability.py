@@ -81,7 +81,9 @@ def _find(frag):
     raise AssertionError(f"Dockerfile.ai 里没有包含 {frag!r} 的指令")
 
 
-_copy_i = [i for i, x in enumerate(DA_I) if x.strip().startswith("COPY --from=appimg /app /app")]
+# 允许中间夹 flag（`COPY --chown=mw:mw --from=appimg /app /app` 也算落地那条）
+_copy_i = [i for i, x in enumerate(DA_I)
+           if re.match(r"^COPY\b", x.strip()) and "--from=appimg /app /app" in x]
 check(len(_copy_i) == 1,
       f"`COPY --from=appimg /app /app` 指令有 {len(_copy_i)} 条（应恰好 1 条，"
       "重复=源码被拷两次，位置判据也会失真）")
@@ -148,6 +150,31 @@ for _n, _frag in _heavy.items():
           "正是这次要治的根因")
 check(_pos_copy < _find("RUN claude --version"),
       "应用代码落地必须在版本自检 RUN 之前，否则自检等于没验最终镜像")
+# ---------- 4b. /app 之外的产物必须单独落地（首版 .39 实测漏了 entrypoint） ----------
+_app_sec = D.split("FROM deps AS app", 1)[1]
+_ai_text = "\n".join(DA_I)
+_outside = []
+for _x in _instrs(_app_sec):
+    if not _x.strip().startswith("COPY "):
+        continue
+    _parts = [w for w in _x.split() if not w.startswith("--")]
+    if len(_parts) < 3:
+        continue
+    for _dst in _parts[2:]:
+        if _dst.startswith("/"):          # 绝对目标 = /app 之外
+            _outside.append(_dst)
+check("/usr/local/bin/entrypoint.sh" in _outside,
+      f"app stage 的非 /app 产物清单异常（{_outside}）—— 判据前提变了")
+for _dst in _outside:
+    check(_dst in _ai_text,
+          f"应用镜像里 `{_dst}` 不在 /app 下，Dockerfile.ai 没单独拷它 —— "
+          "AI 镜像会缺这个文件（实测首版就是 entrypoint.sh 丢了、容器起不来）")
+check(any(x.strip().startswith("COPY --chown=mw:mw --from=appimg /app /app")
+          for x in DA_I),
+      "落地 /app 没带 `--chown=mw:mw` —— 合并拷贝不改目录属主，运行用户写不了 state/logs")
+check("chown -R mw:mw /app" in _deps_sec,
+      "deps 段没有 `chown -R mw:mw /app` —— /app 会以 root 属主传给下游（WORKDIR 是 root 建的）")
+
 check(DA_I[-1].strip().startswith("USER mw")
       and _find("RUN claude --version") == len(DA_I) - 2,
       "最后一条 RUN 不再是版本自检（自检必须排在所有落地之后，才等于验最终镜像）")

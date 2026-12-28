@@ -88,10 +88,16 @@ RUN pip install --no-cache-dir uv \
  && chmod -R a+rX /app/agent \
  && chmod 600 /app/agent/uv.lock
 # ---- 应用代码最后落地（缓存治理的关键位置，别上移）----
-# `COPY --from` 保留源镜像里的属主与权限（app 层已 chown 成 mw:10001、entrypoint
-# 显式 755），所以这里不需要再 chown。`/app` 是**合并**拷贝：本层已建好的
-# `/app/agent`（含 .venv）不会被 appimg 里没有该目录而清掉。
-COPY --from=appimg /app /app
+# ⚠️ 两处必须显式，都是 `[实测]` 首版 .39 踩出来的（探针逐项对比 .38/.39 抓到）：
+#   ① `docker/entrypoint.sh` 落在 **/usr/local/bin**，不在 /app 里 —— 只拷 /app
+#      会让镜像里没有入口脚本，而 deps 继承下来的 ENTRYPOINT 正指向它，
+#      容器直接起不来（executable not found）。所以凡是不在 /app 下的产物，
+#      这里都得单独拷一条（守卫 test_dockerfile_cache_stability 会比对两份
+#      Dockerfile 的 COPY 目标清单，漏一条就变红）。
+#   ② `/app` 用 `--chown=mw:mw`：合并拷贝只改**内容**的属主，不新建层做 chown，
+#      目录本身的属主靠 deps 阶段那份 `chown -R mw:mw /app` 保证。
+COPY --from=appimg /usr/local/bin/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chown=mw:mw --from=appimg /app /app
 
 RUN claude --version && firecrawl --version && keenable --version \
  && python3 -c "import claude_agent_sdk as s; print('bridge-sdk', s.__version__)" \

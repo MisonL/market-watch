@@ -39,6 +39,15 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+# 数据目录（state/ 与 logs/ 运行时挂卷）+ 把 /app 的属主定成 mw。
+# ⚠️ 2026-12-28：这一步必须在 deps 里做，而不是留在 app/AI 层的末尾 ——
+# `WORKDIR /app` 是以 root 建的目录，`COPY --from=` 的**合并**拷贝不会去改
+# 已存在的目标目录属主；属主留在 deps，下游 `COPY --chown=mw:mw` 落地时
+# 就不再需要补一层 `chown -R /app`（那层会把 278MB 的 /app 重记一遍，
+# 正好抵消这次缓存治理的意义）。
+RUN mkdir -p /app/state /app/logs /app/conf \
+ && chown -R mw:mw /app
+
 # ⚠️ 时区**默认就设成北京时间**：这是最容易漏、后果最静默的一项。
 # 设成 UTC 时程序能启动、能跑，只是所有时段判断偏 8 小时（盘中不推、半夜推）。
 ENV TZ=Asia/Shanghai \
@@ -99,9 +108,9 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 # `+x` 只在原有 r 位上叠加 x，不会补 r —— 所以显式写 755。
 RUN chmod 755 /usr/local/bin/entrypoint.sh
 
-# 数据目录：state/ 与 logs/ 挂卷，logs 便于 `docker logs` 之外再留档
-RUN mkdir -p /app/state /app/logs /app/conf \
- && chown -R mw:mw /app
+# src/tools/conf 是以 root COPY 进来的，这里统一交还给运行用户（app 镜像自己
+# 的链；deps 里那份只覆盖空目录，管不到这些文件）。
+RUN chown -R mw:mw /app
 
 
 USER mw
