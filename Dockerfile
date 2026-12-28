@@ -9,13 +9,18 @@
 # 测试通过的行为在生产大概率也一致。
 #
 # 体积代价约 +40MB，换取"和 CI 同构"，值得。
+# ⚠️ 2026-12-28（构建缓存治理）：本文件分 `deps`（公共层）与 `app`（源码层）两个
+# stage。`Dockerfile.ai` 不再 `FROM 应用镜像`，而是 `FROM ${DEPS}` 并把应用代码
+# 在所有重层之后 `COPY --from=appimg` 落地 —— 改了 src 不再让 npm/pip 那几个 GB
+# 重缓存。构建顺序见 `tools/build_images.sh`，判据见
+# `tests/test_dockerfile_cache_stability.py`。
 # ⚠️ 2026-12-19（供应链/可重复构建）：基础镜像**钉到 digest**（原先只钉 tag）。
 # tag 是可变引用，同一条 FROM 今天和明天可能拉到不同内容 ——「构建一次、
 # 产物不可变」就少一块。digest 取自本机已验证过的镜像（与它 image id 一致）：
 #   docker image inspect python:3.12-slim-bookworm --format '{{json .RepoDigests}}'
 # 升级基础镜像时：docker pull 后重新取 digest 替换本行，并走一遍构建 + 自检；
 # 别只改 tag（那等于把「当前 tag 指向什么」这个外部状态又放回构建里）。
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS deps
 
 # 时区数据：调度器会校验 TZ=Asia/Shanghai，缺 tzdata 时无法正确定位
 RUN apt-get update \
@@ -33,6 +38,44 @@ WORKDIR /app
 # 先只拷依赖清单，让依赖层可缓存（改代码不必重装依赖）
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+
+# ⚠️ 时区**默认就设成北京时间**：这是最容易漏、后果最静默的一项。
+# 设成 UTC 时程序能启动、能跑，只是所有时段判断偏 8 小时（盘中不推、半夜推）。
+ENV TZ=Asia/Shanghai \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MW_DIR=/app \
+    MW_CONTAINER=1
+
+# ⚠️ `MW_DIR=/app` 是必须的，不是顺手加的。
+# `src/paths.py` 的运行根默认是 `~/.market-watch`，容器里 HOME=/home/mw，
+# 于是它会去找 `/home/mw/.market-watch/state/...` —— 而我们挂在 /app。
+# `[实测]` 不加这句时自检报：
+#     ❌ 历史推送回放失败: FileNotFoundError:
+#        '/home/mw/.market-watch/state/history/pushes.jsonl'
+#     ❌ [Errno 2] '/home/mw/.market-watch/conf/config.json'
+# 表现是"容器能起来、webui 能开、但每一轮都失败"—— 最难查的形态。
+# `MW_DIR` 是本项目官方的沙箱/重定向入口（paths.py 的"铁律"），
+# 用它而不是改代码，生产与容器的路径逻辑就完全同构。
+
+# 暴露 webui 端口（仅容器内部使用时可不映射）
+EXPOSE 8787
+
+# 健康检查**只在 docker-compose.yml 里定义**（2026-12-15）：原先 Dockerfile 与
+# compose 各有一份探针定义，改镜像那份不生效 —— 不再放第二份。
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["python3", "-B", "src/scheduler.py"]
+
+# ---- 以下为每次部署都会变的源码层 ----
+# `FROM deps`：deps 只随 requirements.txt / 基础 digest 变，多次部署之间是**同一份
+# 镜像内容**（BuildKit 认内容不认 tag），所以下面这些 COPY 及其后不会把 deps 层拖着重做。
+FROM deps AS app
+
+# ⚠️ 2026-12-28（构建缓存治理）：`ENV/EXPOSE/ENTRYPOINT/CMD` 全部留在 `deps`，
+# 让 `app` 与 `Dockerfile.ai` 的产物镜像**同源** —— 否则改启动命令要改两处，
+# 漏一处就是"app 能起、AI 镜像起不来"。判据见
+# `tests/test_dockerfile_cache_stability.py`。
+
 
 COPY src/ ./src/
 # ⚠️ tools/ 必须进镜像：调度表的 warm 任务跑 tools/warm_members.py，而
@@ -60,24 +103,6 @@ RUN chmod 755 /usr/local/bin/entrypoint.sh
 RUN mkdir -p /app/state /app/logs /app/conf \
  && chown -R mw:mw /app
 
-# ⚠️ 时区**默认就设成北京时间**：这是最容易漏、后果最静默的一项。
-# 设成 UTC 时程序能启动、能跑，只是所有时段判断偏 8 小时（盘中不推、半夜推）。
-ENV TZ=Asia/Shanghai \
-    PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    MW_DIR=/app \
-    MW_CONTAINER=1
-
-# ⚠️ `MW_DIR=/app` 是必须的，不是顺手加的。
-# `src/paths.py` 的运行根默认是 `~/.market-watch`，容器里 HOME=/home/mw，
-# 于是它会去找 `/home/mw/.market-watch/state/...` —— 而我们挂在 /app。
-# `[实测]` 不加这句时自检报：
-#     ❌ 历史推送回放失败: FileNotFoundError:
-#        '/home/mw/.market-watch/state/history/pushes.jsonl'
-#     ❌ [Errno 2] '/home/mw/.market-watch/conf/config.json'
-# 表现是"容器能起来、webui 能开、但每一轮都失败"—— 最难查的形态。
-# `MW_DIR` 是本项目官方的沙箱/重定向入口（paths.py 的"铁律"），
-# 用它而不是改代码，生产与容器的路径逻辑就完全同构。
 
 USER mw
 
@@ -91,8 +116,3 @@ USER mw
 # 镜像里已经改成带令牌的探针，运行中的容器却仍按 compose 的旧定义跑，
 # 结果面板 401/200/302 全对、容器恒 unhealthy。一份真值源比方便重要。
 
-# 暴露 webui 端口（仅容器内部使用时可不映射）
-EXPOSE 8787
-
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-CMD ["python3", "-B", "src/scheduler.py"]

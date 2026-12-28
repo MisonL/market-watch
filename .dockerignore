@@ -19,6 +19,8 @@ logs/
 agent/state/
 agent/logs/
 __pycache__/
+# 构建脚本自身不进运行镜像（2026-12-28，tools/ 会 COPY 进镜像）
+tools/build_images.sh
 *.pyc
 *.pyo
 

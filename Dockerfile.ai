@@ -2,6 +2,14 @@
 # 叠加在发布镜像之上；凭据不打进镜像（运行时只读挂载，见 compose.override.yaml）。
 # 分步 RUN 便于定位失败层与利用缓存。
 #
+# ⚠️ 2026-12-28（构建缓存治理）：本层原先 `FROM 应用镜像`，于是**每次改了 src**
+# 都会把下面 `npm i -g claude-code`（642.6MB）、node、keenable、pip、`uv sync`
+# 全部重跑并重新缓存 —— `[实测]` 45 次构建后 Build Cache 66.39GB（其中本项目
+# 47GB），磁盘 82%。现在改成 `FROM ${DEPS}`（只随 requirements/基础 digest 变），
+# 应用代码在所有重层之后用 `COPY --from=appimg /app /app` **最后落地**，
+# 于是 src 变化只失效这一层与后面的版本自检层。
+# 顺序是判据，不是风格：`tests/test_dockerfile_cache_stability.py` 钉着它。
+#
 # 构建上下文 = 仓库根（agent/ 已随本仓库分发，2026-12-10 并入）：
 # 需要的 agent 源码（pyproject.toml / uv.lock / run.py / CLAUDE.md /
 # memory.example.md / src/）白名单见 `Dockerfile.ai.dockerignore`
@@ -17,8 +25,13 @@
 # 「漏传就失败」的保护降级成静默用错基座。哨兵两头都不丢：
 # 漏传时报 `pull access denied for __must-pass-build-arg-base__`，
 # 错误文本本身就是修复指引。
+# ⚠️ DEPS 同样必填（与 BASE 同样的哨兵理由）：漏传就 `pull access denied`，
+# 而不是静默用某个旧依赖镜像做出"新 src + 旧 AI 层"的混血产物。
+ARG DEPS=__must-pass-build-arg-deps__
 ARG BASE=__must-pass-build-arg-base__
-FROM ${BASE}
+# 应用代码只作为**被拷贝的来源**参与（不作父层），这样父层链与 src 无关。
+FROM ${BASE} AS appimg
+FROM ${DEPS}
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -74,6 +87,12 @@ RUN pip install --no-cache-dir uv \
  && chown -R mw:mw /app/agent \
  && chmod -R a+rX /app/agent \
  && chmod 600 /app/agent/uv.lock
+# ---- 应用代码最后落地（缓存治理的关键位置，别上移）----
+# `COPY --from` 保留源镜像里的属主与权限（app 层已 chown 成 mw:10001、entrypoint
+# 显式 755），所以这里不需要再 chown。`/app` 是**合并**拷贝：本层已建好的
+# `/app/agent`（含 .venv）不会被 appimg 里没有该目录而清掉。
+COPY --from=appimg /app /app
+
 RUN claude --version && firecrawl --version && keenable --version \
  && python3 -c "import claude_agent_sdk as s; print('bridge-sdk', s.__version__)" \
  && /app/agent/.venv/bin/python -c "import claude_agent_sdk as s; print('agent-sdk', s.__version__)"

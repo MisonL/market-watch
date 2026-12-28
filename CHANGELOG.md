@@ -223,6 +223,26 @@
 
 ### Changed
 
+- **构建链拆成 deps/app/sdk，止住「改一行代码重缓存 2~3GB」**（2026-12-28，`.39`）。
+  `[实测]` `docker system df`：Build Cache 953 条 **66.39GB**（本项目 614 条 47.0GB），
+  其中 `npm i -g claude-code`（642.6MB/份）留了 32 份、pip 层（256.3MB/份）44 份，
+  `COPY src/` 出现 45 次 = 45 条互不复用的构建链；磁盘 197G 用到 82%（只剩 36G）。
+  根因是 `Dockerfile.ai` 原先 `FROM 应用镜像`：应用镜像每次部署因 `COPY src/` 换
+  image id → 下面 apt/node/npm/keenable/pip/uv **全部**重跑重缓存，而 BuildKit 默认
+  GC 只有「保留 60 天」的时长策略、没有大小上限。
+  改法：`Dockerfile` 拆 `AS deps`（基础 digest + apt + 用户 + `pip install -r` +
+  `ENV/EXPOSE/ENTRYPOINT/CMD`，全部留在一处避免两个产物漂移）与 `AS app`（源码层）；
+  `Dockerfile.ai` 改成 `FROM ${DEPS}` + 新增必填哨兵 `ARG DEPS=__must-pass-build-arg-deps__`，
+  应用代码在所有重层之后 `COPY --from=appimg /app /app` 落地。
+  构建顺序入仓成 `tools/build_images.sh`（以前只在宿主 `~/bNN.sh` 靠 sed 手抄，
+  12-20 的清理钩子就是这样被漏掉过），宿主脚本退化成调用它。
+  已执行一次性回收：`docker builder prune --max-used-space 10GB -f` → **48.08GB**，
+  磁盘 82% → 58%（剩 81G）；并把同一条 prune 加进 `~/mw-img-clean.sh`（每次构建后
+  LRU 收敛到 10GB）。守卫 `tests/test_dockerfile_cache_stability.py`（60 断言，
+  17 组变异全红）—— 判据按**指令**解析，不按字符串：注释里原样写着
+  `COPY --from=appimg /app /app` 和 `--target deps`，用 `in` 判断会漏网（实测）。
+
+
 - **取消计划：截止日提醒停用，`[计划窗口]` 判据改成三态**（2026-12-28，`.38`）。
   用户决定「取消计划」。旧判据是「`deadline_dates` 为空 → ❌ 置红」—— 清空后
   会**每天报红并推群**（把用户的选择当故障）。改成读**原始 sectors.json** 的四态

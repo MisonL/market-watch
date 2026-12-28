@@ -137,11 +137,18 @@ docker compose exec market-watch python3 src/selfcheck.py
 
 1. **claude CLI + SDK**：基础镜像默认**不含** node/CLI/SDK。仓库提供
    `Dockerfile.ai`（AI 层：node 22 + claude CLI + firecrawl-cli + keenable +
-   claude-agent-sdk + 预构建 agent venv），以基础镜像为 BASE 构建：
+   claude-agent-sdk + 预构建 agent venv）。它**不**以应用镜像为父层 —— 那样每次
+   改源码都会把 npm/pip 那几个 GB 的层重缓存一遍；父层是只随 `requirements.txt`
+   变的 `deps`，应用代码在最后一步 `COPY --from=appimg` 落地。三条命令照抄：
 
    ```bash
-   docker build -f Dockerfile.ai --build-arg BASE=<基础镜像 tag> -t <tag> .
+   docker build --target deps -t market-watch:mw-<V>-deps .
+   docker build --target app  -t market-watch:mw-<V>      .
+   docker build -f Dockerfile.ai --build-arg DEPS=market-watch:mw-<V>-deps \
+     --build-arg BASE=market-watch:mw-<V> -t market-watch:mw-sdk-<V> .
    ```
+
+   生产上直接用 `bash tools/build_images.sh <V> <日志>`（顺序入仓，别再手抄）。
 
    构建上下文 = 仓库根；`agent/` 已随本仓库分发（subtree 保留原历史），
    上下文白名单见 `Dockerfile.ai.dockerignore`（只有 agent 源码进上下文，

@@ -75,13 +75,21 @@ rsync -az --exclude '.git/' --exclude 'state/' --exclude 'logs/' \
   --exclude 'agent/.venv/' --exclude 'agent/memory.md' \
   --exclude 'conf/config.json' --exclude 'conf/plan.md' \
   ~/.market-watch/ 172.16.81.4:/home/qdm/mw-build-<sha>/
-# 3) 在 81.4 上分两层构建（Dockerfile.ai 的 pip/npm 需要代理 build-arg）
+# 3) 在 81.4 上构建 —— 顺序已经入仓，别再手抄 bNN.sh
 cd ~/mw-build-<sha>
-docker build -t market-watch:mw-<YYYYMMDD>.N .
-docker build -t market-watch:mw-sdk-<YYYYMMDD>.N -f Dockerfile.ai \
-  --build-arg BASE=market-watch:mw-<YYYYMMDD>.N \
-  --build-arg HTTP_PROXY=http://10.0.90.200:7890 \
-  --build-arg HTTPS_PROXY=http://10.0.90.200:7890 .
+bash tools/build_images.sh <YYYYMMDD>.N ~/mw-build-<批次>.log   # 成功会打 AI-BUILD-OK
+#    它按 deps → app → sdk 三条命令走（Dockerfile.ai 的 pip/npm 需要代理 build-arg）：
+#      docker build --target deps -t market-watch:mw-<V>-deps .
+#      docker build --target app  -t market-watch:mw-<V>      .
+#      docker build -f Dockerfile.ai --build-arg DEPS=... --build-arg BASE=... \
+#          -t market-watch:mw-sdk-<V> .
+#    ⚠️ 2026-12-28（构建缓存治理）：以前 `Dockerfile.ai` 是 `FROM 应用镜像`，于是
+#    **每次改了 src** 都把 node/npm(claude-code 642.6MB)/keenable/pip/uv 全链路
+#    重跑重缓存一遍 —— 45 次构建后 `docker system df` 报 Build Cache 66.39GB
+#    （本项目 47GB）、磁盘 82%。现在 AI 层的父镜像是**只随 requirements.txt 变**的
+#    deps，源码在末尾用 `COPY --from=appimg /app /app` 落地，改代码只失效最后两三层。
+#    顺序是判据：`tests/test_dockerfile_cache_stability.py`（60 断言，17 组变异全红）。
+#    宿主侧 `~/mw-img-clean.sh` 每次构建成功后还会把 Build Cache 收到 10GB 上限。
 # 4) 换 tag 并重建容器（compose 只认 compose.override.yaml 里的 image 行）
 #    ⚠️ 2026-12-22：这一段已经有脚本版 —— `tools/safe_redeploy.sh`（拷到宿主
 #    `/home/qdm/safe_redeploy.sh` 后用）。它把下面 4)~5) 全包住，并且强制执行
