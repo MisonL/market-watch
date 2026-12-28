@@ -1403,9 +1403,57 @@ def ai_extract_usage(raw):
             _c = _j.get("total_cost_usd")
             if isinstance(_c, (int, float)) and not isinstance(_c, bool):
                 out["total_cost_usd"] = float(_c)
+            _sid = _j.get("session_id")
+            if isinstance(_sid, str) and _sid:
+                out["session_id"] = _sid
     except Exception:
         return out
     return out
+
+
+# 会话累计成本的"上次读数"（2026-12-28）。
+# `ResultMessage.total_cost_usd` 是**会话累计**而不是单次成本 ——
+# `[实测]` 同会话连续两次：call1 in=37370/out=53/cache读=1088 → cost $0.3775，
+# call2 in=85/out=3/cache读=38400 → cost **$0.4169**（= 上次 + 本次的增量）。
+# 直接按轮求和会把会话累计重复相加（一天下来虚高好几倍），所以每次取
+# 「本次 - 上次」，跨会话（新的一天/会话重置）则本次即增量。
+# token 三项（in/out/cache读）是**单次**读数，不用差分。
+_AI_COST_SEEN_FILE = p_cache("ai_cost_seen.json")
+
+
+def ai_cost_delta(session_id, total):
+    """把会话累计成本差异成**本次调用**的成本；读不到上次读数时返回 total。
+
+    增量落盘 `ai_cost_seen.json = {"session": ..., "total": ...}`。
+    会话变了（跨日/重置）、或累计值比上次小（上游重置/统计重启）→
+    本次即增量，避免算出负数。写盘失败只退化成"每次都当增量"，不影响主流程。
+    """
+    try:
+        _t = float(total)
+    except (TypeError, ValueError):
+        return 0.0
+    _sid = str(session_id or "")
+    _out = [_t]
+
+    def _mut(d):
+        _prev = d.get("total") if isinstance(d, dict) else None
+        _psid = str((d.get("session") if isinstance(d, dict) else "") or "")
+        if _psid and _sid and _psid == _sid and isinstance(_prev, (int, float)):
+            _delta = _t - float(_prev)
+            if _delta < 0:
+                _delta = _t          # 上游重置/归档：当作本次全部
+        else:
+            _delta = _t              # 新会话：累计值就是本次的
+        d["session"] = _sid
+        d["total"] = _t
+        _out[0] = _delta
+        return d
+
+    try:
+        _locked_update(_AI_COST_SEEN_FILE, _mut)
+    except Exception:
+        pass
+    return _out[0]
 
 
 def ai_usage_totals(u):

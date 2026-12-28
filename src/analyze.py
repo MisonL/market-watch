@@ -5868,20 +5868,28 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
         # ⚠️ token 用量**必须在 `ai_extract_text` 之前**取：那个函数会把
         # 事件流换成正文，`usage` 就跟着没了（同 `_mdl` 的约束）。
         # 取不到（文本模式/老驱动）就是空元组 —— 日志里少一段，不写 0。
-        _ut = M.ai_usage_totals(M.ai_extract_usage(_so or ""))
+        _uu = M.ai_extract_usage(_so or "")
+        _ut = M.ai_usage_totals(_uu)
+        # ⚠️ 成本差分**只能取一次**：`ai_cost_delta` 会把"上次读数"推进到本次，
+        # 再取一次就是 0（同样的 total 减自己）。所以这里算一次存进
+        # `_ut_cost`，日志与轮累计都用它。
+        _ut_cost = M.ai_cost_delta(_uu.get("session_id"), _ut[4]) if _ut[4] else 0.0
         _ut_txt = ""
         if _ut[0] or _ut[1]:
             _ut_txt = f" · tokens 入 {_ut[0]} 出 {_ut[1]}"
             if _ut[2]:
                 _ut_txt += f"（缓存读 {_ut[2]}）"
-            if _ut[4]:
+            if _ut_cost:
                 # ⚠️ 标「估算」：这个数是 CLI 按**它自己的价目表**算的
                 # （`[实测]` 2026-12-28 本地真调用：一句"只回复 OK"、
                 # 全新会话 → 输入 38266 token（系统提示/工具定义就占这么多）
                 # + 输出 56，CLI 报 $0.386）。生产走 `--model <网关模型>`
                 # 时实际账单按网关计价，两者未必相等 —— 拿它当"花了多少钱"
                 # 会误导，当"相对规模/趋势"看是对的。
-                _ut_txt += f" · 估算成本 ${_ut[4]:.4f}"
+                # ⚠️ 而且 `total_cost_usd` 是**会话累计**（实测同会话第二次
+                # 从 $0.3775 变 $0.4169 = 上次 + 本次增量）→ 必须差分，
+                # 直接求和会虚高好几倍。
+                _ut_txt += f" · 估算成本 ${_ut_cost:.4f}"
         M.log(f"AI 调用：模型 {_mdl or (model or M.AI_MODEL or 'CLI 默认')} "
               f"· 耗时 {_dt_ai:.0f}s · 原始 {_nch} 字符{_ut_txt} · rc={_rc} "
               f"· 预算 {(_budget if _budget is not None else -1):.0f}s"
@@ -5947,7 +5955,8 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
                 _ROUND_AI_TOK["out"] += _ut[1]
                 _ROUND_AI_TOK["cache_read"] += _ut[2]
                 _ROUND_AI_TOK["cache_write"] += _ut[3]
-                _ROUND_AI_TOK["cost"] += _ut[4]
+                # 单次成本（会话累计已差分，见 `_ut_cost`）
+                _ROUND_AI_TOK["cost"] += _ut_cost
                 _ROUND_AI_TOK["calls"] += 1
         except Exception:
             pass

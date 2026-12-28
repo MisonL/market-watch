@@ -65,6 +65,36 @@ check(M.ai_usage_totals({"input_tokens": "1200", "output_tokens": None,
 check(M.ai_usage_totals({"input_tokens": 1.9, "output_tokens": 2}) == (1, 2, 0, 0, 0.0),
       f"浮点输入没取整: {M.ai_usage_totals({'input_tokens': 1.9})}")
 
+# ---------- 2b. 成本是**会话累计**，必须差分（否则一轮轮相加虚高几倍） ----------
+# [实测] 2026-12-28 同会话连续两次真调用：call1 in=37370/out=53/cache读=1088 →
+# cost $0.3775；call2 in=85/out=3/cache读=38400 → cost **$0.4169**
+# （= 上次 + 本次的增量）。token 三项是单次读数，不用差分。
+check(M.ai_extract_usage(_STREAM).get("session_id") == "s1",
+      f"usage 里没带 session_id（差分要靠它认是不是同一会话）: {M.ai_extract_usage(_STREAM)}")
+_CS = os.path.join(tempfile.mkdtemp(prefix="mw_cost_"), "ai_cost_seen.json")
+_old_cs = M._AI_COST_SEEN_FILE
+M._AI_COST_SEEN_FILE = _CS
+try:
+    check(abs(M.ai_cost_delta("s1", 0.3775) - 0.3775) < 1e-9,
+          "新会话第一次成本应等于累计值")
+    check(abs(M.ai_cost_delta("s1", 0.4169) - 0.0394) < 1e-9,
+          f"同会话第二次没差分（会重复计费）: {M.ai_cost_delta('s1', 0.4169)}")
+    check(abs(M.ai_cost_delta("s1", 0.50) - 0.0831) < 1e-9,
+          "同会话第三次差分不对")
+    check(abs(M.ai_cost_delta("s2", 0.20) - 0.20) < 1e-9,
+          "换了会话（跨日/重置）仍按旧会话差分 → 少算")
+    check(abs(M.ai_cost_delta("s2", 0.05) - 0.05) < 1e-9,
+          f"累计值变小（上游重置）算出了负数/错值: {M.ai_cost_delta('s2', 0.05)}")
+    check(M.ai_cost_delta("s2", None) == 0.0, "脏累计值没退化成 0")
+    check(abs(M.ai_cost_delta("s2", 5.0) - (5.0 - 0.05)) < 1e-9,
+          "脏值调用推进了上次读数（下一次差分基准就错了）")
+    # 写盘失败不许影响主流程
+    M._AI_COST_SEEN_FILE = "/proc/nope/ai_cost_seen.json"
+    check(M.ai_cost_delta("s9", 1.0) == 1.0, "差分状态写不了时抛异常了")
+finally:
+    M._AI_COST_SEEN_FILE = _old_cs
+    shutil.rmtree(os.path.dirname(_CS), ignore_errors=True)
+
 # ---------- 3. runs.jsonl：给了就写、没给不写 0 ----------
 _RUNS = os.path.join(os.environ["MW_DIR"], "state", "history", "runs.jsonl")
 os.makedirs(os.path.dirname(_RUNS), exist_ok=True)
@@ -108,6 +138,13 @@ check(_i_text > 0 and _i_usage < _i_text,
       f"usage@{_i_usage} text@{_i_text}")
 _i_acc = _line_of('_ROUND_AI_TOK["in"] +=')
 check(_i_acc > 0, "没有把用量累加进 _ROUND_AI_TOK（一轮多次调用会漏）")
+# 成本差分**每轮只能取一次**：`ai_cost_delta` 会把"上次读数"推进到本次，
+# 取两次第二次就是 0（同样的 total 减自己）。日志与累计必须用同一次结果。
+_n_delta_calls = _an.count("M.ai_cost_delta(")
+check(_n_delta_calls == 1,
+      f"ai_cost_delta 被调了 {_n_delta_calls} 次（应为 1 次，第二次必为 0）")
+check('_ROUND_AI_TOK["cost"] += _ut_cost' in _an,
+      "轮累计用的不是差分后的成本（会直接加会话累计）")
 _i_end = _line_of("ai_in=(_ROUND_AI_TOK[")
 check(_i_end > 0, "end 流水记录没带 ai_in（面板/事后回放看不到用量）")
 # `_main()` 开头必须清零，否则上一轮的用量会串进这一轮
