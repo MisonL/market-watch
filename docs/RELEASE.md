@@ -88,8 +88,16 @@ bash tools/build_images.sh <YYYYMMDD>.N ~/mw-build-<批次>.log   # 成功会打
 #    重跑重缓存一遍 —— 45 次构建后 `docker system df` 报 Build Cache 66.39GB
 #    （本项目 47GB）、磁盘 82%。现在 AI 层的父镜像是**只随 requirements.txt 变**的
 #    deps，源码在末尾用 `COPY --from=appimg /app /app` 落地，改代码只失效最后两三层。
-#    顺序是判据：`tests/test_dockerfile_cache_stability.py`（60 断言，17 组变异全红）。
-#    宿主侧 `~/mw-img-clean.sh` 每次构建成功后还会把 Build Cache 收到 10GB 上限。
+#    顺序是判据：`tests/test_dockerfile_cache_stability.py`（74 断言，23 组变异全红）。
+#    ⚠️ 命门：**deps 不能每次重建**。`[实测]` deps 即使每条层都命中缓存，重新
+#    build 一次产出的镜像 ID 也会变（config 带 `created` 时间戳），而 BuildKit 认
+#    `FROM <本地镜像>` 就按这个 ID → AI 段 apt/node/npm/keenable/pip/uv 全跑
+#    （第一版实测 3m12s 白建）。所以 deps 按 `sha256(requirements.txt + deps 段)`
+#    打 tag、**存在即复用**（`FORCE_DEPS=1` 强制重建），清理脚本必须留全部
+#    `mw-deps-*`。`[实测]` 对照：同父层连建两次 sdk → 11 层 CACHED、0 层重跑。
+#    宿主侧 `~/mw-img-clean.sh` 已改成薄壳，真身在 `tools/img_clean.sh`：保留
+#    CUR / rollback-* / 最新 2 个 mw-sdk-* / 最新 2 个 mw-2* / **全部 mw-deps-***，
+#    并把 Build Cache 按 LRU 收到 16GB（要装得下这条完整依赖链）。
 # 4) 换 tag 并重建容器（compose 只认 compose.override.yaml 里的 image 行）
 #    ⚠️ 2026-12-22：这一段已经有脚本版 —— `tools/safe_redeploy.sh`（拷到宿主
 #    `/home/qdm/safe_redeploy.sh` 后用）。它把下面 4)~5) 全包住，并且强制执行

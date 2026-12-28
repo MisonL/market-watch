@@ -238,9 +238,25 @@
   12-20 的清理钩子就是这样被漏掉过），宿主脚本退化成调用它。
   已执行一次性回收：`docker builder prune --max-used-space 10GB -f` → **48.08GB**，
   磁盘 82% → 58%（剩 81G）；并把同一条 prune 加进 `~/mw-img-clean.sh`（每次构建后
-  LRU 收敛到 10GB）。守卫 `tests/test_dockerfile_cache_stability.py`（60 断言，
-  17 组变异全红）—— 判据按**指令**解析，不按字符串：注释里原样写着
-  `COPY --from=appimg /app /app` 和 `--target deps`，用 `in` 判断会漏网（实测）。
+  LRU 收敛到上限）。
+  **第二道实测修正（更要紧）**：只拆 stage 不够。`[实测]` deps 即使每条层都命中
+  缓存，重新 build 一次产出的**镜像 ID 仍然变**（config 里有 `created` 时间戳），
+  而 BuildKit 对 `FROM <本地镜像>` 就是按这个 ID 认亲 → AI 段的
+  apt/node/npm/keenable/pip/uv 照样全跑（第一版实测 3m12s 白建，缓存治理等于没做）。
+  改成：deps 按 `sha256(requirements.txt + deps 段)` 打 tag
+  （`market-watch:mw-deps-<hash>`）、**已存在即复用**，另给 `FORCE_DEPS=1` 逃生阀；
+  清理脚本 `tools/img_clean.sh`（同样从宿主入仓，同一个手抄教训）必须保留全部
+  `mw-deps-*`——删掉它就毁掉整条下游缓存；缓存上限从 10GB 放宽到 16GB（要装得下
+  这条完整链）。`[实测]` 对照：同父层连建两次 sdk → **11 层 CACHED、0 层重跑**。
+  守卫 `tests/test_dockerfile_cache_stability.py`（74 断言，23 组变异全红）——
+  判据一律按**指令/命令行**解析、不按字符串：注释里原样写着
+  `COPY --from=appimg /app /app`、`--target deps`、`--max-used-space`，用 `in`
+  判断时三条真缺陷全被判据放过（实测漏网后逐条修）。
+  另外 `.39` 首版的镜像逐项对比探针抓到两个能让生产起不来的漏项，已修并写进判据：
+  `docker/entrypoint.sh` 装在 `/usr/local/bin`（只拷 `/app` 会丢它 → ENTRYPOINT
+  not found，容器起不来），以及 `/app` 目录属主必须在 deps 阶段就定成 `mw:mw`、
+  落地用 `COPY --chown=mw:mw`（合并拷贝不改已存在目录的属主 → 运行用户写不了
+  state/ 与 logs/）。
 
 
 - **取消计划：截止日提醒停用，`[计划窗口]` 判据改成三态**（2026-12-28，`.38`）。
