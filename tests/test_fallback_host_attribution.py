@@ -168,7 +168,9 @@ check('_fb_host_bump("keenable", _fb_host_eff, True)' in _fb,
       "keenable 兜底成功没记归因")
 check('_fb_host_bump("keenable", _fb_host_eff, False)' in _fb,
       "三条兜底全失败没记归因（那正是最烧额度的一种，必须看得见）")
-check("_fb_host_eff = host or (_host_of(url)" in _fb,
+check('"探针" if probe else' in _fb,
+      "探针流量没有单列（自检用 x.test 测试 URL，混进生产归因榜实测发生过）")
+check("host or (_host_of(url)" in _fb,
       "host 为空时没有从 URL 现场取主机 —— 归因会落进「未知主机」桶（实测 3 条）")
 
 # ---------- 9. 两处渲染都带 top，且用 .get 容错 ----------

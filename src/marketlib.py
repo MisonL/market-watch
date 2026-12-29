@@ -4779,7 +4779,11 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
     # 归因用的主机：调用方给的 `host` 可能为空（个别 URL 形态），
     # 这时从 URL 现场取一次 —— 不然按主机归因会落进「未知主机」桶，
     # 榜单上出现一个谁也对不上号的目标（2026-12-29 实测 3 条）。
-    _fb_host_eff = host or (_host_of(url) if "//" in url else None)
+    # 探针（自检）的流量单列成「探针」桶：它用测试 URL（`x.test`），
+    # 混进生产归因榜会把「谁在烧兜底」的榜首让给一个不存在的目标
+    # （`[实测]` 12-29 归因上线首日就出现了 x.test 3）。
+    _fb_host_eff = ("探针" if probe else
+                    (host or (_host_of(url) if "//" in url else None)))
     if probe and os.environ.get("MW_PROBE_NO_CLOUD"):
         # 变异回归/诊断语境：探针只验证本机直连与代理，不真的打云端。
         # 否则 413 个变异体各跑一次 selfcheck，会把 keenable/firecrawl 的

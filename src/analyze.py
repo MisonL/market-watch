@@ -2680,6 +2680,39 @@ def _pq(q, *keys):
             return v
     return None
 
+# 次要分时（`90.BK1137`）的短 TTL 复用（2026-12-29）。
+# 背景：`[实测]` 12-29 早间 firecrawl 38 次，归因（`_fb_host_bump`）显示主体是
+# push2（个股）与 push2delay（**分时**）—— 而分时补取是**每轮无条件**跑的：
+# 主机被 DPI 判死时，每 5 分钟就要买一次付费兜底、耗时 18~23s。
+# 它只喂 detect 的几条次要判定与 push 里那行「存储芯片日内」，15 分钟的
+# 陈旧度换 75% 的付费调用下降是合算的（`[实测]` 全天 ~73 次 → ~24 次）。
+# 槽位轮不受影响：push 前若缓存超过 TTL，会正常重取 —— 内容新鲜度由
+# TTL 与「复用必带时点日志」共同保证，与 quotes 快照复用同一套规矩。
+_TREND_TTL = int(os.environ.get("MW_TREND_TTL", "900") or 900)
+_TREND_CACHE_FILE = M.p_cache("trend_secondary.json")
+
+
+def _trend_cached(sid, now):
+    """`_trend()` 的短 TTL 复用壳：TTL 内直接用上一份结果并留痕时点。"""
+    _day = now.strftime("%Y-%m-%d")
+    _c = M._load_json(_TREND_CACHE_FILE, None)
+    if isinstance(_c, dict) and _c.get("date") == _day:
+        try:
+            _age = time.time() - float(_c.get("ts") or 0)
+        except (TypeError, ValueError):
+            _age = -1
+        if 0 <= _age <= _TREND_TTL and isinstance(_c.get("sg"), dict) and _c["sg"]:
+            M.log(f"分时复用 {_c.get('t', '?')} 结果（缓存 {int(_age)}s ≤ TTL "
+                  f"{_TREND_TTL}s）—— 省一次付费兜底", "FEED")
+            return dict(_c["sg"])
+    _sg = _trend(sid)
+    if isinstance(_sg, dict) and _sg:
+        M._atomic_write_json(_TREND_CACHE_FILE,
+                             {"date": _day, "ts": time.time(),
+                              "t": now.strftime("%H:%M:%S"), "sg": _sg})
+    return _sg
+
+
 def detect(q, sg, now, st):
     """返回触发列表。阈值与监控板块均由 sectors.json 配置驱动。"""
     hits=[]
@@ -6963,7 +6996,7 @@ def run(now, force, dry, hm, _t0=None):
                   f"detect 少几条分时判定，但不再拖整轮", "FEED")
         else:
             _td_s = time.time()
-            sg = _trend("90.BK1137")
+            sg = _trend_cached("90.BK1137", now)
             _ds = time.time() - _td_s
             if _ds >= 5:
                 M.log(f"取数耗时：分时补取 {_ds:.1f}s —— 慢轮据此归因", "FEED")
