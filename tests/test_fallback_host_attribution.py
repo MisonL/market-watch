@@ -162,12 +162,14 @@ finally:
 _ml = open(os.path.join(_HERE, "..", "src", "marketlib.py"), encoding="utf-8").read()
 _fb = _ml[_ml.index("def _fallback_get("):]
 _fb = _fb[:_fb.index("\ndef ")] if "\ndef " in _fb[10:] else _fb[:6000]
-check('_fb_host_bump("firecrawl", host, True)' in _fb,
+check('_fb_host_bump("firecrawl", _fb_host_eff, True)' in _fb,
       "firecrawl 兜底成功没记归因")
-check('_fb_host_bump("keenable", host, True)' in _fb,
+check('_fb_host_bump("keenable", _fb_host_eff, True)' in _fb,
       "keenable 兜底成功没记归因")
-check('_fb_host_bump("keenable", host, False)' in _fb,
+check('_fb_host_bump("keenable", _fb_host_eff, False)' in _fb,
       "三条兜底全失败没记归因（那正是最烧额度的一种，必须看得见）")
+check("_fb_host_eff = host or (_host_of(url)" in _fb,
+      "host 为空时没有从 URL 现场取主机 —— 归因会落进「未知主机」桶（实测 3 条）")
 
 # ---------- 9. 两处渲染都带 top，且用 .get 容错 ----------
 _sc = open(os.path.join(_HERE, "..", "src", "selfcheck.py"), encoding="utf-8").read()

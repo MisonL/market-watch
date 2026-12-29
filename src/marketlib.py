@@ -4776,6 +4776,10 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                         f"{url[:60]}")
         # 预算耗尽不是站点故障：照旧不记站点连击（与原先的早退语义一致）
         return None
+    # 归因用的主机：调用方给的 `host` 可能为空（个别 URL 形态），
+    # 这时从 URL 现场取一次 —— 不然按主机归因会落进「未知主机」桶，
+    # 榜单上出现一个谁也对不上号的目标（2026-12-29 实测 3 条）。
+    _fb_host_eff = host or (_host_of(url) if "//" in url else None)
     if probe and os.environ.get("MW_PROBE_NO_CLOUD"):
         # 变异回归/诊断语境：探针只验证本机直连与代理，不真的打云端。
         # 否则 413 个变异体各跑一次 selfcheck，会把 keenable/firecrawl 的
@@ -4801,7 +4805,7 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                         f"（本日首次，同主机后续不再重复）")
         #旁路标记：同上，health()据此区分「源通」与「靠兜底」
         _fb_mark(host)
-        _fb_host_bump("firecrawl", host, True)
+        _fb_host_bump("firecrawl", _fb_host_eff, True)
         # 云端能取到 = 站点没坏，坏的是本机到站点的那段路径
         # （TUN/代理宿主机上常见）。清零连击，避免直连失败把兜底关掉。
         _site_reset(_sited)
@@ -4818,12 +4822,12 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                         f"（本日首次，同主机后续不再重复）")
         # 旁路标记：同 firecrawl 分支，health() 据此区分「源通」与「靠兜底」
         _fb_mark(host)
-        _fb_host_bump("keenable", host, True)
+        _fb_host_bump("keenable", _fb_host_eff, True)
         _site_reset(_sited)
         return _d
     # 两条云端通道都没拿到 = 这一台主机的这次兜底白买了，按 keenable 记一次
     # （firecrawl 那次失败已经在它自己的通道账本里；这里只补"哪个主机在烧"）
-    _fb_host_bump("keenable", host, False)
+    _fb_host_bump("keenable", _fb_host_eff, False)
     # **三条兜底都失败 = 站点级信号**（2026-12-01，2026-12-03 加 keenable）。
     # 放在这里而不是 `cj()` 的各个调用点，原因是：
     #   · 语义更准 —— 直连与云端都不通才说明"不是某台主机的问题"；
