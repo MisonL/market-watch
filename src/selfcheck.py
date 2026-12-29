@@ -23935,9 +23935,20 @@ def _main(ok_all):
     except Exception:
         _fb = {}
     if _fb:
-        _fb_bits = "，".join(
-            f"{_ch} {_v['ok']}/{_v['ok'] + _v['fail']}（{_v['rate']}%）"
-            for _ch, _v in _fb.items())
+        # ⚠️ 用 .get() 且要容错：`_fb_report` 现在可能给出**只有归因、没有
+        # ok/fail** 的通道条目（那种情况下 `rate` 键根本不存在），裸下标会把
+        # 这一行整个打成 KeyError（自检那一段就没了）。
+        # 「主要在 hostA 6 / hostB 3」是 2026-12-29 加的归因 —— 没有它，
+        # 「今天 firecrawl 11 次」根本说不出是谁在烧。
+        def _fb_bit(_ch, _v):
+            _ok = int(_v.get("ok") or 0)
+            _nf = int(_v.get("fail") or 0)
+            if _ok + _nf <= 0:
+                return f"{_ch} 仅归因：{_v.get('top') or '—'}"
+            _rt = _v.get("rate")
+            _t = (f"，主要在 {_v['top']}" if _v.get("top") else "")
+            return f"{_ch} {_ok}/{_ok + _nf}（{_rt if _rt is not None else '—'}%）{_t}"
+        _fb_bits = "，".join(_fb_bit(_ch, _v) for _ch, _v in _fb.items())
         print(f"  ℹ️  云端兜底（今日）：{_fb_bits}"
               f" —— 兜底通道健康度，不参与置红")
 

@@ -3128,22 +3128,108 @@ def _fb_stat(chan, ok):
         pass
 
 
+# 云兜底的**按主机归因**（2026-12-29）。
+# 上面的 `ok/fail` 只说"某通道今天成功多少次"，说不出**是谁在烧它** ——
+# `[实测]` 2026-12-29 早间 firecrawl 已 11 次，而当天日志里"分时补取"只有 2 次，
+# 剩下 9 次无从归属；`em_push2` 又是 0（行情快照全走免费），只能靠猜。
+# 记在 `_fallback_get` 的两个末端结果点（那里同时知道通道、主机与成败）。
+# ⚠️ 视角与 `ok/fail` 不同，两边数**可能对不齐**：网关 5xx 重试、解析失败这些
+# 在通道内部另计（见 `_fb_stat` 那句"比例指标，不是精确账本"）。
+# 这里要回答的只有一个问题：这台主机今天把兜底用掉了几次。
+_FB_HOST_KEEP = 8          # 主机名上限，防 state 文件无界增长
+
+
+def _fb_host_bump(chan, host, ok):
+    """给 `(通道, 主机)` 记一次兜底结果。任何异常都不影响取数。"""
+    # ⚠️ 非字符串（上游传错、或把端口/IP 写成了 int）一律归到「未知主机」：
+    # `str(123)` 会造出一个 `"123"` 键，脏数据就这样混进"谁在烧兜底"的榜里，
+    # 比少一条统计更坏 —— 它会指向一个不存在的目标，把人往错的方向带。
+    _h = host.strip() if isinstance(host, str) else ""
+    _h = (_h.replace("https://", "").replace("http://", "").split("/")[0]
+          or "未知主机")[:60]
+
+    def _mut(d):
+        _today = time.strftime("%Y-%m-%d")
+        if d.get("day") != _today:
+            d.clear()               # ⚠️ 必须原地清空（返回新 dict 会被丢弃）
+            d["day"] = _today
+        _e = d.get("hosts") if isinstance(d.get("hosts"), dict) else {}
+        _k = _e.get(chan) if isinstance(_e.get(chan), dict) else {}
+        _b = _k.get(_h) if isinstance(_k.get(_h), dict) else {}
+        _key = "ok" if ok else "fail"
+        _b[_key] = int(_b.get(_key) or 0) + 1
+        _k[_h] = _b
+        if len(_k) > _FB_HOST_KEEP:
+            # 超上限：踢掉**除本次这台之外**最少用的一台。
+            # ⚠️ 必须留得住正在用的这台 —— 原先按总数排序截断，20 台各用一次时
+            # 会把刚涨起来的主机连同它的计数一起踢掉，下次再加就从 0 开始，
+            # 榜单上留下的全是"最早的那 8 台"而不是"最常用的那 8 台"
+            # （实测 h19 用 4 次却被踢掉，判据当场变红）。
+            def _cnt(kv):
+                # ⚠️ 这里必须返回**正数**并升序排：被 pop(0) 的应当是"最少用"的
+                # 那台。写成 `-计数` 会让 pop(0) 踢掉**用得最多**的主机 —— 榜单
+                # 恰好把最该留的那台清了（判据补了一条 1..8 次的用例钉住方向）。
+                _v = kv[1] if isinstance(kv[1], dict) else {}
+                try:
+                    return int(_v.get("ok") or 0) + int(_v.get("fail") or 0)
+                except (TypeError, ValueError):
+                    return 0
+            _rank = sorted((kv for kv in _k.items() if kv[0] != _h),
+                           key=lambda kv: (_cnt(kv), kv[0]))
+            while len(_k) > _FB_HOST_KEEP and _rank:
+                _k.pop(_rank.pop(0)[0], None)
+            _k.setdefault(_h, {"ok": 0, "fail": 0})
+        _e[chan] = _k
+        d["hosts"] = _e
+        return d
+
+    try:
+        _locked_update(_FB_STATS_FILE, _mut)
+    except Exception:
+        pass
+
+
 def _fb_report():
-    """今日云端兜底统计：{chan: {"ok":n,"fail":n,"rate":pct}}；无记录返回 {}。"""
+    """今日云端兜底统计：`{chan: {"ok","fail","rate","top"}}`；无记录返回 {}。
+
+    `top` 是按主机归因（「push2delay 6 / push2his 3」），数据来自
+    `_fb_host_bump`。老文件没有 `hosts` 段时 `top` 为空串 —— 不抛、不猜。
+    """
     _d = _load_json(_FB_STATS_FILE, {}) or {}
     if _d.get("day") != time.strftime("%Y-%m-%d"):
         return {}
+
+    def _i(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return 0
+        try:
+            return int(float(v))
+        except (TypeError, ValueError):
+            return 0
+
+    _hs = _d.get("hosts") if isinstance(_d.get("hosts"), dict) else {}
     _out = {}
     for _ch in ("firecrawl", "keenable"):
-        _e = _d.get(_ch)
-        if not isinstance(_e, dict):
-            continue
-        _ok = int(_e.get("ok") or 0)
-        _nf = int(_e.get("fail") or 0)
-        if _ok + _nf <= 0:
-            continue
-        _out[_ch] = {"ok": _ok, "fail": _nf,
-                     "rate": round(100.0 * _ok / (_ok + _nf), 1)}
+        _e = _d.get(_ch) if isinstance(_d.get(_ch), dict) else {}
+        _ok = _i(_e.get("ok"))
+        _nf = _i(_e.get("fail"))
+        # 归因：按次数降序取前 3；脏条目（非 dict / 计数为 0）跳过
+        _hk = _hs.get(_ch) if isinstance(_hs.get(_ch), dict) else {}
+        _rank = []
+        for _h, _v in _hk.items():
+            if not isinstance(_v, dict):
+                continue
+            _n = _i(_v.get("ok")) + _i(_v.get("fail"))
+            if _n > 0:
+                _rank.append((str(_h), _n))
+        _rank.sort(key=lambda x: (-x[1], x[0]))
+        _top = " / ".join(f"{h} {n}" for h, n in _rank[:3])
+        if _ok + _nf <= 0 and not _top:
+            continue          # 这个通道今天没有任何可说的
+        _row = {"ok": _ok, "fail": _nf, "top": _top}
+        if _ok + _nf > 0:
+            _row["rate"] = round(100.0 * _ok / (_ok + _nf), 1)
+        _out[_ch] = _row
     return _out
 
 
@@ -4715,6 +4801,7 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                         f"（本日首次，同主机后续不再重复）")
         #旁路标记：同上，health()据此区分「源通」与「靠兜底」
         _fb_mark(host)
+        _fb_host_bump("firecrawl", host, True)
         # 云端能取到 = 站点没坏，坏的是本机到站点的那段路径
         # （TUN/代理宿主机上常见）。清零连击，避免直连失败把兜底关掉。
         _site_reset(_sited)
@@ -4731,8 +4818,12 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
                         f"（本日首次，同主机后续不再重复）")
         # 旁路标记：同 firecrawl 分支，health() 据此区分「源通」与「靠兜底」
         _fb_mark(host)
+        _fb_host_bump("keenable", host, True)
         _site_reset(_sited)
         return _d
+    # 两条云端通道都没拿到 = 这一台主机的这次兜底白买了，按 keenable 记一次
+    # （firecrawl 那次失败已经在它自己的通道账本里；这里只补"哪个主机在烧"）
+    _fb_host_bump("keenable", host, False)
     # **三条兜底都失败 = 站点级信号**（2026-12-01，2026-12-03 加 keenable）。
     # 放在这里而不是 `cj()` 的各个调用点，原因是：
     #   · 语义更准 —— 直连与云端都不通才说明"不是某台主机的问题"；

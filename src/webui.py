@@ -2912,7 +2912,11 @@ async function render(){
   if(_ck.length){
     const _parts = _ck.map(k=>{
       const v = _cloud[k] || {};
-      return `${k} ${v.ok}/${(v.ok||0)+(v.fail||0)}（${v.rate}%）`;
+      const _n = (v.ok||0)+(v.fail||0);
+      // `top` = 按主机归因（2026-12-29）：光有"N 次兜底"说不出是谁在烧。
+      // `_n===0` 时后端不给 rate，这里显示归因而非 NaN%。
+      return _n ? `${k} ${v.ok}/${_n}（${v.rate}%）${v.top ? ` · 主要 ${v.top}` : ""}`
+                : `${k} 主要 ${v.top || "—"}`;
     });
     h += `<div class="kv">云端兜底（今日）<b>${esc(_parts.join("，"))}
       <span class="badge b-muted">外部服务</span></b>
