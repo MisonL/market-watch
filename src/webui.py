@@ -1302,6 +1302,20 @@ def holidays():
         return []
 
 
+# AI 用量汇总（2026-12-29）。数据是 `.35` 起才有的（runlog 记
+# `ai_in/ai_out/ai_cache_read/ai_cost`），此前只能翻 watch.log 或跑脚本读
+# runs.jsonl —— 面板上一眼看不到"今天 AI 花了多少、单次最大输入多大"。
+# 口径全在 `marketlib.ai_usage_rollup`（与自检共用），这里只做 lazy import，
+# 与 `_cloud_stats()` 完全同型；读不到就返回 {} 让前端整段不渲染。
+def _ai_usage():
+    try:
+        import marketlib as M
+        return M.ai_usage_rollup(read_jsonl(RUNS),
+                                 datetime.date.today().isoformat()) or {}
+    except Exception:
+        return {}
+
+
 def _cloud_stats():
     """今日云端兜底成功/失败（`marketlib._fb_report()` 的同一份数据）。
 
@@ -2364,6 +2378,7 @@ def api(path, q):
             # 文件 —— 与 `_source_distribution()` 读 `source_stat.json`
             # 完全同型。
             "cloud": _cloud_stats(),
+            "ai": _ai_usage(),
             "config": config_summary(),
             "files": _file_list(),
         }
@@ -2902,6 +2917,18 @@ async function render(){
     h += `<div class="kv">云端兜底（今日）<b>${esc(_parts.join("，"))}
       <span class="badge b-muted">外部服务</span></b>
       <span style="font-size:11px">主源被拦时靠它出数据；失败多是对方网关抖动</span></div>`;
+  }
+  /* AI 用量（今日）：`.35` 上线的 token 账本，此前只在日志里。
+     为什么值得占一行：日会话是 `--resume` 全天累积的，`[实测]` 2026-12-28
+     收盘那次单次**未命中缓存的输入到 296,457 token**、耗时 92.5s（13:35 那次
+     只有 38k / 23.5s）—— 不把这个数挂在面板上，"AI 越来越慢"就只能靠猜。
+     成本标「估算」：那是 CLI 按它自己的价目表算的，接网关模型时账单另算。 */
+  const _ai = sum.ai || {};
+  if((_ai.rounds||0) > 0){
+    const _fmt = n => (Number(n)||0).toLocaleString();
+    h += `<div class="kv">AI 用量（今日）<b>${_ai.rounds} 次 · 入 ${_fmt(_ai.in)} / 出 ${_fmt(_ai.out)}（缓存读 ${_fmt(_ai.cache_read)}）· 估算成本 $${Number(_ai.cost||0).toFixed(4)}
+      <span class="badge b-muted">网关另计</span></b>
+      <span style="font-size:11px">最大单次输入 ${_fmt(_ai.max_in)}（${esc(_ai.max_in_slot||"")}）—— 日会话全天累积，隔得久的轮次缓存过期就整段全价重算</span></div>`;
   }
   /* ---- 1b. 数据源完整度（2026-11-27 加）----------------------------
      为什么单独占一张卡、还要变红：

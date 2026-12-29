@@ -1456,6 +1456,55 @@ def ai_cost_delta(session_id, total):
     return _out[0]
 
 
+# 当日 AI 用量的汇总（面板与自检共用一份口径，2026-12-29）。
+# ⚠️ 为什么不各写各的：`runs.jsonl` 里只有**真调用过 AI** 的轮次才带
+# `ai_in/ai_out/ai_cache_read/ai_cost`（runlog 的约定是没用量就**不写键**，
+# 不是写 0），这个"有键才算一次"的判据一旦被抄成"按行数算"，面板就会把
+# 几十轮纯模板轮计成 AI 调用、成本虚高数倍 —— 与本仓库 `_host_key`/`prod_root`
+# 抄两份吃过的是同一堑。
+def ai_usage_rollup(rows, day=None):
+    """把 runs.jsonl 的行汇总成当日 AI 用量。
+
+    rows: dict 列表（非 dict 的行忽略）；`day` 给 'YYYY-MM-DD' 时按 `t` 前缀过滤。
+    返回 `{"rounds","in","out","cache_read","cost","max_in","max_in_slot","last"}`；
+    没有任何 AI 轮次时 rounds=0、其余为 0/空（**不返回 None**，调用方直接渲染）。
+    脏值口径与 `ai_usage_totals` 一致：`bool` 不算数值，数值字符串照收，
+    其余退化成 0；`cost` 累加后保留 4 位小数。
+    """
+    def _n(v):
+        if isinstance(v, bool):
+            return 0
+        if isinstance(v, (int, float)):
+            return v
+        if isinstance(v, str):
+            try:
+                return float(v)
+            except ValueError:
+                return 0
+        return 0
+    out = {"rounds": 0, "in": 0, "out": 0, "cache_read": 0, "cost": 0.0,
+           "max_in": 0, "max_in_slot": "", "last": ""}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        if day and not str(r.get("t", "")).startswith(day):
+            continue
+        if not any(k in r for k in ("ai_in", "ai_out", "ai_cache_read", "ai_cost")):
+            continue          # 没有用量 = 这一轮没调用 AI（模板轮/失败轮）
+        _in = int(_n(r.get("ai_in")))
+        out["rounds"] += 1
+        out["in"] += _in
+        out["out"] += int(_n(r.get("ai_out")))
+        out["cache_read"] += int(_n(r.get("ai_cache_read")))
+        out["cost"] += float(_n(r.get("ai_cost")))
+        if _in >= out["max_in"]:
+            out["max_in"] = _in
+            out["max_in_slot"] = str(r.get("slot") or r.get("t", "")[11:16])
+        out["last"] = str(r.get("t", ""))[11:16] or out["last"]
+    out["cost"] = round(out["cost"], 4)
+    return out
+
+
 def ai_usage_totals(u):
     """`usage` dict → `(输入, 输出, 缓存读, 缓存写, 成本)`，脏值一律退化成 0。
 
