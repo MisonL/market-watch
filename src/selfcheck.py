@@ -14552,11 +14552,14 @@ def _main(ok_all):
                 if "_trend(" not in _e1 and "_trend_cached(" not in _e1:
                     _bad3 += 1
                     print(f"  ❌ trend 闸 else 不再调 _trend/_trend_cached（{_e1[:90]!r}）")
-                if "_trend_cached(" in _e1 and not re.search(
-                        r"def _trend_cached\(.*?_trend\(", _src3, re.S):
-                    _bad3 += 1
-                    print("  ❌ _trend_cached 壳里没有 _trend —— "
-                          "TTL 复用把真取数丢了，分时会静默消失")
+                if "_trend_cached(" in _e1:
+                    # 不用 re：这一段的局部作用域没有 re（NameError 会被上面的
+                    # except 吞成 ❌），直接用 find 切出壳的函数体再找 `_trend(`
+                    _i_c = _src3.find("def _trend_cached(")
+                    if _i_c < 0 or "_trend(" not in _src3[_i_c:_i_c + 900]:
+                        _bad3 += 1
+                        print("  ❌ _trend_cached 壳里没有 _trend —— "
+                              "TTL 复用把真取数丢了，分时会静默消失")
 
         # ② news 闸
         _i2 = _innermost_if("跳过快讯取数")
