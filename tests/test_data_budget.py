@@ -31,8 +31,9 @@
 ④ 三处接线真的接上了（clist / members / 量比），不是加了函数没人调
 ⑤ `analyze.run()` 每轮都会设截止，且用的是本轮起点 `_t0`
 """
+import datetime
 import os
-import sys
+import re, sys
 import time
 import tempfile
 import atexit
@@ -240,8 +241,14 @@ if _if_tr is not None:
     check(_if_tr.orelse,
           "trend 闸必须有 else 分支 —— 否则预算充足时分时永远不取")
     _else_src = ast.unparse(ast.Module(body=_if_tr.orelse, type_ignores=[]))
-    check("_trend(" in _else_src,
-          f"trend 闸的 else 分支必须调用 _trend，实得 {_else_src[:120]!r}")
+    # 2026-12-29：else 分支改走 `_trend_cached`（15 分钟 TTL 复用壳）。
+    # 判据两半：① else 里仍有取分时的动作；② 用壳时，壳的**内部**必须真调
+    # `_trend` —— 否则把壳里的取数删了，闸照样绿，分时会静默消失。
+    check("_trend(" in _else_src or "_trend_cached(" in _else_src,
+          f"trend 闸的 else 分支必须真的取分时，实得 {_else_src[:120]!r}")
+    check("_trend_cached(" not in _else_src
+          or re.search(r"def _trend_cached\(.*?_trend\(", _an, re.S),
+          "_trend_cached 壳里没有 _trend —— TTL 复用把真取数丢了")
 
 # ③b news 闸同样用 AST 判（条件 + 置空 + else 取数）
 _if_ns = _find_if_with("跳过快讯取数", _tree_an)
@@ -308,6 +315,17 @@ class _FakeM:
         pass
 
 
+class _TrendCachedStub():
+    """`_trend_cached` 的计数控桩：壳被调一次 = 取到一次分时。"""
+
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self, *a, **k):
+        self.n += 1
+        return {"open": 1.0, "high": 1.0, "low": 1.0, "last": 1.0}
+
+
 class _Cnt:
     def __init__(self):
         self.n = 0
@@ -326,6 +344,19 @@ def _exec_gate(marker, left, extra):
     # 或某些块的日志时间戳），exec 的作用域必须自带 time，
     # 否则会抛 NameError —— 那会让"行为判据"变成"环境判据"。
     _ns = {"M": _FakeM(left), "time": time}
+    # 2026-12-29：trend 闸的 else 改调 `_trend_cached`（15 分钟 TTL 壳）。
+    # exec 的作用域必须自带这个名字，否则行为判据变成 NameError 环境判据。
+    # 给个计数控桩：壳被调一次 = "取到一次分时"。
+    class _TrendCachedStub:
+        def __init__(self):
+            self.n = 0
+
+        def __call__(self, *a, **k):
+            self.n += 1
+            return {"open": 1.0, "high": 1.0, "low": 1.0, "last": 1.0}
+    _ns["_trend_cached"] = _TrendCachedStub()
+    # 壳要传 `now`（落盘时点），闸门 exec 作用域同样得有
+    _ns["now"] = getattr(time, "struct_time", None) and datetime.datetime(2026, 1, 1, 10, 0, 0)
     _ns.update(extra)
     _code = "\n".join(ast.unparse(_x) for _x in _blk)
     exec(compile(_code, "<gate>", "exec"), _ns)   # noqa: S102
@@ -337,9 +368,12 @@ _c1 = _Cnt()
 _exec_gate("跳过分时补取", -30, {"_trend": _c1})
 check(_c1.n == 0, f"预算耗尽(left=-30s)时 _trend 仍被调用 {_c1.n} 次 —— 闸门没生效")
 _c2 = _Cnt()
-_exec_gate("跳过分时补取", 60, {"_trend": _c2})
-check(_c2.n == 1,
-      f"预算充足(left=+60s)时 _trend 应被调用 1 次，实得 {_c2.n} —— "
+# 2026-12-29：else 改调 `_trend_cached`（TTL 壳）—— "正常轮次会取分时"的
+# 行为判据跟着换成数壳的调用次数（壳内部真调 `_trend` 由上面的源码判据钉住）。
+_tc2 = _TrendCachedStub()
+_exec_gate("跳过分时补取", 60, {"_trend": _c2, "_trend_cached": _tc2})
+check(_tc2.n == 1,
+      f"预算充足(left=+60s)时应取一次分时（经 _trend_cached），实得 {_tc2.n} —— "
       f"闸门把正常轮次也跳过了")
 
 # news 闸：耗尽必须置空且不取数 / 充足取数
@@ -366,9 +400,9 @@ _exec_gate("跳过分时补取", 0, {"_trend": _c5})
 check(_c5.n == 0, "left 恰为 0 时必须跳过（判据是 <=0），否则边界上会多跑一次取数")
 
 # 未设截止（data_left()=None，collect 等场景）不得跳过
-_c6 = _Cnt()
-_exec_gate("跳过分时补取", None, {"_trend": _c6})
-check(_c6.n == 1,
+_tc6 = _TrendCachedStub()
+_exec_gate("跳过分时补取", None, {"_trend_cached": _tc6})
+check(_tc6.n == 1,
       "data_left()=None（本轮未设截止）时必须照常取数，实得跳过 —— "
       "会把 collect 等无截止场景一起误伤")
 

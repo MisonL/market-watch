@@ -14546,9 +14546,17 @@ def _main(ok_all):
             else:
                 _e1 = _ast3.unparse(
                     _ast3.Module(body=_i1.orelse, type_ignores=[]))
-                if "_trend(" not in _e1:
+                # 2026-12-29：else 分支改走 `_trend_cached`（15 分钟 TTL 复用壳），
+                # 所以这里认两个名字；但壳**内部**必须真的调 `_trend` —— 否则把
+                # 壳里的取数删掉，这道闸照样绿，分时就静默消失了。
+                if "_trend(" not in _e1 and "_trend_cached(" not in _e1:
                     _bad3 += 1
-                    print(f"  ❌ trend 闸 else 不再调 _trend（{_e1[:90]!r}）")
+                    print(f"  ❌ trend 闸 else 不再调 _trend/_trend_cached（{_e1[:90]!r}）")
+                if "_trend_cached(" in _e1 and not re.search(
+                        r"def _trend_cached\(.*?_trend\(", _src3, re.S):
+                    _bad3 += 1
+                    print("  ❌ _trend_cached 壳里没有 _trend —— "
+                          "TTL 复用把真取数丢了，分时会静默消失")
 
         # ② news 闸
         _i2 = _innermost_if("跳过快讯取数")
