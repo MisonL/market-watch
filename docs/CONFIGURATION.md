@@ -284,6 +284,10 @@ rc≠0 或按**交易日**计龄超过 36h（08:35 前不把当天算作错过�
   `云端兜底（今日）` 一行带 `主要在 hostA 6 / hostB 3`。这是**按主机的尝试归因**，
   与 `ok/fail` 通道账本视角不同（网关重试/解析失败在通道内部另计），两边数对不齐
   是预期行为，不是记账错乱；主机键上限 8 台、跨日清零。要查"谁在烧付费通道"看这个。
+- **AI 用量（今日，面板首屏 / `/api/summary` 的 `ai` 段）**：`runs.jsonl` 里带
+  `ai_in/ai_out/ai_cache_read/ai_cost` 的行汇总。口径 `marketlib.ai_usage_rollup()`：
+  **"有键才算一次"**（runlog 没用量就不写键），bool/非数值退化成 0，成本 4 位小数；
+  `max_in/max_in_slot` 挂当日最大单次输入——「日会话累积 + 缓存过期」的直接读数。
 - **可选能力按"使用痕迹"判红**：firecrawl / keenable / claude CLI 在
   **从未部署**的容器里缺失 → `ℹ️`（部署形态，不是故障）；本机有使用
   痕迹（firecrawl 失败记录、keenable 用量文件、`~/.claude`、
