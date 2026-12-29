@@ -3128,6 +3128,27 @@ def _fb_stat(chan, ok):
         pass
 
 
+# 云兜底的**轮内去重**（2026-12-29）。
+# `[实测]` 归因榜显示 firecrawl 55 次/天，主体是 push2（个股 quotes）——
+# 而同一轮里多个调用点（detect / hot / brief）会对**同一批股票 URL** 各自
+# 触发兜底。云兜底结果在**同一轮内**是同一份数据（价格分钟级不变），
+# 进程内 memo 一份，第二次直接命中 —— 跨轮不做（analyze/collect 每轮
+# 一个新进程，天然隔离；跨轮缓存价格会污染数据正确性，那不是优化是造假）。
+# probe（自检探针）不读不写 memo：健康检查必须走真通道。
+_FB_MEMO = {}
+_FB_MEMO_MAX = 64
+
+
+def _fb_memo_get(key):
+    return _FB_MEMO.get(key)
+
+
+def _fb_memo_put(key, val):
+    if len(_FB_MEMO) >= _FB_MEMO_MAX:
+        _FB_MEMO.clear()          # 单轮寿命的缓存，满了整清即可
+    _FB_MEMO[key] = val
+
+
 # 云兜底的**按主机归因**（2026-12-29）。
 # 上面的 `ok/fail` 只说"某通道今天成功多少次"，说不出**是谁在烧它** ——
 # `[实测]` 2026-12-29 早间 firecrawl 已 11 次，而当天日志里"分时补取"只有 2 次，
@@ -4789,6 +4810,12 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
         # 否则 413 个变异体各跑一次 selfcheck，会把 keenable/firecrawl 的
         # 账号级额度当成回归燃料（w2 P1-2 的同型放大）。
         return None
+    # 轮内去重（2026-12-29）：同一 URL 同一轮的第二次兜底直接用第一次的结果。
+    # probe 不读 memo —— 探针必须走真通道才能测出"通道还活着吗"。
+    if not probe:
+        _memo_hit = _fb_memo_get(url)
+        if _memo_hit is not None:
+            return _memo_hit
     # ⚠⚠ 2026-11-11（审查，P2）：**firecrawl 不能硬编码自己的 90s**。
     # 原写 `timeout=FIRECRAWL_TIMEOUT`（固定 90s），而 `cj()` 的 `timeout` 参数
     # 已经贯穿了直连重试与代理两档 —— 只有末端这档不认账。
@@ -4810,6 +4837,8 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
         #旁路标记：同上，health()据此区分「源通」与「靠兜底」
         _fb_mark(host)
         _fb_host_bump("firecrawl", _fb_host_eff, True)
+        if not probe:
+            _fb_memo_put(url, _d)
         # 云端能取到 = 站点没坏，坏的是本机到站点的那段路径
         # （TUN/代理宿主机上常见）。清零连击，避免直连失败把兜底关掉。
         _site_reset(_sited)
@@ -4827,6 +4856,8 @@ def _fallback_get(url, ref=None, host=None, timeout=20, probe=False):
         # 旁路标记：同 firecrawl 分支，health() 据此区分「源通」与「靠兜底」
         _fb_mark(host)
         _fb_host_bump("keenable", _fb_host_eff, True)
+        if not probe:
+            _fb_memo_put(url, _d)
         _site_reset(_sited)
         return _d
     # 两条云端通道都没拿到 = 这一台主机的这次兜底白买了，按 keenable 记一次
