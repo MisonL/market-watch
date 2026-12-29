@@ -92,8 +92,13 @@ M._fb_stat("firecrawl", True)
 M._fb_stat("firecrawl", True)
 M._fb_stat("firecrawl", False)
 _r = M._fb_report()
-check(_r.get("firecrawl") == {"ok": 2, "fail": 1, "rate": 66.7},
-      f"⑦ firecrawl 2 成 1 败 -> 66.7%，实得 {_r.get('firecrawl')!r}")
+# 逐字段断言，不比整份 dict：`_fb_report` 2026-12-29 起多了一个 `top`
+# （按主机归因）。整 dict 相等会让"加一个字段"变成"测试挂掉"，
+# 而这里真正要盯的是成功率算得对不对。归因本身的判据在
+# tests/test_fallback_host_attribution.py。
+_fc = _r.get("firecrawl") or {}
+check(_fc.get("ok") == 2 and _fc.get("fail") == 1 and _fc.get("rate") == 66.7,
+      f"⑦ firecrawl 2 成 1 败 -> 66.7%，实得 {_fc!r}")
 check("keenable" not in _r, "⑦ 没出现过的通道不该被写进去")
 M._fb_stat("keenable", True)
 _r = M._fb_report()
