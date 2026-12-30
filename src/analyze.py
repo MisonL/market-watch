@@ -4426,7 +4426,7 @@ def build_brief(q, sg, hits, now, hot=None, slot=None):
                 L.extend(_bd)
     return "\n".join(L)
 
-def _today_push_digest(slot=None):
+def _today_push_digest(slot=None, fresh=False):
     """当天**已推送**内容的极简摘要，供 prompt 的「避免重复」用。
 
     ⚠️ 这是补一个**规则与数据不匹配**的缺口：
@@ -4467,6 +4467,17 @@ def _today_push_digest(slot=None):
                 if _ln.startswith(("时间:", "事件类型:", "时间：", "事件类型：")):
                     continue
                 _head = _ln[:60]
+                if not fresh:
+                    break
+                # 轮换首轮：再多取一行**与标题不同**的正文，补回新会话看不见的前轮内容
+                for _ln2 in txt.split("\n"):
+                    _ln2 = _ln2.strip().lstrip(">").strip().strip("*").strip()
+                    if not _ln2 or _ln2.startswith(
+                            ("时间:", "事件类型:", "时间：", "事件类型：")):
+                        continue
+                    if _ln2[:60] != _head[:60]:
+                        _head = f"{_head} / {_ln2[:60]}"
+                        break
                 break
             if not _head: continue
             _kind = str(r.get("kind") or "")
@@ -4997,7 +5008,9 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
     wordmax = sd.get("max", 300) if sd else 300
     # 当天已推内容的摘要（让「不要重复」这条规则**可执行**）。
     # 空串时模板里只会多一个空行，不影响格式。
-    digest = _today_push_digest(slot)
+    # 轮换首轮补长上下文：新会话看不到此前轮全文，只靠加长 digest 兜「避免重复」
+    digest = _today_push_digest(slot, fresh=bool(M.ai_fresh_args(
+        _ROUND_AI_TOK.get("calls", 0) == 0)))
     # ⚠⚠ 2026-11-07（复核 F11）：「鼓励写建议」与「不给建议」曾同时出现在同一个 prompt里。
     # 下面这段原先是**无条件**的，而 SLOTS 里的规则又写着：
     #   09:25 「**不给买卖动作**，盘前只做信息准备」
@@ -5878,7 +5891,8 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             # 按 `*ai_tools_args()` 的 Starred 节点扫描本调用点。
             [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),
              *M.ai_effort_args(),
-             *M.ai_output_args(), *M.ai_tools_args()],
+             *M.ai_output_args(), *M.ai_tools_args(),
+             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],
             first_byte_limit=_fb_limit,
             total_limit=_budget,
             stdin_text=prompt,

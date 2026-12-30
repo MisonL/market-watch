@@ -7132,6 +7132,85 @@ def _main(ok_all):
                 print(f"  ⚠️  AI 驱动接线检查跳过（{type(_edv).__name__}: "
                       f"{_edv}）—— 计入未验证")
                 _unverified[0] += 1
+            # 会话轮换上限（2026-12-30，调研稿 docs/process/2026-12-30-ai-session-
+            # optimization-research.md）：[实测] 全天 resume 单会话把 ai_in 撑到 30 万+、
+            # 历史重放按全价计费（12-30 日 $11.04），网关缓存 TTL≤10min 救不回 →
+            # 上轮输入到达上限时由桥开新会话。守四件事，任一"改一半"都等于闸门不存在：
+            # 判界方向 / 只给首调 / 桥认识旗标 / 调用点接线。判据全走确定性注入
+            # （盘前没有当日轮次，靠环境态的判据在 10:35 必假绿）。
+            try:
+                _fr_ok = (M2.ai_rotate_due(prev_in=80_000, cap=80_000) is True
+                          and M2.ai_rotate_due(prev_in=79_999, cap=80_000) is False
+                          and M2.ai_rotate_due(prev_in=9_999_999, cap=0) is False)
+                if not _fr_ok:
+                    print("  ❌ 会话轮换判界异常（应为上轮输入≥上限才转、cap<=0 恒停用）"
+                          " —— 方向反了或停用被吞，上限形同不存在")
+                    ok_all = False
+                elif M2.ai_fresh_args(round_first=False, due=True) != []:
+                    print("  ❌ 重写轮仍带旗标 —— 重写会再开一个新会话，看不到本轮"
+                          "首版正文，拦截重写反馈空转")
+                    ok_all = False
+                else:
+                    print("  ✅ 会话轮换判界正确（到阈才转、只给首调、可停用）")
+            except Exception as _efr:
+                print(f"  ⚠️  轮换判界检查跳过（{type(_efr).__name__}: "
+                      f"{_efr}）—— 计入未验证")
+                _unverified[0] += 1
+            try:
+                import ai_sdk_run as _BR_fr
+                _o_fr = _BR_fr._parse(["-p", "--fresh-session"])
+                if _o_fr.get("fresh") is not True:
+                    print("  ❌ SDK 桥不认识 --fresh-session（解析结果不为 True）"
+                          " —— analyze 传了旗标桥会当未知参数报错，AI 整轮退模板")
+                    ok_all = False
+                else:
+                    print("  ✅ 桥已接 --fresh-session 解析")
+            except SystemExit:
+                print("  ❌ SDK 桥不认识 --fresh-session（按未知参数直接拒收）"
+                      " —— 轮换两端断线，生产调用会整轮报错")
+                ok_all = False
+            except Exception as _ebr:
+                print(f"  ⚠️  桥旗标解析检查跳过（{type(_ebr).__name__}: "
+                      f"{_ebr}）—— 计入未验证")
+                _unverified[0] += 1
+            try:
+                import ast as _ast_fr
+                _ap_fr = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)), "analyze.py")
+                _at_fr = _ast_fr.parse(open(_ap_fr, encoding="utf-8").read())
+                _need_fr = _wired_fr = 0
+                for _n_fr in _ast_fr.walk(_at_fr):
+                    if not (isinstance(_n_fr, _ast_fr.Call)
+                            and getattr(_n_fr.func, "attr", "")
+                            == "run_with_idle_watchdog"):
+                        continue
+                    _av_fr = _n_fr.args[0] if _n_fr.args else None
+                    if not isinstance(_av_fr, _ast_fr.List):
+                        continue
+                    _st_fr = {
+                        getattr(_el.value.func, "attr", "")
+                        for _el in _av_fr.elts
+                        if isinstance(_el, _ast_fr.Starred)
+                        and isinstance(_el.value, _ast_fr.Call)}
+                    if "ai_tools_args" in _st_fr:
+                        _need_fr += 1
+                        if "ai_fresh_args" in _st_fr:
+                            _wired_fr += 1
+                if _need_fr and _wired_fr < _need_fr:
+                    print(f"  ❌ 生产 AI 调用点（{_wired_fr}/{_need_fr}）没拼 "
+                          f"ai_fresh_args() —— 轮换函数写了但线没接，"
+                          f"会话仍全天 resume 一个")
+                    ok_all = False
+                elif _need_fr:
+                    print(f"  ✅ 轮换在调用点接线（{_need_fr} 处）；今日口径：上限 "
+                          f"{M2.ai_fresh_threshold()} / 上轮输入 {M2.ai_prev_ai_in()}")
+                else:
+                    print("  ⚠️  未找到生产 AI 调用点 —— 计入未验证")
+                    _unverified[0] += 1
+            except Exception as _ewr:
+                print(f"  ⚠️  轮换接线检查跳过（{type(_ewr).__name__}: "
+                      f"{_ewr}）—— 计入未验证")
+                _unverified[0] += 1
             # 单轮 AI 预算接线（2026-10-26 加）：治"慢轮吞调度"。
             # `[实测]` 当天 11 次触发被 launchd 丢弃（占盘内有效轮次 20%），
             # 09:25 那轮 AI 跑了 1171s、整轮 1313s，期间 4 次触发丢失。

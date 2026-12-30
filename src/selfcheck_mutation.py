@@ -990,10 +990,12 @@ MUTANTS = [
      "analyze.py",
      '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),\n'
      '             *M.ai_effort_args(),\n'
-     '             *M.ai_output_args(), *M.ai_tools_args()],',
+     '             *M.ai_output_args(), *M.ai_tools_args(),\n'
+     '             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],',
      '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),\n'
      '             *M.ai_effort_args(),\n'
-     '             *M.ai_output_args()],',
+     '             *M.ai_output_args(),\n'
+     '             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],',
      "[AI 通道] 生产 AI 调用必须拼 ai_tools_args()（禁用内置工具）"
      "—— 否则模型会为数字数去调 Bash/Write，非交互下被拒白等一轮",
      "没拼 ai_tools_args"),
@@ -1009,6 +1011,32 @@ MUTANTS = [
      "[AI 通道] ai_tools_args() 必须产出 ['--tools', '']"
      "（少了空串会让 CLI 把下一个 argv 当 tools 值吃掉）",
      "ai_tools_args() 应为"),
+
+    # --- 会话轮换（2026-12-30 调研稿落地，四线各防一手"改一半"）---
+    ("ai-rotate-direction-flipped",
+     "marketlib.py",
+     "    return prev_in >= cap",
+     "    return prev_in <= cap",
+     "[会话轮换] 判界方向反（小输入就轮、真超阈不轮）—— 80k 上限形同不存在",
+     "会话轮换判界异常"),
+    ("ai-fresh-ignores-round-first",
+     "marketlib.py",
+     "    if not round_first:\n        return []",
+     "    if not round_first and False:\n        return []",
+     "[会话轮换] 重写轮也开新会话 —— 拦截重写看不到本轮首版正文，反馈空转",
+     "重写轮仍带旗标"),
+    ("bridge-fresh-flag-unparsed",
+     "ai_sdk_run.py",
+     '        elif a == "--fresh-session":\n            o["fresh"] = True\n            i += 1\n',
+     "",
+     "[会话轮换] 桥丢了对 --fresh-session 的解析 —— analyze 传旗标=未知参数报错，AI 整轮退模板",
+     "SDK 桥不认识 --fresh-session"),
+    ("analyze-fresh-unwired",
+     "analyze.py",
+     '*M.ai_output_args(), *M.ai_tools_args(),\n             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],',
+     '*M.ai_output_args(), *M.ai_tools_args()],',
+     "[会话轮换] 函数与旗标都在、调用点没拼 —— 会话仍全天 resume 一个，膨胀原样保留",
+     "没拼 ai_fresh_args"),
 
     # --- SDK 驱动（2026-12-09 用户指令：所有调用 claude code 的地方用 SDK）---
     # 三条一组：前缀退回 CLI 本体 / 生产调用点没接线 / 桥文件失踪。
@@ -1526,7 +1554,7 @@ MUTANTS = [
     # 即应报「ai_analyze 未调用 _today_push_digest」。
     ("digest-not-injected",
      "analyze.py",
-     "    digest = _today_push_digest(slot)",
+     "    digest = _today_push_digest(slot, fresh=bool(M.ai_fresh_args(\n        _ROUND_AI_TOK.get(\"calls\", 0) == 0)))",
      "    digest = ''  # 注入：前文不再注入 prompt",
      "ai_analyze 不再调 _today_push_digest → 「不要重复」规则不可执行"),
 

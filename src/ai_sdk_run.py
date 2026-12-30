@@ -30,6 +30,9 @@ stdout 映射（硬约束：紧凑分隔符、中文不转义。marketlib 的
 text 模式（--output-format text）：结束时一次性输出正文。
 
 会话（常驻上下文）：`state/ai_session.json = {"date","session_id"}`。
+`--fresh-session`（2026-12-30 轮换）：当日账本即使匹配也**不 resume**，本轮
+起新会话并在结束后把新 session_id 写回账本——重写/重试不得再带该旗标，
+否则会连新会话历史一起丢掉（判界与接线见 marketlib.ai_fresh_args）。
 同一 "AI 交易日" 内逐轮 `--resume`；分界 08:30（与 warm 对齐，之前算前一日）。
 跨日、resume 失败、或 resume 后空产出/错误 -> 回退新会话重试一次。
 `CLAUDE_CONFIG_DIR` 指到 `state/claude`（随 state 卷持久化，容器重建不丢
@@ -70,7 +73,7 @@ def _parse(argv):
     """
     o = {"model": None, "effort": None, "output": "text",
          "partial": False, "tools": None, "cli_path": None,
-         "scope": "main", "prompt": []}
+         "scope": "main", "prompt": [], "fresh": False}
     _val = {"--model": "model", "--effort": "effort",
             "--output-format": "output", "--tools": "tools",
             "--cli-path": "cli_path", "--session-scope": "scope"}
@@ -84,6 +87,9 @@ def _parse(argv):
                 raise SystemExit(f"ai_sdk_run: 参数 {a} 缺值")
             o[_val[a]] = argv[i + 1]
             i += 2
+        elif a == "--fresh-session":
+            o["fresh"] = True
+            i += 1
         elif a == "--include-partial-messages":
             o["partial"] = True
             i += 1
@@ -226,8 +232,11 @@ async def _run(o, prompt, cli, cfg, sdk_mod):
         led = _ledger_path(M, o.get("scope") or "main")
         key = _session_key()
         d = _load_ledger(led)
-        if d.get("date") == key:
+        if d.get("date") == key and not o["fresh"]:
             sid = d.get("session_id") or None
+        elif d.get("date") == key and o["fresh"]:
+            # 轮换留痕：stderr 进 watch 日志，归因「这轮为什么是新会话」
+            _err("按上限开新会话（--fresh-session，上轮历史输入超阈）")
     except Exception as e:
         _err(f"会话账本不可用（按新会话继续）: {e}")
 

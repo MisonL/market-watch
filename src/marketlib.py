@@ -1544,6 +1544,87 @@ def ai_usage_totals(u):
             _cost)
 
 
+# 会话轮换上限（2026-12-30，调研稿 docs/process/2026-12-30-ai-session-optimization-research.md）。
+# ⚠️ 依据 [实测]：简报轮全天 resume 一个会话，历史重放按未缓存输入全价计费
+#   （12-30：ai_in 19,754→303,212、单轮 $0.40→$1.59、日 $11.04）。网关缓存
+#   TTL ≤10min 且 `ENABLE_PROMPT_CACHING_1H` 无效果（12-30 双组探针互证），
+#   保缓存救不了长会话 → 上一 AI 轮输入到达上限，本轮由桥开新会话。
+#   80k = 单轮成本封顶 ~$0.65（拟合入价 $4.88/M + 基数 19.7k）。
+#   热停：config.json `"ai_fresh_session_in": 0`（回到全天一会话）。
+AI_FRESH_IN_DEFAULT = 80_000
+
+
+def ai_fresh_threshold():
+    """轮换上限。`conf/config.json` 的 `ai_fresh_session_in` 可覆盖；
+    文件缺失取默认；值坏（非整数/布尔）取默认并留日志——**0 与负数是合法
+    停用值**，不能和坏值混在同一分支里静默吞掉。"""
+    _v = None
+    try:
+        import json as _json
+        with open(p_conf("config.json"), encoding="utf-8") as f:
+            _c = _json.load(f)
+        if isinstance(_c, dict) and "ai_fresh_session_in" in _c:
+            _v = _c["ai_fresh_session_in"]
+    except FileNotFoundError:
+        return AI_FRESH_IN_DEFAULT
+    except Exception as e:
+        log(f"config.json 读取失败，轮换上限取默认 {AI_FRESH_IN_DEFAULT}: {e}")
+        return AI_FRESH_IN_DEFAULT
+    if isinstance(_v, bool):
+        return AI_FRESH_IN_DEFAULT
+    try:
+        return int(_v)
+    except (TypeError, ValueError):
+        log(f"ai_fresh_session_in 非法值 {_v!r}，取默认 {AI_FRESH_IN_DEFAULT}")
+        return AI_FRESH_IN_DEFAULT
+
+
+def ai_prev_ai_in(day=None):
+    """今天**最近一条带用量轮次**的 ai_in；没有（当天首轮/文件坏/脏值）返回 0。"""
+    _day = day or time.strftime("%Y-%m-%d")
+    try:
+        import runlog as _RL
+        rows = _RL.read(_RL.RUNS)
+    except Exception:
+        return 0
+    for r in reversed(rows or []):
+        if not isinstance(r, dict):
+            continue
+        if not str(r.get("t", "")).startswith(_day):
+            continue
+        _v = r.get("ai_in")
+        if _v is None or isinstance(_v, bool):
+            continue
+        try:
+            return max(int(float(str(_v).strip())), 0)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def ai_rotate_due(prev_in=None, cap=None):
+    """本轮首个 AI 调用是否该开新会话。判界单源（argv 与 prompt digest 共用）。"""
+    if cap is None:
+        cap = ai_fresh_threshold()
+    if cap <= 0:
+        return False
+    if prev_in is None:
+        prev_in = ai_prev_ai_in()
+    return prev_in >= cap
+
+
+def ai_fresh_args(round_first=True, due=None):
+    """给 SDK 桥的 `--fresh-session` 参数。
+    ⚠️ 只给**本轮首个**调用：重写/重试必须续上本轮刚开的新会话，
+    否则重写看不到上一版正文（extra 里的「上一版被拦截」反馈会指空）。
+    `due` 仅供守卫/自检以确定性输入复算判界（生产不传）。"""
+    if not round_first:
+        return []
+    if due is None:
+        due = ai_rotate_due()
+    return ["--fresh-session"] if due else []
+
+
 def ai_extract_text(raw: str) -> str:
     """从 claude CLI stdout 取出**正文**文本。
 
