@@ -183,15 +183,37 @@ except Exception:
 
 # ---------------- 工具：联网（三个 CLI，禁内置搜索） ----------------
 
+_FB_CHANNELS = ("firecrawl", "keenable")
+
+
+def _fb_account(args: list[str], ok: bool) -> None:
+    """agent 联网调用的归因记账：只进归因榜的「mw-agent」主机桶。
+
+    ⚠️ 刻意不写 `_fb_stat` 的通道级 ok/fail —— 那是「主链兜底健康度」口径，
+    agent 的常规搜索会把它稀释成假象；按主机的 `_fb_host_bump` 才回答
+    「谁在烧额度」，与自检探针单列「探针」桶同款。记账异常绝不影响搜索。
+    MW_DIR 沙箱经 marketlib 同真值源生效，测试进程不会写穿生产根。"""
+    if not args or args[0] not in _FB_CHANNELS:
+        return
+    try:
+        import marketlib as _M
+        _M._fb_host_bump(args[0], "mw-agent", bool(ok))
+    except Exception:
+        pass
+
+
 def _run_cli(args: list[str], timeout: int) -> str:
     try:
         r = subprocess.run(args, capture_output=True, text=True,
                            timeout=timeout, env=_env)
         out = (r.stdout or "").strip()
+        _fb_account(args, bool(out) and r.returncode == 0)
         return out if out else f"(exit {r.returncode}) {(r.stderr or '')[:200]}"
     except subprocess.TimeoutExpired:
+        _fb_account(args, False)
         return f"(超时 {timeout}s)"
     except Exception as e:
+        _fb_account(args, False)
         return f"(异常 {e})"
 
 
