@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- **AI 会话轮换上限（80k 阈值）**（2026-12-30，调研稿
+  `docs/process/2026-12-30-ai-session-optimization-research.md` 拍板落地）。
+  `[实测]` 全天 resume 一个会话使历史重放按未缓存输入全价计费：12-30 首个
+  干净账本日 ai_in 19,754→303,212（每轮 +26k）、单轮 $0.40→$1.59、日估算
+  $11.04；且网关缓存 TTL ≤10 分钟不可拉长（双组探针：600s 间隔 A/B 组
+  cache_read 均为 0，`ENABLE_PROMPT_CACHING_1H` 无效果；生产 14:34 重写轮
+  命中 234k 证明短间隔缓存本来是通的）。修法：上一 AI 轮输入 ≥80,000 时
+  本轮首调由桥开新会话（`ai_sdk_run --fresh-session`），重写/重试仍续本轮
+  新会话；轮换首轮 digest 自动多带一行正文补「避免重复」上下文。热停在
+  `conf/config.json` 的 `"ai_fresh_session_in": 0`。
+  `[实测]` 守卫：`tests/test_ai_session_rotation.py` 25 项断言 + 5 处变异
+  注入全红（判界方向/首调守卫/桥解析/调用点接线/digest 分支）；selfcheck
+  新增 `[会话轮换上限]` 段（判据全走确定性注入，盘前跑不假绿）+ 4 条变异锚，
+  锚完整性 436 条 0 失配。
+  ⚠️ 口径变更：`Σai_cost == ai_cost_seen.total` 闭环恒等式**只在无轮换日成立**，
+  面板与校验一律以 `ai_usage_rollup` 逐行求和为准（本次调研已核 webui 无恒等式依赖）。
+
+
 ## [release-2026-12-29]（镜像 `mw-sdk-20261219.51`）
 
 > 本版在生产运行一天半（`.43` 12-28 19:13 起），含今天全部改动：AI 用量上面板、

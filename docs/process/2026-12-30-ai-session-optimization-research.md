@@ -49,6 +49,7 @@
 - 路线 C（CLI auto-compact，设 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`）：**排除**。变量真实且有官方记载（env-vars/model-config：优先级最高、<100000 抬底、k 后缀需 v2.1.304+，镜像 CLI 钉 2.1.335 支持）`[文档]`。「今日没压」不靠档值猜测，账本自证：ai_in 19,754→303,212 全天严格单调无回落，压缩必致回落重置 `[实测]`（默认档数值快照未定位到原文；且「无回落」本身就反证当日窗口高于 303K 或压缩未启用——无论哪种，「今日没压」都成立。排除依据是多因：压缩总结 = CLI 侧额外一次整段重放的重成本请求 `[文档]`、摘要质量与时机不可归因、不可变异测试，与铁律冲突——即便 D 成立令常规重放变廉价，这一次仍是额外且不可归因的）。仅当 D 探针失败且 B 实现被否时作退路重议。
 - 路线 D（新，探针级）：修缓存链路——官方 1h 开关 `ENABLE_PROMPT_CACHING_1H`（可经 `options.env` 传 CLI）+ TTL 边界实测（间隔 6-59 分钟的受控探针轮）。若成立，保留 resume 可把重放读价打到 ~$0.44/M（今日拟合）；但 1h 档缓存**写**费率高于 5m 档（标准价目 ~2.0× vs 1.25× `[文档]`），每轮新增前缀按高价写——探针必须按「写溢价 vs 读节省」合算净收益再定，不能只看读单价；净成立则全日成本可能低于 B，届时 A/B 再议。注意：settings 文件 env 块可覆盖 options.env、默认 settingSources 会带入用户全局配置（含 autoCompactWindow/mcpServers）——容器内显式核对 `[文档]`。探针成本 <$1，盘后手动可做，**先于任何代码改动**。
 - 正交搭车项：C 区前移 + 消 `{wordmax}`/`{extra}`/`{_advice_rule}` 三变体（纯模板工程，无行为风险）——这是 D 兑现的前提；plan.md 更新（本就欠着，占单轮 prompt 11.6% 且认知已过期 8 个交易日，属内容风险不是成本问题）。
+  **12-30 盘后状态**：D 探针判负（见 §8），前移失去当下兑现渠道，**本次不实施**；plan.md 已由调研 Agent 盘后轮 `update_plan_section` 刷新至 12-30 版（生产 mtime 16:29，抽查上证 +0.59% 与 watch.log 推送留痕一致），自检过期闸明日 10:35 预期转绿。
 
 ## 6. 推荐与后续
 
@@ -72,3 +73,19 @@
 - resume/forkSession 与转录 jsonl 语义：docs.claude.com/en/docs/claude-code/agent-sdk/sessions
 - auto-compact 变量官方零记载（仅 hooks CLI 文档提到开关；issue #46157 佐证存在但未记录）：docs.claude.com/en/docs/claude-code/hooks
 - tools=[] 不禁 MCP、`settingSources` 默认带入用户全局设置：docs.claude.com/en/docs/claude-code/settings、agent-sdk/python README
+
+## 8. 探针实测结果与落地（12-30 盘后补记）
+
+- **D 探针判负**（容器内真调用，scope=dprobeA/B，结果曾落 `state/cache/dprobe_result.json`
+  后被缓存清扫回收，关键值转录于此）：A1/B1 首轮 `in≈9k、cache_write=0`；
+  600 秒后 A2/B2 均 `cache_read=0、cache_write≈16.7k、input 个位数`——
+  **`ENABLE_PROMPT_CACHING_1H` 在本网关无差别生效，1h 档延长缓存这条路不通**；
+  重放要么读缓存（间隔≤TTL）要么整体重写（1.25×），TTL 实测 ≤10min。
+  对照组（60s 三连）脚本自身 rc=2 未跑成，但「短间隔能命中」已由生产 14:34
+  重写轮（间隔 61s、cache_read=234,014）实证，不影响结论。
+- **另核实**：容器环境已显式注入 `CLAUDE_CODE_AUTO_COMPACT_WINDOW=800k`
+  （docker inspect 实测）——auto-compact 在日内阈值之上，本就不触发，
+  路线 C 的排除与环境事实一致。
+- **落地**：按 §6 走路线 B，阈值 80k；改动与守卫见 CHANGELOG [Unreleased]。
+  D 的失败使 §3 「前移+消变体」的排序收益失去兑现渠道（TTL 太短），
+  **本次不实施**，避免无收益的模板改动风险——若未来网关缓存改善再启。
