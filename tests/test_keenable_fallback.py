@@ -269,9 +269,12 @@ try:
         check(not _boom, "firecrawl 成功时仍调用了 keenable —— 白白多付一次云端往返")
 
         # firecrawl 失败 -> keenable 接上
+        # ⚠️ 必须换 URL：上一条断言（fc 成功）已把 `kc-test.example/api` 写进
+        # 轮内 memo（同轮同 URL 共享一次兜底 = 12-29 的既定产品语义），复用
+        # 同 URL 测链序只会测到 memo。链路切换语义在非复用 URL 上验证。
         M.firecrawl_json = lambda *a, **k: None
         M.keenable_json = lambda *a, **k: {"src": "kc"}
-        _r2 = M._fallback_get("https://kc-test.example/api", host="kc-test.example")
+        _r2 = M._fallback_get("https://kc-test2.example/api", host="kc-test2.example")
         check(_r2 == {"src": "kc"}, f"firecrawl 失败后 keenable 未接上: {_r2!r}")
 
         # 全败 + probe=True：不记站点连击（承诺与 cj(probe=True) 一致）
