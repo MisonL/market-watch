@@ -7178,6 +7178,18 @@ def _main(ok_all):
                 _ap_fr = os.path.join(
                     os.path.dirname(os.path.abspath(__file__)), "analyze.py")
                 _at_fr = _ast_fr.parse(open(_ap_fr, encoding="utf-8").read())
+                # 12-31 调用点改为单源形态：argv 拼 *(["--fresh-session"] if
+                # _fresh_now else [])，判定挪进 _fresh_now = ai_fresh_args(...) 赋值。
+                # 接线=两形齐备：argv 里有引用 _fresh_now 的 Starred，且 _fresh_now
+                # 确由 ai_fresh_args 判定（只查旧形会把接好线的新形态误报成没接）。
+                _fresh_assign = False
+                for _an_fr in _ast_fr.walk(_at_fr):
+                    if (isinstance(_an_fr, _ast_fr.Assign)
+                            and getattr(_an_fr.targets[0], "id", "") == "_fresh_now"
+                            and any(isinstance(_s_fr, _ast_fr.Call)
+                                    and getattr(_s_fr.func, "attr", "") == "ai_fresh_args"
+                                    for _s_fr in _ast_fr.walk(_an_fr.value))):
+                        _fresh_assign = True
                 _need_fr = _wired_fr = 0
                 for _n_fr in _ast_fr.walk(_at_fr):
                     if not (isinstance(_n_fr, _ast_fr.Call)
@@ -7187,16 +7199,16 @@ def _main(ok_all):
                     _av_fr = _n_fr.args[0] if _n_fr.args else None
                     if not isinstance(_av_fr, _ast_fr.List):
                         continue
-                    _st_fr = {
-                        getattr(_el.value.func, "attr", "")
-                        for _el in _av_fr.elts
-                        if isinstance(_el, _ast_fr.Starred)
-                        and isinstance(_el.value, _ast_fr.Call)}
-                    if "ai_tools_args" in _st_fr:
+                    _st_fr = [_el for _el in _av_fr.elts
+                              if isinstance(_el, _ast_fr.Starred)]
+                    if any(isinstance(_el.value, _ast_fr.Call)
+                           and getattr(_el.value.func, "attr", "") == "ai_tools_args"
+                           for _el in _st_fr):
                         _need_fr += 1
-                        if "ai_fresh_args" in _st_fr:
+                        if any("_fresh_now" in _ast_fr.dump(_el.value)
+                               for _el in _st_fr):
                             _wired_fr += 1
-                if _need_fr and _wired_fr < _need_fr:
+                if _need_fr and (_wired_fr < _need_fr or not _fresh_assign):
                     print(f"  ❌ 生产 AI 调用点（{_wired_fr}/{_need_fr}）没拼 "
                           f"ai_fresh_args() —— 轮换函数写了但线没接，"
                           f"会话仍全天 resume 一个")
@@ -7214,7 +7226,11 @@ def _main(ok_all):
             # 轮换有效性验收（2026-12-31，调研稿三日验收的自动化）：
             # 读当天 runs 行判 max_in 是否被压住、越阈轮是否有 ai_rot 留痕。
             try:
-                _rows_hr = [ _r_hr for _r_hr in (_Msc.RL.read(_Msc.RL.RUNS) or [])
+                # ⚠️ 不能用 M2.RL —— marketlib.RL 是 RateLimiter 实例不是
+                # runlog 模块（12-31 抽取实测 AttributeError）。读 runs 走
+                # runlog.read(runlog.RUNS)，与 ai_prev_ai_in 同一通路。
+                import runlog as _RL_hr
+                _rows_hr = [ _r_hr for _r_hr in (_RL_hr.read(_RL_hr.RUNS) or [])
                              if isinstance(_r_hr, dict) and str(_r_hr.get("t", "")).startswith(
                                  __import__("time").strftime("%Y-%m-%d")) ]
                 _st_hr, _dt_hr = M2.ai_rotation_health(_rows_hr)
@@ -14950,7 +14966,12 @@ def _main(ok_all):
                     return _c10
 
                 _c10 = _cap10(None)
-                if _c10.get("p") != 20 or _c10.get("f") != 40:
+                # ⚠️ 2026-12-31：变异回归/integrity 的子进程带 MW_PROBE_NO_CLOUD=1
+                # （额度保护，探针不打云端），此时 f/k 缺席是预期行为——只核 p。
+                # 生产容器不设该变量，f=40 仍被完整核住。
+                if _c10.get("p") != 20 or (
+                        not os.environ.get("MW_PROBE_NO_CLOUD")
+                        and _c10.get("f") != 40):
                     _bad5 += 1
                     print(f"  ❌ 未设截止时兜底超时被改了（{_c10}）—— "
                           f"不得误伤无截止场景")

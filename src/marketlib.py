@@ -1563,8 +1563,15 @@ def ai_fresh_threshold():
         import json as _json
         with open(p_conf("config.json"), encoding="utf-8") as f:
             _c = _json.load(f)
-        if isinstance(_c, dict) and "ai_fresh_session_in" in _c:
-            _v = _c["ai_fresh_session_in"]
+        if not isinstance(_c, dict):
+            log(f"轮换上限：config.json 顶层不是对象（{type(_c).__name__}），"
+                f"取默认 {AI_FRESH_IN_DEFAULT}")
+            return AI_FRESH_IN_DEFAULT
+        if "ai_fresh_session_in" not in _c:
+            # 缺键=按默认运行，是合法配置态（12-31 实测：缺键走坏值分支，
+            # 每轮刷两行「非法值 None」，把真坏值淹在噪音里）。
+            return AI_FRESH_IN_DEFAULT
+        _v = _c["ai_fresh_session_in"]
     except FileNotFoundError:
         return AI_FRESH_IN_DEFAULT
     except Exception as e:

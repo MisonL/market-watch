@@ -196,4 +196,12 @@ check('_Msc._FB_STATS_FILE]' in _ssrc and "_prod_probe_host_pollution" in _ssrc,
       "守卫接线断了（清单或调用被删）")
 check("ai_rotation_health(_rows_hr)" in _ssrc, "自检没接轮换验收判据")
 check("holiday_expiry_status()" in _ssrc, "自检没接日历临期判据")
+# ---------- 13. 自检段自身通路（12-31 .53 首启即崩的回归：判据对、通路错）----------
+check("_Msc.RL.read" not in _ssrc and "M2.RL.read" not in _ssrc,
+      "验收段用了 M.RL.read —— marketlib.RL 是 RateLimiter 实例（无 read），段首启即崩")
+check("_RL_hr.read(_RL_hr.RUNS)" in _ssrc, "验收段没有走 import runlog 的正确通路")
+check('"ai_fresh_args" in _st_fr' not in _ssrc,
+      "接线检查退回旧形态——只认 Starred ai_fresh_args，会把单源 _fresh_now 误报成没接")
+check("_fresh_assign" in _ssrc and '"_fresh_now" in _ast_fr.dump' in _ssrc,
+      "接线检查缺两形判据（argv 引用 _fresh_now + 赋值单源）")
 print(f"ALL PASS（{_ok} 项断言）会话轮换判界与接线")
