@@ -530,6 +530,7 @@ def run(script: str, status: Status, phase: str = "end", t0=None,
         ai_stall: str | None = None,
         ai_in: int | None = None, ai_out: int | None = None,
         ai_cache_read: int | None = None, ai_cost: float | None = None,
+        ai_rot: bool | None = None,
         with_beat: bool = True):
     # 每一轮都落一次心跳（不分 phase）—— 它只回答“这个任务最近一次真正
     # 跑起来是什么时候”。主链路**停摆**是唯一没有任何信号的故障形态
@@ -615,7 +616,8 @@ def run(script: str, status: Status, phase: str = "end", t0=None,
     # 长度，含逐字 delta，判断不了 prompt 是否膨胀）。四个都是缺省不写：
     # 取不到用量（老驱动/文本模式）就不该写 0 冒充"用了 0 token"。
     for _k, _v, _t in (("ai_in", ai_in, int), ("ai_out", ai_out, int),
-                       ("ai_cache_read", ai_cache_read, int)):
+                       ("ai_cache_read", ai_cache_read, int),
+                       ("ai_rot", ai_rot, bool)):
         if _v is None:
             continue
         try:

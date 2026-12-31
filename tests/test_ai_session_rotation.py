@@ -114,16 +114,21 @@ except SystemExit:
 _asrc = open(os.path.join(_HERE, "..", "src", "analyze.py"), encoding="utf-8").read()
 _atree = ast.parse(_asrc)
 _wired = False
+_fresh_assign = False
 for node in ast.walk(_atree):
     if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "run_with_idle_watchdog":
         argv0 = node.args[0] if node.args else None
         if isinstance(argv0, ast.List):
             for el in argv0.elts:
-                if (isinstance(el, ast.Starred) and isinstance(el.value, ast.Call)
-                        and isinstance(el.value.func, ast.Attribute)
-                        and el.value.func.attr == "ai_fresh_args"):
-                    wired = True
-check(wired, "生产调用点没把 ai_fresh_args 拼进 argv（函数加了线没接=白写）")
+                if (isinstance(el, ast.Starred)
+                        and "_fresh_now" in ast.dump(el.value)):
+                    _wired = True
+    if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_fresh_now":
+        for _sub in ast.walk(node.value):
+            if isinstance(_sub, ast.Call) and getattr(_sub.func, "attr", "") == "ai_fresh_args":
+                _fresh_assign = True
+check(_wired, "调用点 argv 没拼 _fresh_now 条件（线没接=白写）")
+check(_fresh_assign, "_fresh_now 不是由 ai_fresh_args 判定（判定单源被绕开）")
 
 # ---------- 6. digest fresh 加长 ----------
 _dt = ast.parse(_asrc)
@@ -140,4 +145,55 @@ check("半导体主力" not in plain, "默认仍只取标题行（不撑胖常�
 check("半导体主力" in fresh, "轮换首轮应多带一行正文")
 check(fresh.count("11:30") >= 1, "digest 标题保留")
 
+
+
+# ---------- 7. ai_rot 留痕（12-31 缺陷回归：桥 stderr 成功轮被丢弃）----------
+check("ai_rot=bool(_ROUND_AI_ROT[0])" in _asrc, "runs 行没恒写 ai_rot 布尔（升级日判据依赖标记可见）")
+check("会话轮换：上轮输入" in _asrc and "_ROUND_AI_ROT[0] = True" in _asrc,
+      "analyze 侧无轮换留痕（日志+标志）")
+check("_ROUND_AI_ROT[0] = False" in _asrc, "轮首没重置 ai_rot（上一轮残留会造假留痕）")
+
+# ---------- 8. 轮换验收纯函数 ----------
+check(M.ai_rotation_health([]) [0] == "none", "空轮应为 none")
+check(M.ai_rotation_health([{"ai_in": 20000}, {"ai_in": 101607, "ai_rot": True}], cap=80000)[0] == "ok",
+      "正常压回应判 ok")
+check(M.ai_rotation_health([{"ai_in": 200000}], cap=80000)[0] == "fail",
+      "max_in 超上限+余量必须 fail")
+check(M.ai_rotation_health([{"ai_in": 90000, "ai_rot": False}], cap=80000)[0] == "fail",
+      "有标记日越阈却无 True 留痕必须 fail（留痕丢失比不轮更难查）")
+check(M.ai_rotation_health([{"ai_in": 90000}], cap=80000)[0] == "ok",
+      "升级日过渡（越阈但零标记）必须接受而不是假红")
+check(M.ai_rotation_health([{"ai_in": 999999}], cap=0)[0] == "ok",
+      "停用态不做有效性判定")
+
+# ---------- 9. 日历临期 ----------
+import datetime as _dtm
+_ok0, _d0 = M.holiday_expiry_status(today=_dtm.date(2026, 12, 31))
+check(_ok0 is True, f"当前表覆盖应 ok：{_d0}")
+_ok1, _d1 = M.holiday_expiry_status(today=_dtm.date(2027, 9, 1), warn_days=120)
+check(_ok1 is False, "临期必须告警（2027-10-07 表尾前 120 天内）")
+_ok2, _d2 = M.holiday_expiry_status(today=_dtm.date(2028, 1, 1))
+check(_ok2 is False, "过期必须红")
+
+# ---------- 10. 内部口径泄漏封堵（_capped_note 措辞 + 硬要求条款）----------
+_fd2 = next(n for n in _atree.body if isinstance(n, ast.FunctionDef) and n.name == "_capped_note")
+_ns3 = {}
+exec(compile(ast.Module(body=[_fd2], type_ignores=[]), "analyze", "exec"), _ns3)
+_note = _ns3["_capped_note"]({"members_capped": ["a"] * 5, "members_cap": 600})
+check(_note.startswith("（内部口径") and "不要转述" in _note,
+      f"截断脚注未改为内部口径形态: {_note[:60]}")
+check("600 只" in _note, "上限数值必须仍然给到模型（弱化措辞要用）")
+check("接口上限、成分股数量、抓取方式" in _asrc, "硬要求没有『内部口径一律不转述』总条款")
+
+# ---------- 11. 自检守卫清单含归因账本 + 探针带 probe=True ----------
+_ssrc = open(os.path.join(_HERE, "..", "src", "selfcheck.py"), encoding="utf-8").read()
+check("_Msc._FB_STATS_FILE]" in _ssrc, "_prod_probe_host_pollution 清单没有 fallback_stats")
+check('"http://x.test/a", timeout=20, probe=True' in _ssrc, "keenable 探活调用漏 probe=True（假主机名会污染归因榜首）")
+# ---------- 12. 调度器完成回执 + 自检接线 ----------
+_psrc = open(os.path.join(_HERE, "..", "src", "scheduler.py"), encoding="utf-8").read()
+check("完成 rc=0 用时" in _psrc, "scheduler 没有 rc=0 完成行（docker logs 仍是半盲）")
+check('_Msc._FB_STATS_FILE]' in _ssrc and "_prod_probe_host_pollution" in _ssrc,
+      "守卫接线断了（清单或调用被删）")
+check("ai_rotation_health(_rows_hr)" in _ssrc, "自检没接轮换验收判据")
+check("holiday_expiry_status()" in _ssrc, "自检没接日历临期判据")
 print(f"ALL PASS（{_ok} 项断言）会话轮换判界与接线")

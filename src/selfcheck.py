@@ -7211,6 +7211,35 @@ def _main(ok_all):
                 print(f"  ⚠️  轮换接线检查跳过（{type(_ewr).__name__}: "
                       f"{_ewr}）—— 计入未验证")
                 _unverified[0] += 1
+            # 轮换有效性验收（2026-12-31，调研稿三日验收的自动化）：
+            # 读当天 runs 行判 max_in 是否被压住、越阈轮是否有 ai_rot 留痕。
+            try:
+                _rows_hr = [ _r_hr for _r_hr in (_Msc.RL.read(_Msc.RL.RUNS) or [])
+                             if isinstance(_r_hr, dict) and str(_r_hr.get("t", "")).startswith(
+                                 __import__("time").strftime("%Y-%m-%d")) ]
+                _st_hr, _dt_hr = M2.ai_rotation_health(_rows_hr)
+                if _st_hr == "fail":
+                    print(f"  ❌ 轮换验收未过：{_dt_hr}")
+                    ok_all = False
+                elif _st_hr == "none":
+                    print(f"  ℹ️  轮换验收：{_dt_hr}（不计通过，本轮无 AI 用量可验）")
+                else:
+                    print(f"  ✅ 轮换验收：{_dt_hr}")
+            except Exception as _ehr:
+                print(f"  ⚠️  轮换验收跳过（{type(_ehr).__name__}: {_ehr}）—— 计入未验证")
+                _unverified[0] += 1
+            # 节假日表临期（2026-12-31）：表到期后休市日会当交易日整年空跑
+            # 且零告警——一次性预防项，剩 <120 天置红。
+            try:
+                _ok_hx, _dt_hx = M2.holiday_expiry_status()
+                if _ok_hx:
+                    print(f"  ✅ 交易日历覆盖充足（{_dt_hx}）")
+                else:
+                    print(f"  ❌ 交易日历临期/过期：{_dt_hx} —— 需按交易所公告扩充")
+                    ok_all = False
+            except Exception as _ehx:
+                print(f"  ⚠️  日历临期检查跳过（{type(_ehx).__name__}: {_ehx}）—— 计入未验证")
+                _unverified[0] += 1
             # 单轮 AI 预算接线（2026-10-26 加）：治"慢轮吞调度"。
             # `[实测]` 当天 11 次触发被 launchd 丢弃（占盘内有效轮次 20%），
             # 09:25 那轮 AI 跑了 1171s、整轮 1313s，期间 4 次触发丢失。
@@ -14915,7 +14944,7 @@ def _main(ok_all):
                     _M5.set_data_deadline(
                         None if left is None else time.time() + left)
                     try:
-                        _M5._fallback_get("http://x.test/a", timeout=20)
+                        _M5._fallback_get("http://x.test/a", timeout=20, probe=True)
                     finally:
                         _M5.set_data_deadline(None)
                     return _c10
@@ -23626,9 +23655,12 @@ def _main(ok_all):
         # 代码路径写生产文件时，常量重定向与临时文件两层都看不见它。
         # 只扫三份「主机名 -> 状态」的诊断文件；`pending`/`feed_health`
         # 等业务状态不在此列（它们的污染由各自的隔离断言负责）。
+        # ⚠️ fallback_stats.json 必须在列 [实测 12-31]：12-30 归因榜印出
+        # 「keenable 仅归因：x.test 6」—— 探针经漏传 probe 的调用点把
+        # 假主机名写进了「谁在烧额度」的榜首，而守卫清单当时没这个文件。
         _polluted = _prod_probe_host_pollution(
             [_Msc.DEAD_HOST_FILE, _Msc.RL._HOST_FAIL_FILE,
-             _Msc._HOST_STAT_FILE])
+             _Msc._HOST_STAT_FILE, _Msc._FB_STATS_FILE])
         if _polluted:
             _bad_sc.append(
                 "自检探针把夹具主机写进了生产网络状态："

@@ -511,10 +511,16 @@ def main():
                                      f"本轮跳过 —— 慢轮吞掉了调度")
                                 next_at[name] = _hold
                         continue
-                    # 已结束：记退出码
+                    # 已结束：记退出码。⚠️ rc=0 也要打完成行（2026-12-31）：
+                    # 原先成功轮零回执，`docker logs` 视角里"启动 400 行、
+                    # 结果 0 行"——健康与看错地方不可分辨（12-31 调研 G3）。
                     _rc = _p.returncode
+                    _st0 = started_at.get(name)
                     if _rc not in (0, None):
                         _log(f"{name} 退出 rc={_rc}")
+                    else:
+                        _dur = (int(_t - _st0) if _st0 else -1)
+                        _log(f"{name} 完成 rc=0 用时 {_dur}s")
                     procs.pop(name, None)
                     started_at.pop(name, None)
 

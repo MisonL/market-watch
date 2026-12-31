@@ -48,8 +48,11 @@ h = {"_sector_meta": {"state": "complete"}, "members_capped": ["BK0800", "BK0854
 cov = A._sector_coverage(h)
 check("2 个板块" in cov and "600" in cov and "子集" in cov,
       f"披露串没写清数量/上限/子集: {cov!r}")
-check(cov.startswith("（") and cov.endswith("）"),
-      f"披露串应是完整括号（要能并进已有标注）: {cov!r}")
+# 2026-12-31 形态变更 [实测]：旧短注会被模型逐字转述进推送（12-30 的
+# 13 条里 11 条泄漏），改为「内部口径 + 不要转述」声明；首字符仍是
+# 「（」以维持 _sector_coverage 的并括号协议。
+check(cov.startswith("（内部口径") and "不要转述" in cov,
+      f"披露串必须是带转述禁令的内部口径注: {cov!r}")
 
 # ---------- 3b. 上限值跟着结果走，渲染层不写死 600 ----------
 _cap600 = A._sector_coverage({"_sector_meta": {"state": "complete"},
@@ -102,7 +105,7 @@ check(covp.count("（") == covp.count("）"),
       f"括号不配对: {covp!r}")
 check("）（" not in covp,
       f"出现了「（…）（…）」两个并排括号: {covp!r}")
-check("；其中 1 个板块" in covp, f"没并进已有标注: {covp!r}")
+check("；内部口径：1 个板块" in covp, f"没并进已有标注: {covp!r}")
 check("仅取到 900/1071" in covp, f"原有标注被弄丢了: {covp!r}")
 
 # ---------- 6. 30 天没再登记的条目会被清掉 ----------

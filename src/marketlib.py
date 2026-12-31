@@ -1625,6 +1625,80 @@ def ai_fresh_args(round_first=True, due=None):
     return ["--fresh-session"] if due else []
 
 
+def ai_rotation_health(rows, cap=None, overshoot=60_000):
+    """轮换有效性验收（2026-12-31，供自检与面板）。(status, detail)。
+
+    status ∈ none / ok / fail。判据全部来自 12-30 实测口径：
+      · fail①：当天 max_in > cap+overshoot —— 轮换没压住上限
+        （overshoot 默认 60k：轮内增速 ~26k + 12-30 实测重写轮单轮跳 +46.5k，
+        取两者上界的余量，避免正常日误报）。
+      · fail②：当天已出现带 ai_rot 字段的轮次（新版在跑）、max_in 越过
+        cap 却没有任何 True 留痕 —— 判界或接线坏了（12-31 缺陷同款：
+        留痕丢了比不轮换更难查）。
+      · 升级日过渡：越阈但当天**零条** ai_rot 字段（旧版本轮次）→ 不判 fail，
+        接受并写明——否则上线当天自检必假红（12-31 定稿修正）。
+      · none：当天还没有 AI 轮。
+    """
+    if cap is None:
+        cap = ai_fresh_threshold()
+    if cap <= 0:
+        return ("ok", f"轮换已停用（cap={cap}），不做有效性判定")
+    _mx, _rot, _n, _marked = 0, 0, 0, 0
+    for r in rows or []:
+        if not isinstance(r, dict) or "ai_in" not in r:
+            continue
+        try:
+            _v = int(float(str(r.get("ai_in")).strip()))
+        except (TypeError, ValueError):
+            continue
+        _n += 1
+        if _v > _mx:
+            _mx = _v
+        if "ai_rot" in r:
+            _marked += 1
+        if r.get("ai_rot"):
+            _rot += 1
+    if not _n:
+        return ("none", "今日尚无 AI 轮")
+    if _mx > cap + overshoot:
+        return ("fail", f"max_in {_mx} 超上限 {_cap_note(cap, overshoot)} —— 轮换未压住膨胀")
+    if _mx > cap and _marked and not _rot:
+        return ("fail", f"max_in {_mx} 已越过阈值 {cap} 但留痕轮中无一次轮换 —— 判界或接线失效")
+    if _mx > cap and not _marked:
+        return ("ok", f"{_n} 轮 · max_in {_mx} 越阈但当日无 ai_rot 字段（升级日过渡，接受）")
+    return ("ok", f"{_n} 轮 · max_in {_mx} · 轮转 {_rot}/{_marked} 次标记")
+
+
+def _cap_note(cap, overshoot):
+    return f"{cap}+{overshoot}"
+
+
+def holiday_expiry_status(today=None, warn_days=120):
+    """节假日表覆盖临期检查（2026-12-31）。(ok, detail)。
+
+    表覆盖到期后 is_trading_day 会把休市日当交易日空跑整年且**零告警**
+    （12-31 调研认定的一次性预防项）。取 A股表与港股表覆盖终点的较早者
+    作为约束——任一表先到期，对应市场就开始误判。今天早于表首也报
+    （表被误删空/年份写错时同样静默失效）。"""
+    _d = today or datetime.date.today()
+    _a = max(HOLIDAYS, default="")
+    _h = max(HK_HOLIDAYS, default="")
+    if not _a or not _h:
+        return (False, f"表为空 A股={_a!r} 港股={_h!r}")
+    _end = min(_a, _h)
+    try:
+        _ed = datetime.date.fromisoformat(_end)
+    except ValueError:
+        return (False, f"表尾日期无法解析: {_end!r}")
+    _left = (_ed - _d).days
+    if _left < 0:
+        return (False, f"节假日表已过期（表尾 {_end}，今天 {_d.isoformat()}）")
+    if _left < warn_days:
+        return (False, f"节假日表临期：仅剩 {_left} 天（表尾 {_end}），需按官方公告扩充下一年")
+    return (True, f"表尾 {_end}（剩 {_left} 天）")
+
+
+
 def ai_extract_text(raw: str) -> str:
     """从 claude CLI stdout 取出**正文**文本。
 

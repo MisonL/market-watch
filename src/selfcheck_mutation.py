@@ -991,11 +991,11 @@ MUTANTS = [
      '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),\n'
      '             *M.ai_effort_args(),\n'
      '             *M.ai_output_args(), *M.ai_tools_args(),\n'
-     '             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],',
+     '             *(["--fresh-session"] if _fresh_now else [])],',
      '            [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),\n'
      '             *M.ai_effort_args(),\n'
      '             *M.ai_output_args(),\n'
-     '             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],',
+     '             *(["--fresh-session"] if _fresh_now else [])],',
      "[AI 通道] 生产 AI 调用必须拼 ai_tools_args()（禁用内置工具）"
      "—— 否则模型会为数字数去调 Bash/Write，非交互下被拒白等一轮",
      "没拼 ai_tools_args"),
@@ -1033,7 +1033,7 @@ MUTANTS = [
      "SDK 桥不认识 --fresh-session"),
     ("analyze-fresh-unwired",
      "analyze.py",
-     '*M.ai_output_args(), *M.ai_tools_args(),\n             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],',
+     '*M.ai_output_args(), *M.ai_tools_args(),\n             *(["--fresh-session"] if _fresh_now else [])],',
      '*M.ai_output_args(), *M.ai_tools_args()],',
      "[会话轮换] 函数与旗标都在、调用点没拼 —— 会话仍全天 resume 一个，膨胀原样保留",
      "没拼 ai_fresh_args"),
@@ -1554,7 +1554,7 @@ MUTANTS = [
     # 即应报「ai_analyze 未调用 _today_push_digest」。
     ("digest-not-injected",
      "analyze.py",
-     "    digest = _today_push_digest(slot, fresh=bool(M.ai_fresh_args(\n        _ROUND_AI_TOK.get(\"calls\", 0) == 0)))",
+     "    digest = _today_push_digest(slot, fresh=_fresh_now)",
      "    digest = ''  # 注入：前文不再注入 prompt",
      "ai_analyze 不再调 _today_push_digest → 「不要重复」规则不可执行"),
 

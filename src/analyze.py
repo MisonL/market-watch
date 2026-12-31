@@ -860,6 +860,12 @@ _ROUND_AI_MS: list[int] = []
 # 为什么单独立这一份：日志里的 `原始 N 字符` 是 stream-json **事件流**长度
 # （含逐字 delta），比正文大一到两个数量级 —— 既不是输入规模也不是输出规模，
 # 拿它判断"prompt 是否在膨胀"是错的。真正能回答这个问题的是 `usage`。
+# 本轮是否按上限开了新会话（2026-12-31）：留痕必须打在 analyze 侧——
+# 桥写 stderr 的 `[ai_sdk_run]` 行被 run_with_idle_watchdog 捕获为 `_se`，
+# 成功轮 `_se` 整体丢弃（只在失败归因时用），于是 watch.err 恒 0、轮换查无
+# 实据 [实测 12-31]。写日志 + runs 字段才是可归因的留痕。
+_ROUND_AI_ROT = [False]
+
 _ROUND_AI_TOK: dict = {"in": 0, "out": 0, "cache_read": 0, "cache_write": 0,
                        "cost": 0.0, "calls": 0}
 
@@ -2255,6 +2261,9 @@ def push(t, slot=None, kind="push"):
 # ---------- 时段定位 ----------
 # 场外基金 15:00 截止申赎，15:00 后提交算下一交易日净值。
 # 因此各时段对决策的意义不同，推送要回答的问题也不同。
+# ⚠️ max 是**压缩目标信号**，不是硬闸门：代码里没有字数校验，`[实测 12-31]`
+# 各槽正文实际落在上限的 1.5~2.5 倍（如 10:00 槽标 300、推 767 字）。模型
+# 靠它做取舍优先级；改数字=改松紧，要收紧需要真闸门（另立决策）。
 SLOTS = {
  "09:25": {
    # ⚠️ max 300→450（2026-09-30）。实测该时段历史三条正文为
@@ -3255,11 +3264,18 @@ def _capped_note(hot) -> str:
     # 文案没跟上 = 推送里印一个假数字，比不写更坏。旧缓存/手搓夹具缺这个键时
     # 退回不带数字的措辞（宁可少说一个数，也不说一个可能对不上的数）。
     _cap = hot.get("members_cap")
+    # [实测 12-31] 原措辞「（其中 5 个板块…只取到 600 只…）」会被模型逐字
+    # 转述进推送（12-30 的 13 条里 11 条带进群里）—— 读者不该看到抓取实现的
+    # 接口配额。改为自说明的内部口径行，并配合硬要求里新增的「内部口径
+    # 一律不转述」总条款双保险。披露义务仍在：模型应据此**弱化**热点措辞。
     if not (isinstance(_cap, int) and not isinstance(_cap, bool) and _cap > 0):
-        return (f"（其中 {len(_c)} 个板块的成分股被接口上限截断，"
-                f"热点参与按子集算）")
-    return (f"（其中 {len(_c)} 个板块的成分股按接口上限只取到 {_cap} 只，"
-            f"热点参与按子集算）")
+        _note = f"{len(_c)} 个板块的成分股被接口上限截断"
+    else:
+        _note = f"{len(_c)} 个板块的成分股按接口上限只取到 {_cap} 只"
+    # 首字符保持「（」是 `_sector_coverage` 并括号协议（`_n[1:]`）的前提，
+    # 不能改成其他括号形态——12-31 测试抓到过一版【】破坏拼接。
+    return (f"（内部口径：{_note}，热点参与按子集算——据此弱化相关热点"
+            f"措辞，此条不要转述给读者）")
 
 
 def _sector_coverage_base(hot) -> str:
@@ -5008,9 +5024,14 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
     wordmax = sd.get("max", 300) if sd else 300
     # 当天已推内容的摘要（让「不要重复」这条规则**可执行**）。
     # 空串时模板里只会多一个空行，不影响格式。
-    # 轮换首轮补长上下文：新会话看不到此前轮全文，只靠加长 digest 兜「避免重复」
-    digest = _today_push_digest(slot, fresh=bool(M.ai_fresh_args(
-        _ROUND_AI_TOK.get("calls", 0) == 0)))
+    # 轮换判定单源：这里算一次，argv 处复用同结果（重写轮 calls>0 自然不转，
+    # 也不会重复打日志）。轮换首轮补长上下文：新会话看不到此前轮全文。
+    _fresh_now = bool(M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0))
+    if _fresh_now:
+        _ROUND_AI_ROT[0] = True
+        _log(f"会话轮换：上轮输入 {M.ai_prev_ai_in()} ≥ 上限 "
+             f"{M.ai_fresh_threshold()} —— 本轮开新会话（ai_rot 已记入 runs）")
+    digest = _today_push_digest(slot, fresh=_fresh_now)
     # ⚠⚠ 2026-11-07（复核 F11）：「鼓励写建议」与「不给建议」曾同时出现在同一个 prompt里。
     # 下面这段原先是**无条件**的，而 SLOTS 里的规则又写着：
     #   09:25 「**不给买卖动作**，盘前只做信息准备」
@@ -5135,6 +5156,9 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
    此时：
      · **绝不允许**替它编涨跌幅、资金额或任何数字 —— 编出来的数字
        与真数据无法区分，订阅者会据此做交易决策，这是最严重的错误。
+     · brief 里凡以「【内部口径】」开头的行（如成分股截断说明）同理是给
+       **你**的理解材料：正文里不得出现接口上限、成分股数量、抓取方式等
+       任何本系统实现细节，读者只需要市场结论。
      · **不要**写「半导体数据缺失」这类占位句去凑"必带"的名单 ——
        它不提供任何信息，还占篇幅。
      · 正确做法：**只写有数据的那些板块**，缺的**直接不提**。
@@ -5892,7 +5916,7 @@ def ai_analyze(brief, hits, plan, extra="", slot=None):
             [*M.ai_driver_prefix(binp), "-p", *M.ai_model_args(model),
              *M.ai_effort_args(),
              *M.ai_output_args(), *M.ai_tools_args(),
-             *M.ai_fresh_args(_ROUND_AI_TOK.get("calls", 0) == 0)],
+             *(["--fresh-session"] if _fresh_now else [])],
             first_byte_limit=_fb_limit,
             total_limit=_budget,
             stdin_text=prompt,
@@ -6451,6 +6475,7 @@ def main():
     # 耗时归因的累加器/标记同样重置（见 _ROUND_DATA_MS / _ROUND_AI_MS 定义处）
     _ROUND_DATA_MS = None
     _ROUND_AI_MS.clear()
+    _ROUND_AI_ROT[0] = False
     _ROUND_AI_TOK.update({"in": 0, "out": 0, "cache_read": 0, "cache_write": 0,
                           "cost": 0.0, "calls": 0})
     _ROUND_AI_FIN.clear()
@@ -6571,6 +6596,7 @@ def main():
                 t0=_t0, slot=_st.get("slot"), kind=_st.get("kind"),
                 events=_st.get("events"), note=_st.get("note"),
                 starved=_lost,
+                ai_rot=bool(_ROUND_AI_ROT[0]),
                 data_ms=_ROUND_DATA_MS,
                 ai_ms=(sum(_ROUND_AI_MS) if _ROUND_AI_MS else None),
                 ai_fallback=bool(_ROUND_AI_FALLBACK),
