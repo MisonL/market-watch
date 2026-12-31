@@ -76,8 +76,7 @@
 
 ## 8. 探针实测结果与落地（12-30 盘后补记）
 
-- **D 探针判负**（容器内真调用，scope=dprobeA/B，结果曾落 `state/cache/dprobe_result.json`
-  后被缓存清扫回收，关键值转录于此）：A1/B1 首轮 `in≈9k、cache_write=0`；
+- **D 探针判负**（容器内真调用，scope=dprobeA/B，结果落 `state/cache/dprobe_result.json`；当晚收尾只清了 dprobe2 那份、漏删此件，12-31 自检把它抓成两条 fail（权限+临时文件）后删除——关键值转录于此）：A1/B1 首轮 `in≈9k、cache_write=0`；
   600 秒后 A2/B2 均 `cache_read=0、cache_write≈16.7k、input 个位数`——
   **`ENABLE_PROMPT_CACHING_1H` 在本网关无差别生效，1h 档延长缓存这条路不通**；
   重放要么读缓存（间隔≤TTL）要么整体重写（1.25×），TTL 实测 ≤10min。
